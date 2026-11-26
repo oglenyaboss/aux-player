@@ -34,6 +34,7 @@ type stageScreen struct {
 	query      string
 	ticking    bool
 	last       time.Time
+	cache      renderCache       // the last frame and when the next one is due
 	pendingArt map[string]bool   // keys whose cover fetch is queued or in flight
 	want       []stageCover      // covers to fetch on the next tick
 	art        *art.Cache        // on-disk cover cache; nil fetches uncached
@@ -92,11 +93,20 @@ func stageOptions(cfg *config.Config, appleLogin bool) stage.Options {
 func (s *stageScreen) Query() string { return s.query }
 func (s *stageScreen) View() string  { return s.st.View() }
 
-// Frame renders the screen at full terminal size; Model.View() calls it while
-// the screen is open.
+// Frame renders the screen at full terminal size, bypassing the frame cache;
+// tests and the scene lab call it.
 func (s *stageScreen) Frame(w, h int) string {
 	s.st.SetSize(w, h)
 	return s.st.View()
+}
+
+// frame renders through the cache: Model.View() calls it on every message and
+// gets the last frame back while the scene is still.
+func (s *stageScreen) frame(w, h int, blurred, still bool) string {
+	return s.cache.frame(w, h, blurred, still, func() string {
+		s.st.SetSize(w, h)
+		return s.st.View()
+	})
 }
 
 func (s *stageScreen) AddProgress(line string) {
@@ -192,12 +202,14 @@ func (s *stageScreen) SetRecent(tracks []stage.Track) { s.st.SetRecent(tracks) }
 // HandleKey hands the key to the scene first; keys the scene declines reach the
 // AUX globals (pause, next, seek). Actions collected meanwhile ship as a cmd.
 func (s *stageScreen) HandleKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
+	s.cache.redraw()
 	handled := s.st.Key(msg.String(), msg.Text)
 	return s.flush(), handled
 }
 
 // Paste hands the scene a bracketed paste, which arrives apart from key presses.
 func (s *stageScreen) Paste(text string) tea.Cmd {
+	s.cache.redraw()
 	s.st.Paste(text)
 	return s.flush()
 }

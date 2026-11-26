@@ -40,6 +40,7 @@ type Model struct {
 	player   player.Player
 
 	width, height int
+	blurred       bool // the terminal reported lost focus; without a report the scene stays animated
 
 	playerState player.State
 	stateCh     <-chan player.State
@@ -210,6 +211,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 
+	case tea.FocusMsg:
+		if m.blurred && m.logW != nil {
+			m.appendLog("[render] focus gained")
+		}
+		m.blurred = false
+		m.syncStageNow()
+		m.vibeAIP.m.cache.redraw()
+
+	case tea.BlurMsg:
+		if !m.blurred && m.logW != nil {
+			m.appendLog("[render] focus lost")
+		}
+		m.blurred = true
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -228,6 +243,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		if m.errMsg != "" && time.Now().After(m.errExpiry) {
 			m.errMsg = ""
+			m.vibeAIP.m.cache.invalidate()
 		}
 		cmds = append(cmds, tick())
 
@@ -237,7 +253,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case playerStateMsg:
 		wasPlaying := m.playerState.Playing
+		prevTrack := m.playerState.Track
+		prevLoading := m.playerState.Loading
+		prevErr := m.errMsg
 		s := player.State(msg)
+		stateErr := s.Error != ""
 		for _, line := range s.Logs {
 			m.appendLog(line)
 		}
@@ -289,6 +309,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if wasPlaying && !m.playerState.Playing && !m.playerState.Loading {
 			m.appendLog("[player] paused")
 		}
+		if stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
+			m.vibeAIP.m.cache.invalidate()
+		}
 		if m.stateCh != nil {
 			cmds = append(cmds, waitForState(m.stateCh))
 		}
@@ -339,7 +362,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.vibeAIP.m.Paste(msg.Content))
 	}
 
+	if !stageQuiet(msg) {
+		m.vibeAIP.m.cache.invalidate()
+	}
 	return m, tea.Batch(cmds...)
+}
+
+// stageQuiet reports messages whose scene changes the cache tracks itself.
+func stageQuiet(msg tea.Msg) bool {
+	switch msg.(type) {
+	case glowTickMsg, tickMsg, playerStateMsg, stageTickMsg, DebugLogMsg, tea.FocusMsg, tea.BlurMsg, tea.WindowSizeMsg, tea.KeyPressMsg, tea.PasteMsg:
+		return true
+	}
+	return false
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -413,12 +448,27 @@ func (m *Model) playerCmd(fn func(player.Player) error) tea.Cmd {
 // ── View ──────────────────────────────────────────────────────────────────
 
 func (m *Model) View() tea.View {
-	v := tea.View{AltScreen: true}
+	v := tea.View{AltScreen: true, ReportFocus: true}
 	if m.width == 0 || m.height == 0 {
 		return v
 	}
-	v.SetContent(m.vibeAIP.m.Frame(m.width, m.height))
+	v.SetContent(m.vibeAIP.m.frame(m.width, m.height, m.blurred, m.stageStill()))
 	return v
+}
+
+// stageStill reports a settled paused player: the scene may keep its last
+// frame until the host or the agent changes something visible.
+func (m *Model) stageStill() bool {
+	return m.stageSettledPaused() && !m.vibeAIP.m.st.Animating()
+}
+
+// syncStageNow moves the scene to the player's current track and position;
+// focus gain calls it so the first frame after blur is not stale.
+func (m *Model) syncStageNow() {
+	if m.playerState.Track == nil {
+		return
+	}
+	m.vibeAIP.m.st.Now(PlaybackID(*m.playerState.Track), m.playerState.Position.Seconds(), m.playerState.Playing)
 }
 
 // appendLog adds a timestamped entry to the debug log, capped at 500 lines.

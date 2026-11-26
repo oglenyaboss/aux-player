@@ -400,12 +400,16 @@ func (m *Model) cancelVibeAI() {
 func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 	r := m.vibeAI
 	v := m.vibeAIP.m
+	if _, tick := msg.(stageTickMsg); !tick {
+		v.cache.invalidate()
+	}
 	switch msg := msg.(type) {
 	case stageTickMsg:
 		now := time.Time(msg)
 		if v.quit {
 			return nil
 		}
+		v.cache.tick(now)
 		dt := min(now.Sub(v.last), 100*time.Millisecond)
 		v.last = now
 		if e := v.initErr; e != "" {
@@ -430,10 +434,13 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 				v.st.Toast(m.errMsg)
 			}
 		}
-		if m.playerState.Track != nil {
+		changed := m.playerState.Track != nil &&
 			v.st.Now(PlaybackID(*m.playerState.Track), m.playerState.Position.Seconds(), m.playerState.Playing)
-		}
+		moving := v.st.Animating()
 		v.st.Step(dt.Seconds())
+		if changed || moving || v.st.Animating() || !m.stageSettledPaused() {
+			v.cache.invalidate()
+		}
 		v.drainWanted()
 		return tea.Batch(v.flush(), v.coverCmds(m.artHTTP), stageTick())
 
@@ -449,6 +456,7 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 			v.coverFailed(msg.key)
 		}
 		m.logCover(msg)
+		v.cache.redraw()
 		return nil
 
 	case stageStepMsg:
@@ -749,6 +757,7 @@ func (m *Model) vibeAIHandoff(s player.State) tea.Cmd {
 	}
 	st := r.staged
 	r.staged = nil
+	m.vibeAIP.m.cache.invalidate()
 	if m.musicLast != nil {
 		st.tracks = m.vibeAINotQueued(st.tracks)
 		m.musicLast = nil
@@ -829,6 +838,7 @@ func (m *Model) vibeAIStreamTick(s player.State) tea.Cmd {
 		return nil
 	}
 	r.streamForID = s.Track.ID
+	m.vibeAIP.m.cache.invalidate()
 	m.vibeAIP.m.NextGathering("")
 	return m.vibeAITurnCmd("", false, true)
 }
