@@ -438,13 +438,18 @@ func musicStageTrack(t provider.Track) stage.Track {
 }
 
 // musicTrackFor is the provider track behind a row: the one its load brought, or a
-// bare one rebuilt from the row when it is no longer remembered.
+// bare one rebuilt from the row when it is no longer remembered. A rebuilt
+// library row leaves CatalogID empty: its catalog copy is unknown until resolved.
 func (m *Model) musicTrackFor(it stage.MusicItem) provider.Track {
 	if t, ok := m.musicTracks[it.ID]; ok {
 		return t
 	}
-	return provider.Track{ID: it.ID, CatalogID: it.ID, Title: it.Title, Artist: it.Artist,
+	t := provider.Track{ID: it.ID, Title: it.Title, Artist: it.Artist,
 		Album: it.Album, Duration: time.Duration(it.Dur * float64(time.Second))}
+	if !strings.HasPrefix(it.ID, "i.") {
+		t.CatalogID = it.ID
+	}
+	return t
 }
 
 func (m *Model) musicRemember(t provider.Track) {

@@ -15,6 +15,7 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/library"
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/tui/art"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
 )
@@ -244,13 +245,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if s.Error != "" {
 			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				// Track is region-locked or unavailable in this storefront.
-				// Log it silently and skip to the next track — same behaviour
-				// as any streaming app encountering a restricted title.
+				// Skip to the next track and say which one was skipped.
 				title := "track"
 				if s.Track != nil {
-					title = s.Track.Artist + " — " + s.Track.Title
+					if s.Track.Artist != "" && s.Track.Title != "" {
+						title = s.Track.Artist + " — " + s.Track.Title
+					} else if s.Track.Title != "" {
+						title = s.Track.Title
+					}
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
+				m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
 				if m.player != nil {
 					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
 				}

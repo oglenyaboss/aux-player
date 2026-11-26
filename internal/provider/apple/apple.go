@@ -34,6 +34,17 @@ const (
 // chose to repeat.
 var favoritesPageParams = url.Values{"limit": {"100"}, "extend": {"inFavorites"}, "sort": {"-dateAdded"}}
 
+// ErrNoCatalogMatch marks a library song Apple has no catalog copy for.
+var ErrNoCatalogMatch = errors.New("library song has no Apple Music catalog equivalent")
+
+// APIError is a non-2xx answer from the Apple Music API.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string { return e.Message }
+
 // resolveURL turns an endpoint into the URL to request. A relative endpoint
 // is joined to base. An absolute one, which is how Apple's "next" pagination
 // links may arrive, is accepted only on base's own scheme and host: every
@@ -145,7 +156,7 @@ func (a *AppleProvider) do(req *http.Request, dst any) error {
 	}()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s", formatAPIError(resp.StatusCode, resp.Status, body))
+		return &APIError{Status: resp.StatusCode, Message: formatAPIError(resp.StatusCode, resp.Status, body)}
 	}
 	if dst == nil || len(body) == 0 {
 		return nil
@@ -1242,7 +1253,7 @@ func (a *AppleProvider) resolveCatalogSongID(ctx context.Context, libraryID stri
 		return "", err
 	}
 	if len(resp.Data) == 0 || resp.Data[0].Attributes.PlayParams == nil || resp.Data[0].Attributes.PlayParams.CatalogID == "" {
-		return "", fmt.Errorf("library song %q has no Apple Music catalog equivalent", libraryID)
+		return "", fmt.Errorf("%w: %q", ErrNoCatalogMatch, libraryID)
 	}
 	return resp.Data[0].Attributes.PlayParams.CatalogID, nil
 }

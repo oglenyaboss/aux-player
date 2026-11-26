@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"io"
+	"net"
 	"net/http"
 	urlpkg "net/url"
 	"os"
@@ -16,6 +18,63 @@ import (
 	"strings"
 	"time"
 )
+
+// Source says where a fetch answer came from.
+type Source int
+
+const (
+	SourceNone    Source = iota // the request failed before any store was read
+	SourceBypass                // uncached: a nil cache or a data: URL
+	SourceDisk                  // the on-disk store answered
+	SourceNetwork               // the network answered
+)
+
+func (s Source) String() string {
+	switch s {
+	case SourceBypass:
+		return "bypass"
+	case SourceDisk:
+		return "disk"
+	case SourceNetwork:
+		return "network"
+	default:
+		return "none"
+	}
+}
+
+// HTTPStatusError is a non-2xx answer to an artwork request.
+type HTTPStatusError struct{ Code int }
+
+func (e *HTTPStatusError) Error() string { return fmt.Sprintf("fetch artwork: status %d", e.Code) }
+
+// FailureClass names a fetch failure safely: the HTTP status, a timeout or
+// another small kind. It never carries the URL, its query, headers or the raw
+// error, which may hold any of them.
+func FailureClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	var status *HTTPStatusError
+	switch {
+	case errors.As(err, &status):
+		return fmt.Sprintf("status %d", status.Code)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, ErrDecode):
+		return "decode"
+	case errors.Is(err, ErrTooLarge):
+		return "too large"
+	case errors.Is(err, ErrInvalid):
+		return "invalid"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	return "network"
+}
 
 // Cache is the on-disk artwork store: a fetched cover survives the run that
 // downloaded it, one file per URL under dir.
@@ -34,42 +93,50 @@ func NewCache(dir string, maxBytes int64) *Cache {
 // downloading it through client otherwise. A nil cache and a data: URL go
 // straight to FetchAndDecode, uncached.
 func (c *Cache) Fetch(ctx context.Context, client *http.Client, url string, maxBytes int64) (image.Image, error) {
+	img, _, err := c.FetchTraced(ctx, client, url, maxBytes)
+	return img, err
+}
+
+// FetchTraced is Fetch plus where the answer came from, so a caller can report
+// a disk hit, a network result or a bypass without seeing the URL.
+func (c *Cache) FetchTraced(ctx context.Context, client *http.Client, url string, maxBytes int64) (image.Image, Source, error) {
 	if c == nil || strings.HasPrefix(url, "data:") {
-		return FetchAndDecode(ctx, client, url, maxBytes)
+		img, err := FetchAndDecode(ctx, client, url, maxBytes)
+		return img, SourceBypass, err
 	}
 	if ctx == nil {
-		return nil, fmt.Errorf("fetch artwork: nil context")
+		return nil, SourceNone, fmt.Errorf("%w: nil context", ErrInvalid)
 	}
 	if url == "" {
-		return nil, fmt.Errorf("fetch artwork: empty url")
+		return nil, SourceNone, fmt.Errorf("%w: empty url", ErrInvalid)
 	}
 	if maxBytes <= 0 {
-		return nil, fmt.Errorf("fetch artwork: non-positive max bytes %d", maxBytes)
+		return nil, SourceNone, fmt.Errorf("%w: non-positive max bytes %d", ErrInvalid, maxBytes)
 	}
 	parsed, err := urlpkg.Parse(url)
 	if err != nil {
-		return nil, err
+		return nil, SourceNone, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	switch parsed.Scheme {
 	case "http", "https":
 	case "":
-		return nil, fmt.Errorf("fetch artwork: missing URL scheme")
+		return nil, SourceNone, fmt.Errorf("%w: missing URL scheme", ErrInvalid)
 	default:
-		return nil, fmt.Errorf("fetch artwork: unsupported URL scheme %q", parsed.Scheme)
+		return nil, SourceNone, fmt.Errorf("%w: unsupported URL scheme %q", ErrInvalid, parsed.Scheme)
 	}
 	if client == nil {
-		return nil, fmt.Errorf("fetch artwork: nil http client")
+		return nil, SourceNone, fmt.Errorf("%w: nil http client", ErrInvalid)
 	}
 	if img, ok := c.cached(url, maxBytes); ok {
-		return img, nil
+		return img, SourceDisk, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // G107: URL scheme is explicitly limited to http/https above before fetching artwork
 	if err != nil {
-		return nil, err
+		return nil, SourceNone, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, SourceNetwork, err
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -78,17 +145,21 @@ func (c *Cache) Fetch(ctx context.Context, client *http.Client, url string, maxB
 		}
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("fetch artwork: status %d", resp.StatusCode)
+		return nil, SourceNetwork, &HTTPStatusError{Code: resp.StatusCode}
 	}
 	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, SourceNetwork, err
 	}
 	if int64(len(buf)) > maxBytes {
-		return nil, fmt.Errorf("fetch artwork: exceeds max bytes %d", maxBytes)
+		return nil, SourceNetwork, fmt.Errorf("%w %d", ErrTooLarge, maxBytes)
+	}
+	img, err := decodeBounded(bytes.NewReader(buf), maxBytes)
+	if err != nil {
+		return nil, SourceNetwork, err
 	}
 	c.store(url, buf)
-	return decodeBounded(bytes.NewReader(buf), maxBytes)
+	return img, SourceNetwork, nil
 }
 
 // cached reads the file behind url; a file that fails to decode is removed and

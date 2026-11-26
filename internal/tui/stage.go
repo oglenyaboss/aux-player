@@ -26,18 +26,20 @@ import (
 )
 
 type stageScreen struct {
-	st      *stage.Model
-	host    *Model
-	feed    *vibeFeed // the bridge's feed, shared by pointer: the bridge writes, the screen reads
-	out     []tea.Msg // actions collected from OnAction, turned into commands
-	cmds    []tea.Cmd // commands for actions that need I/O, flushed beside the messages
-	query   string
-	ticking bool
-	last    time.Time
-	covers  map[string]bool   // keys whose cover was requested
-	want    []stageCover      // covers to fetch on the next tick
-	art     *art.Cache        // on-disk cover cache; nil fetches uncached
-	artURL  map[string]string // track keys to their raw artwork URLs, for the covers the screen asks for
+	st         *stage.Model
+	host       *Model
+	feed       *vibeFeed // the bridge's feed, shared by pointer: the bridge writes, the screen reads
+	out        []tea.Msg // actions collected from OnAction, turned into commands
+	cmds       []tea.Cmd // commands for actions that need I/O, flushed beside the messages
+	query      string
+	ticking    bool
+	last       time.Time
+	pendingArt map[string]bool   // keys whose cover fetch is queued or in flight
+	want       []stageCover      // covers to fetch on the next tick
+	art        *art.Cache        // on-disk cover cache; nil fetches uncached
+	artURL     map[string]string // track keys to their raw artwork URLs, for the covers the screen asks for
+	needsArt   map[string]bool   // drawn keys waiting for their artwork URL
+	artTries   map[string]int    // failed fetches per key, bounding the automatic retry
 
 	initErr  string           // launch error the scene shows on the next tick
 	lastErr  string           // host error already shown in the player, so a new one toasts once
@@ -49,7 +51,8 @@ type stageScreen struct {
 type stageCover struct{ key, url string }
 
 func newStageScreen(host *Model) *stageScreen {
-	s := &stageScreen{host: host, feed: host.vibeAI.feed, covers: map[string]bool{}, artURL: map[string]string{}}
+	s := &stageScreen{host: host, feed: host.vibeAI.feed, pendingArt: map[string]bool{}, artURL: map[string]string{},
+		needsArt: map[string]bool{}, artTries: map[string]int{}}
 	if dir, err := os.UserCacheDir(); err == nil {
 		s.art = art.NewCache(filepath.Join(dir, "aux", "art"), 256<<20)
 		// ponytail: pruned once per launch; a long session can overshoot the cap by its own downloads.
@@ -589,22 +592,31 @@ func (s *stageScreen) wantCover(t vibeai.Track) {
 }
 
 // noteArt remembers where a key's artwork lives, for the cover the screen asks
-// for once it draws the key.
+// for once it draws the key. A key drawn before its URL arrived is fetched now.
 func (s *stageScreen) noteArt(key, artworkURL string) {
 	if key == "" || artworkURL == "" {
 		return
 	}
 	s.artURL[key] = artworkURL
+	if s.needsArt[key] {
+		delete(s.needsArt, key)
+		s.wantArt(key, artworkURL)
+	}
 }
 
-// wantArt queues one cover fetch under key, at most once per key.
+// wantArt queues one cover fetch under key, at most once while a fetch for it
+// waits or runs.
 func (s *stageScreen) wantArt(key, artworkURL string) {
-	if artworkURL == "" || s.covers[key] {
+	if artworkURL == "" || s.pendingArt[key] {
 		return
 	}
-	s.covers[key] = true
+	s.pendingArt[key] = true
 	s.want = append(s.want, stageCover{key: key, url: coverURL(artworkURL)})
 }
+
+// coverRetryMax is how many failures a key may collect before the automatic
+// retry stops; a later explicit demand or a fresh draw may still recover it.
+const coverRetryMax = 1
 
 // coverURL is the URL of the full-size artwork behind a template.
 func coverURL(artworkURL string) string {
@@ -613,7 +625,8 @@ func coverURL(artworkURL string) string {
 
 // drainWanted queues the covers of the keys the screen drew without one, in draw
 // order at the front: the screen asks only for what it shows, and asks again
-// only once it evicted the cover, so the ever-requested set does not apply here.
+// once it evicted the cover. A key drawn before its URL is known waits here, and
+// its missing URL is logged once.
 func (s *stageScreen) drainWanted() {
 	keys := s.st.WantedCovers()
 	if len(keys) == 0 {
@@ -622,24 +635,22 @@ func (s *stageScreen) drainWanted() {
 	var fresh []stageCover
 	for _, k := range keys {
 		u, ok := s.artURL[k]
-		if !ok || s.waiting(k) {
+		if !ok {
+			if !s.needsArt[k] {
+				s.needsArt[k] = true
+				s.host.appendLog(fmt.Sprintf("[art] %s missing url", player.LogID(k)))
+			}
 			continue
 		}
+		if s.pendingArt[k] {
+			continue
+		}
+		s.pendingArt[k] = true
 		fresh = append(fresh, stageCover{key: k, url: coverURL(u)})
 	}
 	if len(fresh) > 0 {
 		s.want = append(fresh, s.want...)
 	}
-}
-
-// waiting reports whether a fetch for the key already sits in the queue.
-func (s *stageScreen) waiting(key string) bool {
-	for _, c := range s.want {
-		if c.key == key {
-			return true
-		}
-	}
-	return false
 }
 
 // coverCmds starts the queued cover fetches, at most stageCoverMax in flight; the
@@ -664,14 +675,42 @@ func (s *stageScreen) coverCmds(client *http.Client) tea.Cmd {
 		cmds = append(cmds, func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			img, err := cache.Fetch(ctx, client, url, 5<<20)
+			img, src, err := cache.FetchTraced(ctx, client, url, 5<<20)
 			if err == nil {
 				img = art.Shrink(img, 160)
 			}
-			return stageCoverMsg{key: key, img: img, err: err}
+			return stageCoverMsg{key: key, img: img, err: err, source: src, failure: art.FailureClass(err)}
 		})
 	}
 	return tea.Batch(cmds...)
+}
+
+// coverFailed clears the requested mark so a later demand can recover the
+// cover, and queues one automatic retry for the first failure.
+func (s *stageScreen) coverFailed(key string) {
+	delete(s.pendingArt, key)
+	if s.artTries[key] >= coverRetryMax {
+		return
+	}
+	s.artTries[key]++
+	if u, ok := s.artURL[key]; ok {
+		s.pendingArt[key] = true
+		s.want = append(s.want, stageCover{key: key, url: coverURL(u)})
+	}
+}
+
+// logCover records one finished artwork fetch: the key, its source and, on
+// failure, the safe class. The key and URL never reach the log raw.
+func (m *Model) logCover(msg stageCoverMsg) {
+	if msg.key == "" {
+		return
+	}
+	key := player.LogID(msg.key)
+	if msg.err != nil {
+		m.appendLog(fmt.Sprintf("[art] %s source=%s error=%s", key, msg.source, msg.failure))
+		return
+	}
+	m.appendLog(fmt.Sprintf("[art] %s source=%s result=ok", key, msg.source))
 }
 
 // ── ticks ─────────────────────────────────────────────────────────────────
@@ -682,9 +721,11 @@ const stageCoverMax = 8
 type stageTickMsg time.Time
 
 type stageCoverMsg struct {
-	key string
-	img image.Image
-	err error
+	key     string
+	img     image.Image
+	err     error
+	source  art.Source
+	failure string // safe failure class for the debug log; empty on success
 }
 
 // stageStepMsg answers the Apple Music or Last.fm connect step: the session

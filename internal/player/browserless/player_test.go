@@ -3,17 +3,21 @@
 package browserless
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/config"
+	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/player/browserless/license"
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/provider/apple"
 )
 
 func TestPlayerQueueIndexAdjustments(t *testing.T) {
@@ -472,5 +476,353 @@ func TestEndOfQueue_AppendQueueStartsFirstAppendedTrack(t *testing.T) {
 	}
 	if p.playCtx != nil {
 		p.playCtx()
+	}
+}
+
+// fakeCatalog stands in for the Apple provider so a test can prove whether a
+// library ID went back to the catalog lookup or not.
+type fakeCatalog struct {
+	mu         sync.Mutex
+	calls      []string
+	resolveID  string
+	resolveErr error
+}
+
+func (f *fakeCatalog) ResolveCatalogSongID(_ context.Context, libraryID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, libraryID)
+	return f.resolveID, f.resolveErr
+}
+
+func (f *fakeCatalog) GetCatalogTracks(_ context.Context, _ []string) ([]provider.Track, error) {
+	return nil, nil
+}
+
+func (f *fakeCatalog) GetPlaylistTracks(_ context.Context, _ string) ([]provider.Track, error) {
+	return nil, nil
+}
+
+func (f *fakeCatalog) resolveCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func waitState(t *testing.T, sub <-chan player.State, pred func(player.State) bool) player.State {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case st := <-sub:
+			if pred(st) {
+				return st
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the player state")
+		}
+	}
+}
+
+// R1: a known catalog ID is used as is; only a bare library ID goes back to the
+// catalog lookup.
+func TestCatalogIDForUsesKnownCatalogWithoutResolve(t *testing.T) {
+	fake := &fakeCatalog{resolveID: "1607993324"}
+	p := &Player{provider: fake}
+
+	id, err := p.catalogIDFor(t.Context(), provider.Track{ID: "i.example", CatalogID: "1607993324"})
+	if err != nil || id != "1607993324" {
+		t.Fatalf("catalogIDFor(known) = %q, %v; want 1607993324, nil", id, err)
+	}
+	if got := fake.resolveCalls(); got != 0 {
+		t.Fatalf("resolve calls = %d, want 0 for a known catalog ID", got)
+	}
+
+	id, err = p.catalogIDFor(t.Context(), provider.Track{ID: "i.example"})
+	if err != nil || id != "1607993324" {
+		t.Fatalf("catalogIDFor(bare library) = %q, %v; want the resolved 1607993324", id, err)
+	}
+	if got := fake.resolveCalls(); got != 1 {
+		t.Fatalf("resolve calls = %d, want 1 for a bare library ID", got)
+	}
+
+	id, err = p.catalogIDFor(t.Context(), provider.Track{ID: "555"})
+	if err != nil || id != "555" {
+		t.Fatalf("catalogIDFor(catalog) = %q, %v; want 555, nil", id, err)
+	}
+	if got := fake.resolveCalls(); got != 1 {
+		t.Fatalf("resolve calls = %d, want 1 after a catalog-only track", got)
+	}
+}
+
+// R1: Browserless keeps both IDs of a library track and never resolves the
+// catalog ID it was handed.
+func TestSetQueueTracksKeepsLibraryAndCatalogIDs(t *testing.T) {
+	fake := &fakeCatalog{}
+	p := &Player{sink: noopSink{}, provider: fake}
+	lib := provider.Track{ID: "i.example", CatalogID: "1607993324", Title: "Library Song", Artist: "Artist"}
+	if err := p.SetQueueTracks([]provider.Track{lib}); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.RLock()
+	got := p.queue[0]
+	p.mu.RUnlock()
+	if got.ID != "i.example" || got.CatalogID != "1607993324" {
+		t.Fatalf("queued track = ID %q, CatalogID %q; want both IDs", got.ID, got.CatalogID)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := fake.resolveCalls(); n != 0 {
+		t.Fatalf("resolve calls = %d, want 0: the known catalog ID must be used directly", n)
+	}
+	st, _ := p.GetState()
+	if st.Track == nil || st.Track.CatalogID != "1607993324" {
+		t.Fatalf("state track = %+v, want the catalog ID kept", st.Track)
+	}
+}
+
+// R1: a library ID with no catalog match is reported as unresolved and never
+// fed to catalog playback.
+func TestPlayTrackSkipsUnresolvedLibraryID(t *testing.T) {
+	fake := &fakeCatalog{resolveErr: apple.ErrNoCatalogMatch}
+	p := &Player{sink: noopSink{}, provider: fake, queue: []provider.Track{{ID: "i.nomatch", Title: "Lost"}}, idx: 0}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+
+	st := waitState(t, sub, func(st player.State) bool { return st.SkippedID == "i.nomatch" })
+	if !strings.Contains(st.Error, "CONTENT_RESTRICTED") {
+		t.Fatalf("state error = %q, want CONTENT_RESTRICTED", st.Error)
+	}
+	if got := fake.resolveCalls(); got != 1 {
+		t.Fatalf("resolve calls = %d, want 1", got)
+	}
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[play] id=i.nomatch catalog=- stage=resolve class=unresolved") {
+		t.Fatalf("debug log = %q, want the unresolved stage and class", line)
+	}
+	if strings.Contains(line, "http") {
+		t.Fatalf("the debug log leaked a URL: %q", line)
+	}
+}
+
+// R1: a known catalog ID rejected by Apple is reported differently from an
+// unresolved library ID, and the sanitized line names the IDs actually used.
+func TestPlayTrackLogsRejectedKnownCatalogID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"songList":[]}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user"}
+	lic := license.NewClientWithHTTPClient(cfg, &http.Client{Transport: rewriteTransport{target: srv.URL, rt: http.DefaultTransport}})
+	streamer, err := NewStreamServer(nil, lic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = streamer.Close() }()
+
+	fake := &fakeCatalog{}
+	p := &Player{
+		sink:     noopSink{},
+		provider: fake,
+		streamer: streamer,
+		queue:    []provider.Track{{ID: "i.example", CatalogID: "1607993324", Title: "Blocked"}},
+		idx:      0,
+	}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+
+	st := waitState(t, sub, func(st player.State) bool { return st.SkippedID != "" })
+	if st.SkippedID != "i.example" {
+		t.Fatalf("skipped ID = %q, want the library ID", st.SkippedID)
+	}
+	if got := fake.resolveCalls(); got != 0 {
+		t.Fatalf("resolve calls = %d, want 0: the catalog ID was known", got)
+	}
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[play] id=i.example catalog=1607993324 stage=prepare class=unavailable") {
+		t.Fatalf("debug log = %q, want the rejected known catalog ID", line)
+	}
+	if strings.Contains(line, "http") {
+		t.Fatalf("the debug log leaked a URL: %q", line)
+	}
+}
+
+// R1: a prefetch failure is one safe line naming the IDs and the stage/class.
+func TestPrefetchLogsSafeFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"songList":[]}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user"}
+	lic := license.NewClientWithHTTPClient(cfg, &http.Client{Transport: rewriteTransport{target: srv.URL, rt: http.DefaultTransport}})
+	streamer, err := NewStreamServer(nil, lic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = streamer.Close() }()
+
+	p := &Player{
+		sink:     noopSink{},
+		provider: &fakeCatalog{},
+		streamer: streamer,
+		queue:    []provider.Track{{ID: "a", Title: "Now"}, {ID: "1607", Title: "Next"}},
+		idx:      0,
+	}
+	p.state.Playing = true
+	sub := p.Subscribe()
+	p.scheduleNextPrefetch()
+
+	st := waitState(t, sub, func(st player.State) bool { return len(st.Logs) > 0 })
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[prefetch] id=1607 catalog=1607 stage=prepare class=unavailable") {
+		t.Fatalf("debug log = %q, want a safe prefetch failure line", line)
+	}
+	if strings.Contains(line, "http") {
+		t.Fatalf("the debug log leaked a URL: %q", line)
+	}
+}
+
+// R1: a resolver timeout is not a content restriction: the player reports the
+// sanitized cause and leaves the track in place instead of skipping it.
+func TestPlayTrackReportsResolverTimeout(t *testing.T) {
+	fake := &fakeCatalog{resolveErr: context.DeadlineExceeded}
+	p := &Player{sink: noopSink{}, provider: fake, queue: []provider.Track{{ID: "i.slow", Title: "Slow"}}, idx: 0}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+
+	st := waitState(t, sub, func(st player.State) bool { return len(st.Logs) > 0 })
+	if st.SkippedID != "" {
+		t.Fatalf("SkippedID = %q, want none for a resolver timeout", st.SkippedID)
+	}
+	if strings.Contains(st.Error, "CONTENT_RESTRICTED") {
+		t.Fatalf("state error = %q, want no restriction", st.Error)
+	}
+	if st.Error != "playback failed: resolve timeout" {
+		t.Fatalf("state error = %q, want the sanitized resolver cause", st.Error)
+	}
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[play] id=i.slow catalog=- stage=resolve class=timeout") {
+		t.Fatalf("debug log = %q, want the resolver timeout class", line)
+	}
+}
+
+// R1: an Apple API status is reported as a status, not as a missing catalog copy.
+func TestPlayTrackReportsResolverAPIStatus(t *testing.T) {
+	fake := &fakeCatalog{resolveErr: &apple.APIError{Status: http.StatusUnauthorized, Message: "apple music api 401 Unauthorized"}}
+	p := &Player{sink: noopSink{}, provider: fake, queue: []provider.Track{{ID: "i.auth", Title: "Auth"}}, idx: 0}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+
+	st := waitState(t, sub, func(st player.State) bool { return len(st.Logs) > 0 })
+	if st.SkippedID != "" || strings.Contains(st.Error, "CONTENT_RESTRICTED") {
+		t.Fatalf("state = %q / skipped %q, want an auth failure, not a restriction", st.Error, st.SkippedID)
+	}
+	if st.Error != "playback failed: resolve status 401" {
+		t.Fatalf("state error = %q, want the sanitized API status", st.Error)
+	}
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[play] id=i.auth catalog=- stage=resolve class=status 401") {
+		t.Fatalf("debug log = %q, want the API status class", line)
+	}
+}
+
+// R1: a generic prepare failure is sanitized before it reaches the state that
+// the host logs and shows.
+func TestPrepareFailureIsSanitized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("SECRET http://internal.example/token"))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user"}
+	lic := license.NewClientWithHTTPClient(cfg, &http.Client{Transport: rewriteTransport{target: srv.URL, rt: http.DefaultTransport}})
+	streamer, err := NewStreamServer(nil, lic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = streamer.Close() }()
+
+	p := &Player{sink: noopSink{}, provider: &fakeCatalog{}, streamer: streamer, queue: []provider.Track{{ID: "1607", Title: "Song"}}, idx: 0}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+
+	st := waitState(t, sub, func(st player.State) bool { return len(st.Logs) > 0 })
+	if st.Error != "playback failed: prepare error" {
+		t.Fatalf("state error = %q, want a sanitized prepare failure", st.Error)
+	}
+	if strings.Contains(st.Error, "SECRET") || strings.Contains(st.Error, "http") {
+		t.Fatalf("state error leaked the raw failure: %q", st.Error)
+	}
+	line := strings.Join(st.Logs, "\n")
+	if !strings.Contains(line, "[play] id=1607 catalog=1607 stage=prepare class=error") {
+		t.Fatalf("debug log = %q, want the sanitized prepare class", line)
+	}
+	if strings.Contains(line, "SECRET") || strings.Contains(line, "http") {
+		t.Fatalf("the debug log leaked the raw failure: %q", line)
+	}
+}
+
+// R1: the player leaves the skip to the host, which owns Next for every engine.
+func TestSkipUnavailableLeavesAdvanceToHost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"songList":[]}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user"}
+	lic := license.NewClientWithHTTPClient(cfg, &http.Client{Transport: rewriteTransport{target: srv.URL, rt: http.DefaultTransport}})
+	streamer, err := NewStreamServer(nil, lic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = streamer.Close() }()
+
+	p := &Player{
+		sink:     noopSink{},
+		provider: &fakeCatalog{},
+		streamer: streamer,
+		queue: []provider.Track{
+			{ID: "i.one", CatalogID: "1", Title: "One"},
+			{ID: "i.two", CatalogID: "2", Title: "Two"},
+		},
+		idx: 0,
+	}
+	sub := p.Subscribe()
+	p.playTrack(p.queue[0])
+	waitState(t, sub, func(st player.State) bool { return st.SkippedID == "i.one" })
+
+	time.Sleep(100 * time.Millisecond)
+	if got := p.QueueIndex(); got != 0 {
+		t.Fatalf("queue index = %d, want 0: the player must not advance the skip itself", got)
+	}
+}
+
+// R1/R2: debug IDs keep Apple identifiers readable and hash anything that may
+// carry a path, a URL or free text.
+func TestLogIDIsSafe(t *testing.T) {
+	for _, id := range []string{"1607993324", "i.example", "l.abc123", "p.XY"} {
+		if got := player.LogID(id); got != id {
+			t.Errorf("LogID(%q) = %q, want it unchanged", id, got)
+		}
+	}
+	for _, id := range []string{"/home/u/My Music/a.flac", "https://cdn.example/x.jpg?sig=SECRET", "line\nbreak", "local:/tmp/a b.mp3"} {
+		got := player.LogID(id)
+		if !strings.HasPrefix(got, "h:") {
+			t.Errorf("LogID(%q) = %q, want an opaque hash", id, got)
+		}
+		for _, leak := range []string{"/", "SECRET", "\n", " ", "local:"} {
+			if strings.Contains(got, leak) {
+				t.Errorf("LogID(%q) = %q leaks %q", id, got, leak)
+			}
+		}
+	}
+	line := trackEvent("play", provider.Track{ID: "/home/u/a.flac"}, "https://cdn/x?sig=SECRET", "prepare", "error")
+	if strings.Contains(line, "/home") || strings.Contains(line, "SECRET") || strings.Contains(line, "https") {
+		t.Fatalf("trackEvent = %q, want both IDs hashed", line)
 	}
 }

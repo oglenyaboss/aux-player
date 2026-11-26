@@ -92,31 +92,32 @@ type vibeAIRun struct {
 	refill  bool
 	fresh   bool
 
-	tracks       []vibeai.Track
-	feed         *vibeFeed
-	staged       *vibeAIStaged
-	dropStaged   bool
-	served       map[string]vibeai.Track
-	pending      []vibeai.Outcome
-	pendingIDs   []string
-	savedSongs   []vibeAISavedSong
-	heardID      string
-	heardPos     time.Duration
-	heardTrack   provider.Track
-	portion      int
-	playlist     *vibeai.PlaylistPlan
-	playlistID   string
-	playlistName string
-	savedPortion int
-	autoplay     bool
-	autoplayID   string
-	later        *vibeai.Question
-	laterAnswers []vibeaiLaterAnswer
-	stream       bool
-	streamForID  string
-	follow       bool          // the session continues a manual selection: its first portion waits behind it
-	followSongs  []vibeai.Song // the selection, handed to the next fresh session as served
-	followName   string        // the selection's title, naming the next fresh session
+	tracks        []vibeai.Track
+	feed          *vibeFeed
+	staged        *vibeAIStaged
+	dropStaged    bool
+	served        map[string]vibeai.Track
+	pending       []vibeai.Outcome
+	pendingIDs    []string
+	pendingTracks []provider.Track
+	savedSongs    []vibeAISavedSong
+	heardID       string
+	heardPos      time.Duration
+	heardTrack    provider.Track
+	portion       int
+	playlist      *vibeai.PlaylistPlan
+	playlistID    string
+	playlistName  string
+	savedPortion  int
+	autoplay      bool
+	autoplayID    string
+	later         *vibeai.Question
+	laterAnswers  []vibeaiLaterAnswer
+	stream        bool
+	streamForID   string
+	follow        bool          // the session continues a manual selection: its first portion waits behind it
+	followSongs   []vibeai.Song // the selection, handed to the next fresh session as served
+	followName    string        // the selection's title, naming the next fresh session
 }
 
 type vibeaiLaterAnswer struct {
@@ -440,9 +441,14 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		if v.inflight > 0 {
 			v.inflight--
 		}
+		delete(v.pendingArt, msg.key)
 		if msg.err == nil && msg.img != nil {
 			v.st.SetCover(msg.key, msg.img)
+			delete(v.artTries, msg.key)
+		} else if msg.err != nil {
+			v.coverFailed(msg.key)
 		}
+		m.logCover(msg)
 		return nil
 
 	case stageStepMsg:
@@ -928,9 +934,10 @@ func (m *Model) setQueue(tracks []provider.Track) tea.Cmd {
 	m.musicLast = nil
 	if m.player == nil {
 		m.vibeAI.pendingIDs = ids
+		m.vibeAI.pendingTracks = tracks
 		return nil
 	}
-	return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
 }
 
 // appendQueue puts tracks at the end of the player queue.
@@ -943,19 +950,36 @@ func (m *Model) appendQueue(tracks []provider.Track) tea.Cmd {
 	m.queueIDs = append(m.queueIDs, ids...)
 	if m.player == nil {
 		m.vibeAI.pendingIDs = append(m.vibeAI.pendingIDs, ids...)
+		m.vibeAI.pendingTracks = append(m.vibeAI.pendingTracks, tracks...)
 		return nil
 	}
-	return m.playerCmd(func(p player.Player) error { return p.AppendQueue(ids) })
+	return m.playerCmd(func(p player.Player) error { return appendPlayerQueue(p, tracks, ids) })
+}
+
+// setPlayerQueue hands a whole track list to players that keep both IDs, and
+// the playback IDs to the ID-only engines.
+func setPlayerQueue(p player.Player, tracks []provider.Track, ids []string) error {
+	if q, ok := p.(player.TrackQueuer); ok {
+		return q.SetQueueTracks(tracks)
+	}
+	return p.SetQueue(ids)
+}
+
+func appendPlayerQueue(p player.Player, tracks []provider.Track, ids []string) error {
+	if q, ok := p.(player.TrackQueuer); ok {
+		return q.AppendQueueTracks(tracks)
+	}
+	return p.AppendQueue(ids)
 }
 
 // vibeAIFlushPending hands the player the queue that arrived before it was ready.
 func (m *Model) vibeAIFlushPending() tea.Cmd {
-	ids := m.vibeAI.pendingIDs
+	ids, tracks := m.vibeAI.pendingIDs, m.vibeAI.pendingTracks
 	if len(ids) == 0 || m.player == nil {
 		return nil
 	}
-	m.vibeAI.pendingIDs = nil
-	return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+	m.vibeAI.pendingIDs, m.vibeAI.pendingTracks = nil, nil
+	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
 }
 
 func (m *Model) vibeAISaveCmd() tea.Cmd {

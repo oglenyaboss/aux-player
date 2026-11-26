@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,11 +46,19 @@ type preparedNext struct {
 	duration  time.Duration
 }
 
+// catalogSource is the slice of the Apple provider the player needs to turn a
+// library ID into a catalog ID and to enrich bare tracks.
+type catalogSource interface {
+	ResolveCatalogSongID(ctx context.Context, libraryID string) (string, error)
+	GetCatalogTracks(ctx context.Context, ids []string) ([]provider.Track, error)
+	GetPlaylistTracks(ctx context.Context, playlistID string) ([]provider.Track, error)
+}
+
 // Player implements player.Player without a web browser, using an in-process
 // Widevine CDM and audio streaming pipeline.
 type Player struct {
 	cfg       *config.Config
-	provider  *apple.AppleProvider
+	provider  catalogSource
 	cdmEngine *cdm.CDM
 	licClient *license.Client
 	streamer  *StreamServer
@@ -79,6 +88,8 @@ type Player struct {
 	doneCh             chan struct{}
 	closeOnce          sync.Once
 }
+
+var _ player.TrackQueuer = (*Player)(nil)
 
 // ResetSessionExpired re-arms OnSessionExpired after a successful re-login.
 func (p *Player) ResetSessionExpired() {
@@ -138,7 +149,6 @@ func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)
 
 	p := &Player{
 		cfg:       cfg,
-		provider:  prov,
 		cdmEngine: cdmEngine,
 		licClient: licClient,
 		streamer:  streamer,
@@ -148,6 +158,9 @@ func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)
 			Volume:  1.0,
 			Bitrate: 256,
 		},
+	}
+	if prov != nil {
+		p.provider = prov
 	}
 
 	p.sink.OnStreamStart(func(uri string) {
@@ -328,6 +341,126 @@ func (p *Player) handleStreamStart(uri string) {
 	p.scheduleNextPrefetch()
 }
 
+// errNoCatalogMatch marks a library ID Apple has no catalog copy for.
+var errNoCatalogMatch = errors.New("library ID has no catalog match")
+
+// catalogIDFor returns the catalog ID playback should use: the known catalog
+// ID when the track carries one, the ID itself for catalog tracks, and the
+// resolved catalog ID for a bare library track. It only calls out to Apple for
+// a library ID that arrived without its catalog ID.
+func (p *Player) catalogIDFor(ctx context.Context, t provider.Track) (string, error) {
+	catalogID := t.CatalogID
+	if catalogID == "" {
+		catalogID = t.ID
+	}
+	if !strings.HasPrefix(catalogID, "i.") {
+		return catalogID, nil
+	}
+	if p.provider == nil {
+		return "", errNoCatalogMatch
+	}
+	resolved, err := p.provider.ResolveCatalogSongID(ctx, catalogID)
+	if err != nil {
+		return "", err
+	}
+	if resolved == "" {
+		return "", errNoCatalogMatch
+	}
+	return resolved, nil
+}
+
+// failureClass names a playback failure safely: a stage class such as timeout
+// or unauthorized, never the raw error, which may carry a URL or a token.
+func failureClass(ctx context.Context, err error) string {
+	if ctx != nil && ctx.Err() != nil {
+		return "canceled"
+	}
+	var apiErr *apple.APIError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, license.ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, license.ErrTrackUnavailable):
+		return "unavailable"
+	case errors.Is(err, errNoCatalogMatch), errors.Is(err, apple.ErrNoCatalogMatch):
+		return "unresolved"
+	case errors.As(err, &apiErr):
+		return fmt.Sprintf("status %d", apiErr.Status)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	return "error"
+}
+
+// trackEvent is one safe play/prefetch diagnostic: the operation, the IDs
+// actually used and, on failure, the stage and class.
+func trackEvent(op string, t provider.Track, catalog, stage, class string) string {
+	id := "-"
+	if t.ID != "" {
+		id = player.LogID(t.ID)
+	}
+	if catalog == "" {
+		catalog = "-"
+	} else {
+		catalog = player.LogID(catalog)
+	}
+	line := fmt.Sprintf("[%s] id=%s catalog=%s", op, id, catalog)
+	if stage != "" {
+		line += " stage=" + stage + " class=" + class
+	}
+	return line
+}
+
+// logPlay sends one safe play/prefetch line on the state channel.
+func (p *Player) logPlay(line string) {
+	p.mu.RLock()
+	s := p.state
+	p.mu.RUnlock()
+	p.bcast.SendLog(s, line)
+}
+
+// failPlayback reports a track that could not be prepared without claiming the
+// song is restricted: the state carries the stage and class, not the raw error.
+func (p *Player) failPlayback(ctx context.Context, t provider.Track, catalogID, stage string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	class := failureClass(ctx, err)
+	p.mu.Lock()
+	p.state.Loading = false
+	p.state.Playing = false
+	s := p.state
+	s.Error = "playback failed: " + stage + " " + class
+	p.mu.Unlock()
+	p.bcast.SendLog(s, trackEvent("play", t, catalogID, stage, class))
+}
+
+// skipUnavailable reports a track the storefront cannot play: the skipped ID
+// travels on the state, the reason stays a safe stage and class. The owner of
+// the skip is the host, which calls Next once for every restricted state.
+func (p *Player) skipUnavailable(t provider.Track, catalogID, stage, class string) {
+	skippedID := t.ID
+	if skippedID == "" {
+		skippedID = catalogID
+	}
+	p.mu.Lock()
+	p.state.Loading = false
+	s := p.state
+	if stage == "resolve" {
+		s.Error = "CONTENT_RESTRICTED: library track has no catalog match"
+	} else {
+		s.Error = "CONTENT_RESTRICTED: track unavailable"
+	}
+	s.SkippedID = skippedID
+	p.mu.Unlock()
+	p.bcast.SendLog(s, trackEvent("play", t, catalogID, stage, class))
+}
+
 func (p *Player) scheduleNextPrefetch() {
 	p.mu.Lock()
 	p.cancelPrefetchLocked()
@@ -346,16 +479,15 @@ func (p *Player) scheduleNextPrefetch() {
 	prefer256k := p.state.Bitrate >= 256
 	p.mu.Unlock()
 	go func() {
-		catalogID := nextTrack.CatalogID
-		if catalogID == "" {
-			catalogID = nextTrack.ID
-		}
-		if strings.HasPrefix(catalogID, "i.") && p.provider != nil {
-			if resolved, err := p.provider.ResolveCatalogSongID(ctx, catalogID); err == nil && resolved != "" {
-				catalogID = resolved
-				nextTrack.CatalogID = resolved
+		catalogID, err := p.catalogIDFor(ctx, nextTrack)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
+			p.logPlay(trackEvent("prefetch", nextTrack, "", "resolve", failureClass(ctx, err)))
+			return
 		}
+		nextTrack.CatalogID = catalogID
 		if nextTrack.Title == "" && p.provider != nil && catalogID != "" && !strings.HasPrefix(catalogID, "i.") {
 			if fetched, err := p.provider.GetCatalogTracks(ctx, []string{catalogID}); err == nil && len(fetched) > 0 {
 				meta := fetched[0]
@@ -366,6 +498,9 @@ func (p *Player) scheduleNextPrefetch() {
 		}
 		streamURL, duration, err := p.streamer.PrepareTrack(ctx, catalogID, prefer256k)
 		if err != nil || ctx.Err() != nil {
+			if err != nil && ctx.Err() == nil {
+				p.logPlay(trackEvent("prefetch", nextTrack, catalogID, "prepare", failureClass(ctx, err)))
+			}
 			return
 		}
 		p.mu.Lock()
@@ -385,6 +520,7 @@ func (p *Player) scheduleNextPrefetch() {
 		}
 		p.stagedPreps[streamURL] = prep
 		p.mu.Unlock()
+		p.logPlay(trackEvent("prefetch", nextTrack, catalogID, "", ""))
 		if p.sink != nil {
 			p.sink.SetNextURI(streamURL)
 		}
@@ -416,21 +552,24 @@ func (p *Player) playTrack(t provider.Track) {
 	p.bcast.Send(s)
 
 	go func() {
-		catalogID := t.CatalogID
-		if catalogID == "" {
-			catalogID = t.ID
-		}
-		// If it's a library ID (starts with "i."), resolve catalog ID
-		if strings.HasPrefix(catalogID, "i.") && p.provider != nil {
-			resolved, err := p.provider.ResolveCatalogSongID(ctx, catalogID)
-			if err == nil && resolved != "" {
-				catalogID = resolved
-				t.CatalogID = resolved
-				p.mu.Lock()
-				tCopy := t
-				p.state.Track = &tCopy
-				p.mu.Unlock()
+		catalogID, err := p.catalogIDFor(ctx, t)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
+			if errors.Is(err, errNoCatalogMatch) || errors.Is(err, apple.ErrNoCatalogMatch) {
+				p.skipUnavailable(t, "", "resolve", "unresolved")
+				return
+			}
+			p.failPlayback(ctx, t, "", "resolve", err)
+			return
+		}
+		if catalogID != t.CatalogID {
+			t.CatalogID = catalogID
+			p.mu.Lock()
+			tCopy := t
+			p.state.Track = &tCopy
+			p.mu.Unlock()
 		}
 
 		// Backfill full metadata (Title, Artist, Album, ArtworkURL, Duration)
@@ -465,36 +604,17 @@ func (p *Player) playTrack(t provider.Track) {
 				s := p.state
 				cb := p.OnSessionExpired
 				p.mu.Unlock()
-				p.bcast.Send(s)
+				p.bcast.SendLog(s, trackEvent("play", t, catalogID, "prepare", "unauthorized"))
 				if cb != nil {
 					p.sessionExpiredOnce.Do(func() { go cb() })
 				}
 				return
 			}
 			if errors.Is(err, license.ErrTrackUnavailable) {
-				skippedID := t.ID
-				if skippedID == "" {
-					skippedID = catalogID
-				}
-				p.mu.Lock()
-				p.state.Loading = false
-				s := p.state
-				s.Error = "CONTENT_RESTRICTED: " + err.Error()
-				s.SkippedID = skippedID
-				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll || p.state.ShuffleMode)
-				p.mu.Unlock()
-				p.bcast.SendLog(s, "[skip] "+skippedID)
-				if hasMore {
-					_ = p.Next()
-				}
+				p.skipUnavailable(t, catalogID, "prepare", "unavailable")
 				return
 			}
-			p.mu.Lock()
-			p.state.Loading = false
-			s := p.state
-			s.Error = err.Error()
-			p.mu.Unlock()
-			p.bcast.SendLog(s, "[error] "+err.Error())
+			p.failPlayback(ctx, t, catalogID, "prepare", err)
 			return
 		}
 
@@ -520,7 +640,7 @@ func (p *Player) playTrack(t provider.Track) {
 		s = p.state
 		p.mu.Unlock()
 		p.sink.PlayURI(streamURL)
-		p.bcast.Send(s)
+		p.bcast.SendLog(s, trackEvent("play", t, catalogID, "", ""))
 		p.scheduleNextPrefetch()
 	}()
 }
@@ -790,6 +910,35 @@ func (p *Player) resolveTracksForIDs(ctx context.Context, ids []string) []provid
 	return tracks
 }
 
+func (p *Player) replaceQueue(tracks []provider.Track) {
+	p.mu.Lock()
+	p.queue = tracks
+	p.idx = 0
+	t := p.queue[0]
+	p.mu.Unlock()
+
+	p.playTrack(t)
+}
+
+func (p *Player) appendTracks(tracks []provider.Track) {
+	p.mu.Lock()
+	wasEmpty := len(p.queue) == 0
+	wasEnded := p.ended && !p.state.Playing && !p.state.Loading
+	firstNewIdx := len(p.queue)
+	p.queue = append(p.queue, tracks...)
+	if wasEnded && len(tracks) > 0 {
+		p.idx = firstNewIdx
+		p.ended = false
+	}
+	p.mu.Unlock()
+
+	if (wasEmpty || wasEnded) && len(tracks) > 0 {
+		p.playTrack(tracks[0])
+	} else {
+		p.scheduleNextPrefetch()
+	}
+}
+
 func (p *Player) SetQueue(ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -798,15 +947,17 @@ func (p *Player) SetQueue(ids []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	tracks := p.resolveTracksForIDs(ctx, ids)
+	p.replaceQueue(p.resolveTracksForIDs(ctx, ids))
+	return nil
+}
 
-	p.mu.Lock()
-	p.queue = tracks
-	p.idx = 0
-	t := p.queue[0]
-	p.mu.Unlock()
-
-	p.playTrack(t)
+// SetQueueTracks replaces the queue with full tracks, so a library track keeps
+// its library ID and its catalog ID and playback needs no catalog lookup.
+func (p *Player) SetQueueTracks(tracks []provider.Track) error {
+	if len(tracks) == 0 {
+		return nil
+	}
+	p.replaceQueue(append([]provider.Track(nil), tracks...))
 	return nil
 }
 
@@ -849,24 +1000,17 @@ func (p *Player) AppendQueue(ids []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	tracks := p.resolveTracksForIDs(ctx, ids)
+	p.appendTracks(p.resolveTracksForIDs(ctx, ids))
+	return nil
+}
 
-	p.mu.Lock()
-	wasEmpty := len(p.queue) == 0
-	wasEnded := p.ended && !p.state.Playing && !p.state.Loading
-	firstNewIdx := len(p.queue)
-	p.queue = append(p.queue, tracks...)
-	if wasEnded && len(tracks) > 0 {
-		p.idx = firstNewIdx
-		p.ended = false
+// AppendQueueTracks appends full tracks, keeping a library track's catalog ID
+// for playback instead of asking Apple for it.
+func (p *Player) AppendQueueTracks(tracks []provider.Track) error {
+	if len(tracks) == 0 {
+		return nil
 	}
-	p.mu.Unlock()
-
-	if (wasEmpty || wasEnded) && len(tracks) > 0 {
-		p.playTrack(tracks[0])
-	} else {
-		p.scheduleNextPrefetch()
-	}
+	p.appendTracks(append([]provider.Track(nil), tracks...))
 	return nil
 }
 

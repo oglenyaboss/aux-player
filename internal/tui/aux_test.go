@@ -329,3 +329,28 @@ func TestAUXRestrictedSkips(t *testing.T) {
 		t.Errorf("errMsg = %q, want none: a restricted track is skipped silently", m.errMsg)
 	}
 }
+
+func TestAUXRestrictedShowsNotice(t *testing.T) {
+	mp := newMockPlayer()
+	m := auxModel(t, mp, nil, Options{})
+	stageIntoPlayer(m)
+	m.stateCh = nil // no blocking waitForState in the batch under test
+	_, cmd := m.Update(playerStateMsg{
+		Error: "CONTENT_RESTRICTED: track unavailable",
+		Track: &provider.Track{ID: "111", Title: "Lost Song", Artist: "Artist"},
+	})
+	runAll(cmd)
+	if !mp.nextCalled {
+		t.Fatal("CONTENT_RESTRICTED must skip to the next track")
+	}
+	if mp.nextCalls != 1 {
+		t.Fatalf("Next calls = %d, want exactly 1", mp.nextCalls)
+	}
+	for range 30 {
+		m.vibeAIP.m.st.Step(1.0 / 30)
+	}
+	frame := ansi.Strip(m.vibeAIP.m.Frame(120, 40))
+	if !strings.Contains(frame, "unavailable — skipped") || !strings.Contains(frame, "Lost Song") {
+		t.Errorf("the restricted skip notice is missing:\n%s", frame)
+	}
+}

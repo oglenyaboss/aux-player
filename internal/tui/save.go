@@ -95,6 +95,9 @@ func (m *Model) noteRecent(s player.State) {
 func (m *Model) pushRecent() {
 	rows := make([]stage.Track, len(m.recentTracks))
 	for i, t := range m.recentTracks {
+		if !musicUploaded(t) {
+			m.musicRemember(t)
+		}
 		rows[i] = stage.Track{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title}
 	}
 	m.vibeAIP.m.SetRecent(rows)

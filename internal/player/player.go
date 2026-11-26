@@ -1,6 +1,8 @@
 package player
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -91,4 +93,51 @@ type Player interface {
 type NextQueuer interface {
 	// PlayNext inserts the given track IDs straight after the current track.
 	PlayNext(ids []string) error
+}
+
+// TrackQueuer is implemented by players that take full tracks, not just IDs. A
+// library track keeps its library ID as ID and its catalog ID as CatalogID, so
+// the player never has to resolve one into the other before playback.
+type TrackQueuer interface {
+	SetQueueTracks(tracks []provider.Track) error
+	AppendQueueTracks(tracks []provider.Track) error
+}
+
+// LogID returns id unchanged when it is an Apple Music identifier and an opaque
+// hash otherwise, so a debug line never carries a local path, a URL or free text.
+func LogID(id string) string {
+	if isAppleID(id) {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "h:" + hex.EncodeToString(sum[:8])
+}
+
+func isAppleID(id string) bool {
+	if id == "" {
+		return false
+	}
+	if id[0] >= '0' && id[0] <= '9' {
+		for i := range len(id) {
+			if id[i] < '0' || id[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if len(id) < 3 || id[1] != '.' {
+		return false
+	}
+	switch id[0] {
+	case 'i', 'l', 'p', 's':
+	default:
+		return false
+	}
+	for i := 2; i < len(id); i++ {
+		c := id[i]
+		if c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || c > 'z' {
+			return false
+		}
+	}
+	return true
 }
