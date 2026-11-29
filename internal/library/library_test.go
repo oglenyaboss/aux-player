@@ -723,6 +723,79 @@ func TestNoteSavedDuringRefresh(t *testing.T) {
 	}
 }
 
+// A v1 catalog playlist on disk predates audio filtering, so a real Load must
+// treat it as a miss, call the catalog provider and persist a v2 answer. An
+// ordinary v1 library playlist keeps its file and its load behavior.
+func TestLoad_LegacyCatalogPlaylistCacheIsMiss(t *testing.T) {
+	fake := &fakeProvider{}
+	dir := t.TempDir()
+	s := Open(dir, fake, "tok")
+	now := time.Now()
+
+	writeFixture := func(k Kind, id string, e entry) {
+		t.Helper()
+		data, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := s.path(k, id)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixture(Playlist, "pl.video", entry{
+		Version: 1, Fetched: now, Checked: now,
+		Songs: []provider.Track{{ID: "102", Title: "Video"}},
+	})
+	writeFixture(Playlist, "p.1", entry{
+		Version: 1, Fetched: now, Checked: now,
+		Songs: []provider.Track{testTrack("101", false)},
+	})
+
+	ctx := context.Background()
+	r, err := s.Load(ctx, Playlist, "pl.video")
+	if err != nil {
+		t.Fatalf("Load legacy catalog playlist: %v", err)
+	}
+	if len(r.Songs) != 0 {
+		t.Fatalf("Load returned %+v, want no stale video tracks", r.Songs)
+	}
+	for _, tr := range r.Songs {
+		if tr.ID == "102" {
+			t.Errorf("Load leaked video track 102: %+v", tr)
+		}
+	}
+	if got := fake.callsFor("GetCatalogPlaylistTracks"); got != 1 {
+		t.Fatalf("GetCatalogPlaylistTracks called %d times, want 1", got)
+	}
+	if e := readStored(t, s, Playlist, "pl.video"); e.Version != 2 {
+		t.Errorf("fresh catalog playlist version = %d, want 2", e.Version)
+	}
+
+	reopened := Open(dir, fake, "tok")
+	r, err = reopened.Load(ctx, Playlist, "pl.video")
+	if err != nil || len(r.Songs) != 0 {
+		t.Fatalf("reopened Load = %v, %+v; want no tracks and no error", err, r.Songs)
+	}
+	if got := fake.callsFor("GetCatalogPlaylistTracks"); got != 1 {
+		t.Fatalf("reopened Load fetched the catalog playlist %d times, want 0 more", got-1)
+	}
+
+	r, err = reopened.Load(ctx, Playlist, "p.1")
+	if err != nil || len(r.Songs) != 1 || r.Songs[0].ID != "101" {
+		t.Fatalf("v1 library playlist Load = %v, %+v; want [101]", err, r.Songs)
+	}
+	if got := fake.callsFor("GetPlaylistTracks"); got != 0 {
+		t.Errorf("GetPlaylistTracks called %d times, want 0", got)
+	}
+	if e := readStored(t, reopened, Playlist, "p.1"); e.Version != 1 {
+		t.Errorf("library playlist version = %d, want the untouched v1", e.Version)
+	}
+}
+
 // A track AUX itself saved is the newest one, so fold puts it at the head of
 // the fresh-first songs.
 func TestFoldPutsNewTrackFirst(t *testing.T) {

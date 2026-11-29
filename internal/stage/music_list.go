@@ -595,6 +595,7 @@ func (m *Model) mlBack() {
 	m.mu.glideSnap, m.mu.cascT = true, m.t
 	switch {
 	case m.mu.list.query != "":
+		m.mlRestartArtistColl()
 		m.mlTypeQuery("")
 	case m.mu.coll != nil:
 		c := m.mu.coll
@@ -624,21 +625,47 @@ func (m *Model) mlBack() {
 	}
 }
 
+// mlRestartArtistColl reloads a still-loading artist ancestor whose request was
+// superseded by a debounced temporary search. An undebounced query never took the
+// generation, so its still-outstanding collection load is left alone.
+func (m *Model) mlRestartArtistColl() {
+	c := m.mu.coll
+	if c == nil || !c.loading || m.mu.reqColl || !m.artistDescendant() {
+		return
+	}
+	if t := &m.mu.tabs[MusicSearch]; m.mu.reqTab == MusicSearch && t.loading {
+		t.sent, t.loading, t.err = false, false, ""
+		m.mu.list.sentQ = ""
+	}
+	c.loading, c.err = true, ""
+	m.mu.reqTab, m.mu.reqColl = c.section, true
+	m.musicSend(c.section, &c.parent)
+}
+
 // mlRestoreSearch puts the search a collection was opened from back on esc: its
 // rows and the query they answer, not what a search typed inside the collection
-// replaced them with. A search still on its way is dropped with its answer.
+// replaced them with. A pending request that lost its generation is sent again;
+// a completed one is only restored, with its answer kept.
 func (m *Model) mlRestoreSearch(c *musicColl) {
 	m.mu.list.query = c.fromQ
 	m.mu.list.qSel, m.mu.list.more = c.fromSel, cloneKindMap(c.fromMore)
 	t := &m.mu.tabs[MusicSearch]
-	if t.query == c.fromQ {
+	if !c.fromPending && t.query == c.fromQ {
 		return
 	}
 	t.items = slices.Clone(c.from)
 	t.fresh = slices.Clone(c.from)
 	t.query = c.fromSentQ
-	t.sent, t.loading, t.err = len(c.from) > 0, false, ""
+	t.err = ""
 	m.mu.list.sentQ = c.fromSentQ
+	if c.fromPending {
+		t.sent, t.loading = true, true
+		m.mu.gen++
+		m.mu.reqTab, m.mu.reqColl = MusicSearch, false
+		m.send(MusicLoad{Gen: m.mu.gen, Section: MusicSearch, Query: c.fromSentQ})
+		return
+	}
+	t.sent, t.loading = len(c.from) > 0, false
 	m.mu.gen++
 	m.mu.reqTab, m.mu.reqColl = MusicSearch, false
 }
@@ -692,6 +719,7 @@ func (m *Model) mlPushColl(it MusicItem) {
 		t := &m.mu.tabs[MusicSearch]
 		c.from, c.fromSentQ = slices.Clone(t.items), t.query
 		c.fromSel, c.fromMore = m.mu.list.qSel, cloneKindMap(m.mu.list.more)
+		c.fromPending = t.sent && t.loading
 	}
 	if items, ok := m.mu.peek[parent.Key()]; ok {
 		c.items = slices.Clone(items)
@@ -1125,6 +1153,11 @@ func (m *Model) mlDrawBody(f *fb, x, y, w, h int, lines []mlLine, sel int) {
 		m.mlDrawGrid(f, x, y, w, h, lines, sel)
 		return
 	}
+	if c := m.mu.coll; h > 1 && m.artistRoot() && c != nil && c.err != "" && len(c.items) > 0 {
+		m.mlDrawLine(f, x, y, w, mlLine{kind: mlErr, h: 1, text: c.err}, false)
+		y++
+		h--
+	}
 	body, tail := mlAgentTail(lines)
 	tailH := mlLinesH(tail)
 	rowsH := max(0, h-tailH)
@@ -1506,7 +1539,8 @@ func (m *Model) mlDrawHero(f *fb, x, y, w int, l mlLine, sel bool) {
 // mlNumbered reports whether the row is a track of an opened collection: it takes a
 // number where the cover would stand.
 func (m *Model) mlNumbered(l mlLine) bool {
-	return l.kind == mlSong && l.it.Kind == MusicSong && m.mu.list.query == "" && m.mu.coll != nil
+	return l.kind == mlSong && l.it.Kind == MusicSong && m.mu.list.query == "" &&
+		m.mu.coll != nil && m.mu.coll.parent.Kind != MusicArtist
 }
 
 // mlBars are the three cells of the now-playing equalizer, still while paused.

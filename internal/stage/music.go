@@ -132,18 +132,19 @@ type musicTab struct {
 
 // musicColl is the rows of one opened artist, album or playlist.
 type musicColl struct {
-	parent    MusicItem
-	section   MusicSection
-	back      *musicColl  // the artist level under a nested collection
-	fromQ     string      // the search the collection was opened from, to come back to on esc
-	from      []MusicItem // the rows of that search, to put back on esc
-	fromSentQ string      // the query those rows answer
-	fromSel   int         // the query's starting row, saved with those rows
-	fromMore  map[MusicKind]bool
-	items     []MusicItem
-	err       string
-	loading   bool
-	sel       int
+	parent      MusicItem
+	section     MusicSection
+	back        *musicColl  // the artist level under a nested collection
+	fromQ       string      // the search the collection was opened from, to come back to on esc
+	from        []MusicItem // the rows of that search, to put back on esc
+	fromSentQ   string      // the query those rows answer
+	fromSel     int         // the query's starting row, saved with those rows
+	fromPending bool        // the saved search still had a request in flight
+	fromMore    map[MusicKind]bool
+	items       []MusicItem
+	err         string
+	loading     bool
+	sel         int
 }
 
 // The looks of the music screen: the full-screen list, a palette dropping over the
@@ -348,7 +349,7 @@ func (m *Model) MusicUpdate(sec MusicSection, parentKey string, items []MusicIte
 		t.items = sorted
 		swapped = true
 	}
-	if swapped && m.musicStyle() != musicStyleFull {
+	if swapped && m.musicStyle() != musicStyleFull && !m.artistRoot() {
 		m.mlReselect(selKey)
 	}
 }

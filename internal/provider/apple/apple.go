@@ -154,9 +154,12 @@ func (a *AppleProvider) do(req *http.Request, dst any) error {
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if resp.StatusCode >= 400 {
 		return &APIError{Status: resp.StatusCode, Message: formatAPIError(resp.StatusCode, resp.Status, body)}
+	}
+	if readErr != nil {
+		return fmt.Errorf("read response body: %w", readErr)
 	}
 	if dst == nil || len(body) == 0 {
 		return nil

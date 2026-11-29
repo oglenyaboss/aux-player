@@ -451,9 +451,13 @@ func TestArtistNestedQueryBackChain(t *testing.T) {
 		t.Fatalf("load = %+v, want the UTOPIA tracklist", child)
 	}
 
+	loadsBeforeBack := len(recorded[MusicLoad](r))
 	m.Key("esc", "")
 	if m.mu.list.query != "utopia" {
 		t.Fatalf("query after the first esc = %q, want utopia", m.mu.list.query)
+	}
+	if got := len(recorded[MusicLoad](r)); got != loadsBeforeBack {
+		t.Fatalf("leaving the child sent %d loads, want none for a completed query", got-loadsBeforeBack)
 	}
 	if l, ok := m.mlSelected(); !ok || l.it.ID != "1699712635" {
 		t.Fatalf("selection after the first esc = %+v, want UTOPIA", l)
@@ -462,6 +466,9 @@ func TestArtistNestedQueryBackChain(t *testing.T) {
 	m.Key("esc", "")
 	if m.mu.list.query != "" || m.mu.coll == nil || m.mu.coll.parent.Kind != MusicArtist {
 		t.Fatalf("after the second esc: query=%q coll=%+v", m.mu.list.query, m.mu.coll)
+	}
+	if got := len(recorded[MusicLoad](r)); got != loadsBeforeBack {
+		t.Fatalf("restoring a completed query sent %d loads, want none", got-loadsBeforeBack)
 	}
 	if l, ok := m.mlSelected(); !ok || l.it.ID != "1421241217" || l.it.Shelf != ArtistFeaturedAlbums {
 		t.Fatalf("selection after the second esc = %+v, want the original shelf row", l)
@@ -679,9 +686,13 @@ func TestArtistNestedArtistKeepsScene(t *testing.T) {
 		t.Fatalf("play all = %+v, want the nested artist's album", r.acts)
 	}
 
+	loadsBeforeBack := len(recorded[MusicLoad](r))
 	m.Key("esc", "")
 	if m.mu.list.query != "kid cudi" {
 		t.Fatalf("query after esc = %q, want the temporary artist search", m.mu.list.query)
+	}
+	if got := len(recorded[MusicLoad](r)); got != loadsBeforeBack {
+		t.Fatalf("leaving the nested artist sent %d loads, want none for a completed query", got-loadsBeforeBack)
 	}
 	if l, ok := m.mlSelected(); !ok || l.it.ID != "987654321" {
 		t.Fatalf("selection after esc = %+v, want the artist B row", l)
@@ -689,6 +700,9 @@ func TestArtistNestedArtistKeepsScene(t *testing.T) {
 	m.Key("esc", "")
 	if m.mu.list.query != "" || m.mu.coll == nil || m.mu.coll.parent.ID != "549236696" {
 		t.Fatalf("after the second esc: query=%q coll=%+v", m.mu.list.query, m.mu.coll)
+	}
+	if got := len(recorded[MusicLoad](r)); got != loadsBeforeBack {
+		t.Fatalf("restoring the completed artist query sent %d loads, want none", got-loadsBeforeBack)
 	}
 	if l, ok := m.mlSelected(); !ok || l.it.ID != "1421241217" {
 		t.Fatalf("selection = %+v, want the original row in artist A", l)
@@ -735,5 +749,290 @@ func TestArtistErrorRetryAndEmpty(t *testing.T) {
 		if strings.Contains(frame, heading) {
 			t.Errorf("an empty artist shows a fake %q heading:\n%s", heading, frame)
 		}
+	}
+}
+
+// R1: a search typed before the artist arrives supersedes its generation; leaving
+// that query must reissue the artist load, and the cancelled query must be sendable
+// again without letting the stale answers into the visible shelves.
+func TestArtistEscRestartsSupersededArtistLoad(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	m.Key("enter", "")
+	artist := mlLastLoad(t, r)
+	if artist.Parent == nil || artist.Parent.ID != "549236696" {
+		t.Fatalf("load = %+v, want the artist load", artist)
+	}
+	mlType(m, "utopia")
+	steps(m, 0.4)
+	search := mlLastLoad(t, r)
+	if search.Parent != nil || search.Query != "utopia" {
+		t.Fatalf("load = %+v, want the utopia search", search)
+	}
+	loadsBefore := len(recorded[MusicLoad](r))
+
+	m.Key("esc", "")
+	loads := recorded[MusicLoad](r)
+	if len(loads) != loadsBefore+1 {
+		t.Fatalf("leaving the query sent %d loads, want one artist restart: %+v", len(loads)-loadsBefore, loads)
+	}
+	restart := loads[len(loads)-1]
+	if restart.Parent == nil || restart.Parent.Kind != MusicArtist || restart.Parent.ID != "549236696" {
+		t.Fatalf("restart = %+v, want a fresh load of artist 549236696", restart)
+	}
+	if restart.Gen == artist.Gen || restart.Gen == search.Gen {
+		t.Fatalf("restart gen = %d, want a new generation over %d and %d", restart.Gen, artist.Gen, search.Gen)
+	}
+
+	m.MusicRows(artist.Gen, []MusicItem{mlShelfRow("stale.artist", MusicPlaylist, "Stale artist shelf", "", 0, 1)}, "")
+	m.MusicRows(search.Gen, []MusicItem{mlShelfRow("stale.search", MusicAlbum, "Stale search answer", "", 0, 1)}, "")
+	frame := stripANSI(m.View())
+	if strings.Contains(frame, "Stale artist shelf") || strings.Contains(frame, "Stale search answer") {
+		t.Fatalf("a stale answer replaced the loading artist:\n%s", frame)
+	}
+	if !m.mu.coll.loading {
+		t.Fatal("the restarted artist stopped loading before its answer arrived")
+	}
+	m.MusicRows(restart.Gen, mlArtistRows(), "")
+	if m.mu.coll.loading {
+		t.Fatal("the restarted artist is still loading after its answer")
+	}
+	frame = stripANSI(m.View())
+	if !strings.Contains(frame, "Travis Scott Essentials") {
+		t.Fatalf("the restarted artist lost its shelves:\n%s", frame)
+	}
+
+	mlType(m, "utopia")
+	steps(m, 0.4)
+	again := mlLastLoad(t, r)
+	if again.Parent != nil || again.Query != "utopia" || again.Gen <= restart.Gen {
+		t.Fatalf("retyped query load = %+v, want a fresh utopia search", again)
+	}
+	m.MusicRows(again.Gen, []MusicItem{mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19)}, "")
+	if frame = stripANSI(m.View()); !strings.Contains(frame, "UTOPIA") {
+		t.Fatalf("the retyped query lost its answer:\n%s", frame)
+	}
+}
+
+// R1: an undebounced query has not sent a request, so leaving it must not
+// duplicate the artist load that is still in flight.
+func TestArtistEscKeepsUndebouncedArtistLoad(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	m.Key("enter", "")
+	artist := mlLastLoad(t, r)
+	mlType(m, "utopia")
+	steps(m, 0.1)
+	loadsBefore := len(recorded[MusicLoad](r))
+
+	m.Key("esc", "")
+	loads := recorded[MusicLoad](r)
+	if len(loads) != loadsBefore || loads[len(loads)-1].Gen != artist.Gen {
+		t.Fatalf("undebounced esc sent %d loads, want the original gen %d: %+v", len(loads)-loadsBefore, artist.Gen, loads)
+	}
+	m.MusicRows(artist.Gen, mlArtistRows(), "")
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "Travis Scott Essentials") {
+		t.Fatalf("the original artist answer was lost:\n%s", frame)
+	}
+}
+
+// R1: a child opened from a submitted but unanswered query remembers that the
+// search is pending; back restores the query with a fresh request and keeps the
+// rows and the highlight until the new answer arrives.
+func TestArtistEscRestartsSavedPendingSearch(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlType(m, "utopia")
+	steps(m, 0.4)
+	search := mlLastLoad(t, r)
+	if search.Query != "utopia" || search.Parent != nil {
+		t.Fatalf("load = %+v, want the pending utopia search", search)
+	}
+	m.Key("home", "")
+	m.Key("ctrl+k", "")
+	m.Key("enter", "")
+	child := mlLastLoad(t, r)
+	if child.Parent == nil || child.Parent.ID != "pl.prefix" {
+		t.Fatalf("load = %+v, want the playlist opened from the old rows", child)
+	}
+	loadsBefore := len(recorded[MusicLoad](r))
+
+	m.Key("esc", "")
+	loads := recorded[MusicLoad](r)
+	if len(loads) != loadsBefore+1 {
+		t.Fatalf("back sent %d loads, want one fresh search: %+v", len(loads)-loadsBefore, loads)
+	}
+	restart := loads[len(loads)-1]
+	if restart.Parent != nil || restart.Query != "utopia" || restart.Gen <= child.Gen {
+		t.Fatalf("restore = %+v, want a new utopia search load", restart)
+	}
+	if m.mu.list.query != "utopia" || !m.mu.tabs[MusicSearch].loading {
+		t.Fatalf("query=%q loading=%v after restore, want a pending utopia search", m.mu.list.query, m.mu.tabs[MusicSearch].loading)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "pl.prefix" {
+		t.Fatalf("selection = %+v, want the row kept from before the child", l)
+	}
+
+	m.MusicRows(child.Gen, []MusicItem{mlShelfRow("s.late", MusicSong, "Late child track", "", 0, 0)}, "")
+	m.MusicRows(search.Gen, []MusicItem{mlShelfRow("stale.search", MusicAlbum, "Stale search answer", "", 0, 1)}, "")
+	frame := stripANSI(m.View())
+	if strings.Contains(frame, "Late child track") || strings.Contains(frame, "Stale search answer") {
+		t.Fatalf("a stale answer replaced the restored search:\n%s", frame)
+	}
+	m.MusicRows(restart.Gen, []MusicItem{mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19)}, "")
+	if m.mu.tabs[MusicSearch].loading {
+		t.Fatal("the restored search is still loading after its answer")
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1699712635" {
+		t.Fatalf("selection = %+v, want the UTOPIA answer row", l)
+	}
+	frame = stripANSI(m.View())
+	if !strings.Contains(frame, "UTOPIA") {
+		t.Fatalf("the restored search answer is not visible:\n%s", frame)
+	}
+}
+
+// R2: a failed refresh keeps the old shelves and the highlight, but the error
+// and its retry hint stay visible while that artist is on screen. The narrow
+// frame scrolls to a late shelf so a scrolled-away or index-shifting error fails.
+func TestArtistRefreshErrorKeepsShelves(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	m.SetSize(100, 30)
+	mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+	beforeIndex := m.mu.list.sel
+	before := m.mlLines()[beforeIndex]
+	if before.it.ID != "1699712635" || before.it.Shelf != ArtistAlbums {
+		t.Fatalf("line = %+v, want the Albums UTOPIA row", before)
+	}
+	m.Key("ctrl+r", "")
+	retry := mlLastLoad(t, r)
+	if retry.Parent == nil || retry.Parent.Kind != MusicArtist || retry.Parent.ID != "549236696" {
+		t.Fatalf("retry = %+v, want the artist reload", retry)
+	}
+	m.MusicRows(retry.Gen, nil, "Apple Music: unavailable")
+	frame := stripANSI(m.View())
+	for _, want := range []string{"Apple Music: unavailable", "ctrl+r", "альбомы", "UTOPIA"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("the failed refresh view loses %q:\n%s", want, frame)
+		}
+	}
+	if got := len(m.mu.coll.items); got != len(mlArtistRows()) {
+		t.Fatalf("the failed refresh kept %d shelf rows, want %d", got, len(mlArtistRows()))
+	}
+	afterIndex := m.mu.list.sel
+	afterLines := m.mlLines()
+	if afterIndex != beforeIndex || afterLines[afterIndex].it.ID != before.it.ID || afterLines[afterIndex].it.Shelf != ArtistAlbums {
+		t.Fatalf("selection moved from %+v to %+v at %d", before, afterLines[afterIndex], afterIndex)
+	}
+	if marked := mlMarked(m); !strings.Contains(marked, "UTOPIA") {
+		t.Errorf("the highlight is not on the kept Albums shelf: %q", marked)
+	}
+
+	m.MusicRows(mlLastLoad(t, r).Gen, mlArtistRows(), "")
+	if frame = stripANSI(m.View()); strings.Contains(frame, "Apple Music: unavailable") {
+		t.Errorf("a successful reload kept the old error:\n%s", frame)
+	}
+	if after := m.mu.list.sel; after != beforeIndex {
+		t.Errorf("a successful reload moved the selection to %d, want %d", after, beforeIndex)
+	}
+}
+
+// R3: a late update of an unrelated library tab must not reselect the same
+// catalog ID on another artist shelf.
+func TestArtistLateLibraryUpdateKeepsShelf(t *testing.T) {
+	m, r := paletteRU(t, 160, 45)
+	m.JumpPlay(threeTracks(), 0, 0)
+	m.Key("m", "m")
+	steps(m, 0.2)
+	m.Key("enter", "")
+	fav := mlLastLoad(t, r)
+	m.MusicRows(fav.Gen, []MusicItem{mlShelfRow("s1", MusicSong, "One", "", 0, 0)}, "")
+	mlType(m, "travis scott")
+	steps(m, 0.4)
+	m.MusicRows(mlLastLoad(t, r).Gen, mlArtistSearchRows(), "")
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+	before, ok := m.mlSelected()
+	if !ok || before.it.Shelf != ArtistAlbums {
+		t.Fatalf("selection = %+v, want the UTOPIA album shelf", before)
+	}
+
+	m.MusicUpdate(MusicFavorites, "", []MusicItem{mlShelfRow("s2", MusicSong, "Two", "", 0, 0)})
+	after, ok := m.mlSelected()
+	if !ok || after.it.ID != before.it.ID || after.it.Shelf != ArtistAlbums {
+		t.Fatalf("selection = %+v, want %+v", after, before)
+	}
+	frame := stripANSI(m.View())
+	if !strings.Contains(frame, "альбомы") || !strings.Contains(frame, "UTOPIA") {
+		t.Fatalf("the artist shelf is not visible after the update:\n%s", frame)
+	}
+	if marked := mlMarked(m); !strings.Contains(marked, "UTOPIA") {
+		t.Errorf("the highlight jumped off UTOPIA: %q", marked)
+	}
+}
+
+// R4: a Top Songs row on the artist level takes an artwork cell, not a number
+// counted over all shelves, while a real tracklist keeps its ordinal numbers.
+func TestArtistTopSongsUseArtwork(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistTopSongs, "1150135924")
+	mlSolidCover(t, m, "1150135924", 255, 0, 255)
+	line, ok := m.mlSelected()
+	if !ok || line.it.ID != "1150135924" {
+		t.Fatalf("selection = %+v, want goosebumps", line)
+	}
+	if m.mlNumbered(line) {
+		t.Fatal("a Top Songs row is numbered over the whole artist detail")
+	}
+	steps(m, 0.8) // let the row cascade finish before reading its artwork pixels
+	f := m.render()
+	artX, y := -1, -1
+	for yy := m.h - 1; yy >= 0; yy-- {
+		row := []rune(rowText(f, yy, 0, m.w))
+		if !strings.Contains(string(row), "goosebumps") {
+			continue
+		}
+		for i, ch := range row {
+			if ch == '▀' {
+				artX, y = i, yy
+				break
+			}
+		}
+		if y >= 0 {
+			break
+		}
+	}
+	if y < 0 {
+		t.Fatal("goosebumps is not visible in the artist frame")
+	}
+	art := 0
+	for px := artX; px < artX+4; px++ {
+		for py := y * 2; py < y*2+4; py++ {
+			c := f.pixelAt(px, py)
+			if c.r > 0.8 && c.b > 0.8 && c.g < 0.2 {
+				art++
+			}
+		}
+	}
+	if art == 0 {
+		t.Fatalf("goosebumps has no artwork where its number used to be (row %d)", y)
+	}
+	for l := range strings.SplitSeq(stripANSI(m.View()), "\n") {
+		if strings.Contains(l, "goosebumps") && strings.Contains(l, "10 goosebumps") {
+			t.Fatalf("goosebumps kept its bogus rank: %q", l)
+		}
+	}
+
+	mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+	m.Key("ctrl+k", "")
+	m.Key("enter", "")
+	child := mlLastLoad(t, r)
+	m.MusicRows(child.Gen, []MusicItem{mlShelfRow("s.hyaena", MusicSong, "HYAENA", "UTOPIA", 0, 0)}, "")
+	track, ok := m.mlSelected()
+	if !ok || !m.mlNumbered(track) {
+		t.Fatalf("track line = %+v, want a numbered child track", track)
+	}
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "01 HYAENA") {
+		t.Fatalf("the album track lost its number:\n%s", frame)
 	}
 }

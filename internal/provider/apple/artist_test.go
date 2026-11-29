@@ -2,11 +2,13 @@ package apple_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/provider"
 )
@@ -290,6 +292,33 @@ func TestGetArtist_FailedPageFailsTheCall(t *testing.T) {
 	d, err := newTestProvider(t, srv).GetArtist(context.Background(), "549236696")
 	if err == nil {
 		t.Fatalf("GetArtist = %d album(s), nil error; want an error, not a partial shelf", len(d.Albums))
+	}
+}
+
+// A continuation page that sends headers but stalls until the deadline must
+// fail the whole detail call, not yield a shelf that looks complete.
+func TestGetArtist_StalledContinuationBodyFailsTheCall(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/catalog/us/artists/549236696" {
+			views := fullArtistViewsJSON()
+			views["full-albums"].(map[string]any)["next"] = "/v1/catalog/us/artists/549236696/view/full-albums?offset=1"
+			writeJSON(t, w, detailJSON(views))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	d, err := newTestProvider(t, srv).GetArtist(ctx, "549236696")
+	if d != nil {
+		t.Fatalf("GetArtist returned detail %+v, want nil after a stalled page", d)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetArtist error = %v, want a wrapped context.DeadlineExceeded", err)
 	}
 }
 

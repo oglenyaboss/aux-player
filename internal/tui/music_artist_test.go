@@ -101,14 +101,20 @@ func artistTestModel(t *testing.T, p provider.Provider) (*Model, *mockPlayer) {
 	return m, mp
 }
 
-// artistSearch types the query through the real palette and waits for its answer.
-func artistSearch(t *testing.T, m *Model) {
+// artistTypeQuery types one query through the real palette and waits for its answer.
+func artistTypeQuery(t *testing.T, m *Model, query string) {
 	t.Helper()
-	for _, r := range "travis scott" {
+	for _, r := range query {
 		musicFeed(t, m, press(m, string(r)))
 	}
 	m.vibeAIP.m.st.Step(0.3)
 	musicFeed(t, m, m.vibeAIP.m.flush())
+}
+
+// artistSearch types the Travis Scott query through the real palette.
+func artistSearch(t *testing.T, m *Model) {
+	t.Helper()
+	artistTypeQuery(t, m, "travis scott")
 }
 
 func artistRetry(m *Model) tea.Cmd {
@@ -137,8 +143,15 @@ func TestMusicArtistSearchRowsCached(t *testing.T) {
 		t.Fatalf("Search calls = %d, want one: %v", got, p.calls)
 	}
 
+	// A distinct debounced query clears the stage's last-sent query so the
+	// repeated Travis Scott search really goes through the host's cache branch.
 	musicFeed(t, m, press(m, "esc"))
-	artistSearch(t, m)
+	artistTypeQuery(t, m, "x")
+	if got := p.callCount("Search:x"); got != 1 {
+		t.Fatalf("distinct search made %d calls, want one: %v", got, p.calls)
+	}
+	musicFeed(t, m, press(m, "esc"))
+	artistTypeQuery(t, m, "travis scott")
 	frame = musicFrame(m, 0.4)
 	for _, want := range []string{"artists", "Travis Scott"} {
 		if !strings.Contains(frame, want) {
@@ -148,8 +161,11 @@ func TestMusicArtistSearchRowsCached(t *testing.T) {
 	if got := m.vibeAIP.m.artURL["549236696"]; got != "https://example.test/search.jpg" {
 		t.Errorf("cached artwork = %q, want the original search URL", got)
 	}
+	if got := p.callCount("Search:x"); got != 1 {
+		t.Errorf("the distinct search made %d provider calls, want one: %v", got, p.calls)
+	}
 	if got := p.callCount("Search:travis scott"); got != 1 {
-		t.Fatalf("repeated search made %d calls, want one: %v", got, p.calls)
+		t.Fatalf("repeated search made %d provider calls, want one: %v", got, p.calls)
 	}
 }
 
