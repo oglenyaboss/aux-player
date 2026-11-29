@@ -63,8 +63,16 @@ func (m *Model) drawMusicPalette(f *fb) {
 	}
 	lines := m.mlLines()
 	x, y, w, h := m.mlPaletteGeom()
+	scene := m.artistRoot() && m.mlSceneFits()
+	if scene {
+		x, y, w, h = m.mlArtistSceneGeom()
+	}
 	p := newFB(w, h)
-	m.mlPanel(p, lines, m.mu.list.sel)
+	if scene {
+		m.mlScenePanel(p, lines, m.mu.list.sel)
+	} else {
+		m.mlPanel(p, lines, m.mu.list.sel)
+	}
 	y -= int(math.Round((1 - a) * 2))
 	m.mlShadow(f, x, y, w, h, a)
 	mlBlit(f, p, x, y, a)

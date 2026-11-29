@@ -2,6 +2,7 @@ package stage
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -127,8 +128,9 @@ type mlLine struct {
 	text string
 	sec  MusicSection
 	it   MusicItem
-	pos  int  // the index of the item in the current list
-	hero bool // the top result of a search
+	pos  int    // the index of the item in the current list
+	hero bool   // the top result of a search
+	note string // the second line of an artist shelf row
 }
 
 func (l mlLine) height() int { return max(1, l.h) }
@@ -263,6 +265,8 @@ func (m *Model) mlLines() []mlLine {
 	switch {
 	case len(c.items) > 0 && c.grouped && c.query != "":
 		out = m.mlSearchLines(c)
+	case len(c.items) > 0 && m.artistRoot():
+		return m.mlArtistLines(c)
 	case len(c.items) > 0:
 		last := MusicKind(-1)
 		for i, it := range c.items {
@@ -296,13 +300,32 @@ func (m *Model) mlHeroH() int {
 	return 4
 }
 
-// mlHeroIndex picks the top result: the first collection whose title starts with the
-// query, then the first row that does, then the first row.
+// mlHeroIndex picks the top result the usual way, except when an exact artist
+// answers the query: then that artist wins over prefix matches, unless an album
+// of exactly the same name is present.
 func mlHeroIndex(items []MusicItem, query string) int {
 	if len(items) == 0 {
 		return -1
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
+	exactArtist, exactAlbum := -1, -1
+	for i, it := range items {
+		if !strings.EqualFold(it.Title, q) {
+			continue
+		}
+		if it.Kind == MusicArtist && exactArtist < 0 {
+			exactArtist = i
+		}
+		if it.Kind == MusicAlbum && exactAlbum < 0 {
+			exactAlbum = i
+		}
+	}
+	if exactArtist >= 0 {
+		if exactAlbum >= 0 {
+			return exactAlbum
+		}
+		return exactArtist
+	}
 	for i, it := range items {
 		if it.Kind != MusicSong && strings.HasPrefix(strings.ToLower(it.Title), q) {
 			return i
@@ -325,15 +348,26 @@ func mlGroupCap(k MusicKind) int {
 }
 
 // mlSearchLines is the search: the top result card, then the groups of the rest in
-// the host's order, each capped until the user asks for all of it.
+// the host's order, each capped until the user asks for all of it. An artist hero
+// is the first row of its own group instead of a second copy under top result.
 func (m *Model) mlSearchLines(c mlState) []mlLine {
 	hero := mlHeroIndex(c.items, c.query)
-	out := []mlLine{
-		{kind: mlHead, h: 1, text: tr("лучшее совпадение", "top result")},
-		{kind: mlSong, h: m.mlHeroH(), it: c.items[hero], pos: hero, hero: true},
+	var out []mlLine
+	if c.items[hero].Kind != MusicArtist {
+		out = append(out,
+			mlLine{kind: mlHead, h: 1, text: tr("лучшее совпадение", "top result")},
+			mlLine{kind: mlSong, h: m.mlHeroH(), it: c.items[hero], pos: hero, hero: true},
+		)
 	}
 	var kinds []MusicKind
-	var seen [3]bool
+	var seen [4]bool
+	for _, it := range c.items {
+		if it.Kind == MusicArtist {
+			seen[MusicArtist] = true
+			kinds = append(kinds, MusicArtist)
+			break
+		}
+	}
 	for _, it := range c.items {
 		if !seen[it.Kind] {
 			seen[it.Kind] = true
@@ -342,21 +376,35 @@ func (m *Model) mlSearchLines(c mlState) []mlLine {
 	}
 	for _, k := range kinds {
 		var idx []int
+		if k == MusicArtist {
+			for i, it := range c.items {
+				if it.Kind == k && i == hero {
+					idx = append(idx, i)
+				}
+			}
+		}
 		for i, it := range c.items {
-			if i != hero && it.Kind == k {
+			if it.Kind == k && i != hero {
 				idx = append(idx, i)
 			}
 		}
 		if len(idx) == 0 {
 			continue
 		}
-		out = append(out, mlLine{kind: mlGap, h: 1}, mlLine{kind: mlHead, h: 1, text: musicKindLabel(k)})
+		if len(out) > 0 {
+			out = append(out, mlLine{kind: mlGap, h: 1})
+		}
+		out = append(out, mlLine{kind: mlHead, h: 1, text: musicKindLabel(k)})
 		shown := idx
 		if limit := mlGroupCap(k); len(idx) > limit && !m.mu.list.more[k] {
 			shown = idx[:limit]
 		}
 		for _, i := range shown {
-			out = append(out, mlLine{kind: mlSong, h: m.mlRowH(), it: c.items[i], pos: i})
+			l := mlLine{kind: mlSong, h: m.mlRowH(), it: c.items[i], pos: i}
+			if i == hero {
+				l.h, l.hero = m.mlHeroH(), true
+			}
+			out = append(out, l)
 		}
 		if hidden := len(idx) - len(shown); hidden > 0 {
 			out = append(out, mlLine{kind: mlMore, h: 1, it: MusicItem{Kind: k}, pos: hidden})
@@ -550,6 +598,17 @@ func (m *Model) mlBack() {
 		m.mlTypeQuery("")
 	case m.mu.coll != nil:
 		c := m.mu.coll
+		if c.back != nil {
+			m.mu.gen++ // the child's answer cannot replace the artist rows
+			m.mu.reqColl = false
+			m.mu.coll = c.back
+			m.mu.list.sel, m.mu.gridTop = m.mlPop(), 0
+			if c.fromQ != "" {
+				m.mlRestoreSearch(c)
+			}
+			m.mlSettle()
+			break
+		}
 		m.mu.coll = nil
 		m.mu.list.sel, m.mu.gridTop = m.mlPop(), 0
 		if c.fromQ != "" {
@@ -570,6 +629,7 @@ func (m *Model) mlBack() {
 // replaced them with. A search still on its way is dropped with its answer.
 func (m *Model) mlRestoreSearch(c *musicColl) {
 	m.mu.list.query = c.fromQ
+	m.mu.list.qSel, m.mu.list.more = c.fromSel, cloneKindMap(c.fromMore)
 	t := &m.mu.tabs[MusicSearch]
 	if t.query == c.fromQ {
 		return
@@ -581,6 +641,13 @@ func (m *Model) mlRestoreSearch(c *musicColl) {
 	m.mu.list.sentQ = c.fromSentQ
 	m.mu.gen++
 	m.mu.reqTab, m.mu.reqColl = MusicSearch, false
+}
+
+func cloneKindMap(src map[MusicKind]bool) map[MusicKind]bool {
+	if src == nil {
+		return nil
+	}
+	return maps.Clone(src)
 }
 
 func (m *Model) mlPush(sel int) { m.mu.list.ret = append(m.mu.list.ret, sel) }
@@ -609,6 +676,10 @@ func (m *Model) mlPushSection(sec MusicSection) {
 // mlPushColl opens the tracks of an album or a playlist. A collection opened from
 // the search takes its query out of the list so the tracks show; esc puts it back.
 func (m *Model) mlPushColl(it MusicItem) {
+	var back *musicColl
+	if m.mu.coll != nil && m.artistDescendant() {
+		back = m.mu.coll
+	}
 	m.mlPush(m.mu.list.sel)
 	parent := it
 	sec, fromQ := m.mu.tab, ""
@@ -616,10 +687,11 @@ func (m *Model) mlPushColl(it MusicItem) {
 		sec, fromQ = MusicSearch, q
 		m.mu.list.query = ""
 	}
-	c := &musicColl{parent: parent, section: sec, fromQ: fromQ}
+	c := &musicColl{parent: parent, section: sec, fromQ: fromQ, back: back}
 	if fromQ != "" {
 		t := &m.mu.tabs[MusicSearch]
 		c.from, c.fromSentQ = slices.Clone(t.items), t.query
+		c.fromSel, c.fromMore = m.mu.list.qSel, cloneKindMap(m.mu.list.more)
 	}
 	if items, ok := m.mu.peek[parent.Key()]; ok {
 		c.items = slices.Clone(items)
@@ -661,7 +733,7 @@ func (m *Model) mlRetry() {
 	case c.coll != nil:
 		col := c.coll
 		switch {
-		case col.err != "":
+		case col.err != "" || col.parent.Kind == MusicArtist:
 			col.loading, col.err = true, ""
 			m.mu.reqTab, m.mu.reqColl = col.section, true
 			m.musicSend(col.section, &col.parent)
@@ -720,6 +792,10 @@ func (m *Model) mlEnter() {
 			m.MusicNotice(l.it.Unplayable)
 			return
 		}
+		if l.it.Kind == MusicArtist {
+			m.mlPushColl(l.it)
+			return
+		}
 		if l.it.Kind != MusicSong {
 			if m.mlPlaysAll(l.it) {
 				m.send(MusicPlayAll{Item: l.it})
@@ -733,16 +809,20 @@ func (m *Model) mlEnter() {
 }
 
 // mlPlaysAll is whether enter starts the row as a whole: an album of the search,
-// the top result included, instead of opening its tracklist.
+// the top result included, or of the artist shelves instead of its tracklist.
+// A library album still opens.
 func (m *Model) mlPlaysAll(it MusicItem) bool {
-	return it.Kind == MusicAlbum && m.mu.list.query != ""
+	if it.Kind != MusicAlbum {
+		return false
+	}
+	return m.mu.list.query != "" || m.artistRoot()
 }
 
 // mlPlay sends the row to the host: a song of a collection plays with it, a song of a
 // list of them plays alone.
 func (m *Model) mlPlay(l mlLine) {
 	c := m.mlState()
-	if c.single {
+	if c.single || m.artistRoot() {
 		m.send(MusicPlay{Items: []MusicItem{l.it}, Start: 0})
 	} else {
 		from := &MusicItem{Kind: MusicPlaylist, Title: tr("избранное", "favorites")}
@@ -760,6 +840,9 @@ func (m *Model) mlPlay(l mlLine) {
 func (m *Model) mlAppend() {
 	l, ok := m.mlSelected()
 	if !ok || (l.kind != mlSong && l.kind != mlTile) {
+		return
+	}
+	if l.it.Kind == MusicArtist {
 		return
 	}
 	if l.it.Unplayable != "" {
@@ -892,7 +975,9 @@ func (m *Model) musicListKey(k, text string) bool {
 	case "ctrl+e":
 		m.mlAppend()
 	case "ctrl+n":
-		m.mlToggleFollow()
+		if l, ok := m.mlSelected(); !ok || l.it.Kind != MusicArtist {
+			m.mlToggleFollow()
+		}
 	case "ctrl+s":
 		m.mlCycleSort()
 	case "right":
@@ -1292,6 +1377,7 @@ func (m *Model) mlDrawItem(f *fb, x, y, w int, l mlLine, sel bool) {
 	bad := it.Unplayable != ""
 	cur := m.musicCurrent(it)
 	num := m.mlNumbered(l)
+	note := l.note
 	m.mlRowTint(f, x, y, w, h, sel, bad)
 	if !sel && cur && !num {
 		f.put(x, y, '♪', m.th.a1)
@@ -1344,7 +1430,10 @@ func (m *Model) mlDrawItem(f *fb, x, y, w int, l mlLine, sel bool) {
 		n += 2
 	}
 	if h > 1 {
-		line := it.Artist
+		line := note
+		if line == "" {
+			line = it.Artist
+		}
 		if acc != "" {
 			if line != "" {
 				line += " · "
@@ -1623,11 +1712,11 @@ func (m *Model) mlBarCaps() [][2]string {
 	default:
 		caps = append(caps, [2]string{"↵", tr("играть", "play")})
 	}
-	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" {
+	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
 		caps = append(caps, [2]string{"ctrl+n", m.mlFollowLabel()})
 	}
 	if m.musicStyle() == musicStylePalette {
-		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" {
+		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
 			caps = append(caps, [2]string{"ctrl+e", tr("в очередь", "queue")})
 		}
 		if !ok || l.kind != mlMore {

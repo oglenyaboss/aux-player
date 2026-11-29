@@ -13,6 +13,19 @@ const (
 	MusicSong MusicKind = iota
 	MusicAlbum
 	MusicPlaylist
+	MusicArtist
+)
+
+// ArtistShelf is the named section an artist row came from.
+type ArtistShelf uint8
+
+const (
+	ArtistFeaturedPlaylists ArtistShelf = iota + 1
+	ArtistFeaturedAlbums
+	ArtistLatestRelease
+	ArtistTopSongs
+	ArtistAlbums
+	ArtistSingles
 )
 
 // MusicSection is the tab the rows belong to.
@@ -35,9 +48,10 @@ type MusicItem struct {
 	Sub        string // "2023 · album"
 	Album      string // the album of a song; the album eggs match on it
 	Dur        float64
-	Count      int    // tracks in a collection
-	Fav        bool   // in Favorites; the favorites sort puts these first
-	Unplayable string // why it cannot play here; "" plays
+	Count      int         // tracks in a collection
+	Shelf      ArtistShelf // the artist shelf of this row, 0 for ordinary rows
+	Fav        bool        // in Favorites; the favorites sort puts these first
+	Unplayable string      // why it cannot play here; "" plays
 }
 
 // Key is the cover and theme key of the row: ID when set, otherwise Artist + " " + Title.
@@ -116,13 +130,16 @@ type musicTab struct {
 	sel     int
 }
 
-// musicColl is the tracks of one opened album or playlist.
+// musicColl is the rows of one opened artist, album or playlist.
 type musicColl struct {
 	parent    MusicItem
 	section   MusicSection
+	back      *musicColl  // the artist level under a nested collection
 	fromQ     string      // the search the collection was opened from, to come back to on esc
 	from      []MusicItem // the rows of that search, to put back on esc
 	fromSentQ string      // the query those rows answer
+	fromSel   int         // the query's starting row, saved with those rows
+	fromMore  map[MusicKind]bool
 	items     []MusicItem
 	err       string
 	loading   bool
@@ -444,8 +461,14 @@ func (m *Model) musicHighlight() (MusicItem, bool) {
 }
 
 // musicPreviewItem is what the right column shows: inside a collection its cover, otherwise the highlight.
+// On an artist level the highlight follows the listener instead: the portrait stays in the rail.
 func (m *Model) musicPreviewItem() (MusicItem, bool) {
 	if c := m.mu.coll; c != nil {
+		if m.artistRoot() || (m.mu.list.query != "" && m.artistDescendant()) {
+			if it, ok := m.musicHighlight(); ok {
+				return it, true
+			}
+		}
 		return c.parent, true
 	}
 	return m.musicHighlight()
@@ -695,6 +718,8 @@ func musicKindLabel(k MusicKind) string {
 		return tr("альбомы", "albums")
 	case MusicPlaylist:
 		return tr("плейлисты", "playlists")
+	case MusicArtist:
+		return tr("артисты", "artists")
 	}
 	return tr("песни", "songs")
 }

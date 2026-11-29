@@ -34,6 +34,9 @@ func (m *Model) mlMenuItems() []mlMenuEntry {
 	if !ok || (l.kind != mlSong && l.kind != mlTile) {
 		return []mlMenuEntry{settings}
 	}
+	if l.it.Kind == MusicArtist {
+		return []mlMenuEntry{{mlMenuOpen, tr("открыть", "open")}, settings}
+	}
 	if l.it.Kind == MusicSong {
 		return []mlMenuEntry{
 			{mlMenuPlay, tr("играть", "play")},
@@ -141,6 +144,10 @@ func (m *Model) mlMenuChoose() {
 	case mlMenuFavorite:
 		m.send(MusicSave{Item: l.it, Favorites: true})
 	case mlMenuPlayAll:
+		if l.it.Unplayable != "" {
+			m.MusicNotice(l.it.Unplayable)
+			return
+		}
 		m.send(MusicPlayAll{Item: l.it})
 	case mlMenuFollow:
 		m.mlToggleFollow()

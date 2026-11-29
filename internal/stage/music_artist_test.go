@@ -1,0 +1,739 @@
+package stage
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"strings"
+	"testing"
+)
+
+func mlShelfRow(id string, kind MusicKind, title, sub string, shelf ArtistShelf, count int) MusicItem {
+	return MusicItem{ID: id, Kind: kind, Title: title, Sub: sub, Shelf: shelf, Count: count}
+}
+
+// mlArtistSearchRows is a search with one exact artist, a prefix playlist and an
+// ordinary album: the artist is the hero and still gets its own named group.
+func mlArtistSearchRows() []MusicItem {
+	return []MusicItem{
+		mlShelfRow("pl.prefix", MusicPlaylist, "Travis Scott Mix", "Apple Music", 0, 12),
+		{ID: "549236696", Kind: MusicArtist, Title: "Travis Scott", Sub: "Hip-Hop/Rap"},
+		mlShelfRow("alb.other", MusicAlbum, "Huncho Jack", "2017", 0, 13),
+	}
+}
+
+// mlArtistRows is the host's six tagged shelves. UTOPIA appears twice on purpose.
+func mlArtistRows() []MusicItem {
+	return []MusicItem{
+		mlShelfRow("pl.essentials", MusicPlaylist, "Travis Scott Essentials", "Apple Music", ArtistFeaturedPlaylists, 45),
+		mlShelfRow("pl.video", MusicPlaylist, "Travis Scott Video Essentials", "Apple Music", ArtistFeaturedPlaylists, 5),
+		mlShelfRow("pl.astro", MusicPlaylist, "Travis Scott's Astronomical Set List", "Apple Music", ArtistFeaturedPlaylists, 5),
+		mlShelfRow("pl.utopia", MusicPlaylist, "Travis Scott's Utopia Tour Presents", "Apple Music", ArtistFeaturedPlaylists, 22),
+		mlShelfRow("pl.flipped", MusicPlaylist, "Travis Scott: Flipped", "Apple Music", ArtistFeaturedPlaylists, 40),
+		mlShelfRow("pl.sing", MusicPlaylist, "Travis Scott: Sing", "Apple Music", ArtistFeaturedPlaylists, 15),
+		mlShelfRow("1421241217", MusicAlbum, "ASTROWORLD", "2018", ArtistFeaturedAlbums, 17),
+		mlShelfRow("alb.birds", MusicAlbum, "Birds In The Trap Sing McKnight", "2016", ArtistFeaturedAlbums, 14),
+		mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", ArtistLatestRelease, 19),
+		mlShelfRow("1150135924", MusicSong, "goosebumps", "ASTROWORLD", ArtistTopSongs, 0),
+		mlShelfRow("s.sicko", MusicSong, "SICKO MODE", "ASTROWORLD", ArtistTopSongs, 0),
+		mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", ArtistAlbums, 19),
+		mlShelfRow("1792323325", MusicAlbum, "SICKO MODE Single", "2019", ArtistSingles, 2),
+	}
+}
+
+// mlArtistSearch opens the palette and lands the query that leads to the artist.
+func mlArtistSearch(t *testing.T) (*Model, *recorder) {
+	t.Helper()
+	m, r := paletteRU(t, 160, 45)
+	m.JumpPlay(threeTracks(), 0, 0)
+	m.Key("m", "m")
+	steps(m, 0.2)
+	mlType(m, "travis scott")
+	steps(m, 0.4)
+	m.MusicRows(mlLastLoad(t, r).Gen, mlArtistSearchRows(), "")
+	return m, r
+}
+
+// mlEnterArtist opens the highlighted artist and lands its shelves.
+func mlEnterArtist(t *testing.T, m *Model, r *recorder, rows []MusicItem) int {
+	t.Helper()
+	if l, ok := m.mlSelected(); !ok || l.it.Kind != MusicArtist || l.it.ID != "549236696" {
+		t.Fatalf("selection = %+v, want the Travis Scott artist row", l)
+	}
+	m.Key("enter", "")
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.Kind != MusicArtist || load.Parent.ID != "549236696" {
+		t.Fatalf("load = %+v, want the artist parent 549236696", load)
+	}
+	m.MusicRows(load.Gen, rows, "")
+	steps(m, 0.3)
+	return load.Gen
+}
+
+func mlSelectArtistRow(t *testing.T, m *Model, shelf ArtistShelf, id string) {
+	t.Helper()
+	for range len(m.mlLines()) {
+		if l, ok := m.mlSelected(); ok && l.it.ID == id && l.it.Shelf == shelf {
+			return
+		}
+		m.Key("down", "")
+	}
+	t.Fatalf("no row %q of shelf %d under the highlight", id, shelf)
+}
+
+func mlSolidCover(t *testing.T, m *Model, key string, r, g, b uint8) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	m.SetCover(key, img)
+}
+
+func mlHeads(lines []mlLine) []string {
+	var out []string
+	for _, l := range lines {
+		if l.kind == mlHead {
+			out = append(out, l.text)
+		}
+	}
+	return out
+}
+
+// R1: the artist joins search as its own first group, once selectable, with the
+// hero treatment; enter opens it and artist rows offer no playback or queue.
+func TestPaletteArtistSearchGroup(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	lines := m.mlLines()
+	heads := mlHeads(lines)
+	if len(heads) == 0 || heads[0] != "артисты" {
+		t.Fatalf("search heads = %q, want the artists group first", heads)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "549236696" || !l.hero || l.h != m.mlHeroH() {
+		t.Fatalf("selection = %+v, want the artist hero", l)
+	}
+	n := 0
+	for _, l := range lines {
+		if mlSelectable(l.kind) && l.it.ID == "549236696" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the artist is %d selectable rows, want one", n)
+	}
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "артисты") || !strings.Contains(frame, "Travis Scott") {
+		t.Fatalf("the artist group is not visible:\n%s", frame)
+	}
+
+	m.Key("ctrl+k", "")
+	menu := stripANSI(m.View())
+	for _, want := range []string{"открыть", "настройки"} {
+		if !strings.Contains(menu, want) {
+			t.Errorf("the artist menu loses %q:\n%s", want, menu)
+		}
+	}
+	for _, gone := range []string{"играть всё", "в очередь"} {
+		if strings.Contains(menu, gone) {
+			t.Errorf("the artist menu still offers %q:\n%s", gone, menu)
+		}
+	}
+	if strings.Contains(stripANSI(m.View()), "ctrl+e") {
+		t.Errorf("the artist bar still offers queue:\n%s", stripANSI(m.View()))
+	}
+	m.Key("enter", "")
+	if load := mlLastLoad(t, r); load.Parent == nil || load.Parent.ID != "549236696" {
+		t.Fatalf("the art menu's open = %+v, want the artist", load)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the art menu played all %+v", got)
+	}
+	m.Key("esc", "")
+	before := len(recorded[MusicLoad](r))
+	m.Key("enter", "")
+	load := mlLastLoad(t, r)
+	if len(recorded[MusicLoad](r)) != before+1 || load.Parent == nil || load.Parent.Kind != MusicArtist || load.Parent.ID != "549236696" {
+		t.Fatalf("load = %+v, want one MusicLoad of the artist", load)
+	}
+	if got := recorded[MusicPlay](r); len(got) != 0 {
+		t.Errorf("the artist played %+v, want no playback", got)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the artist played all %+v, want no playback", got)
+	}
+	if got := recorded[MusicAppend](r); len(got) != 0 {
+		t.Errorf("the artist queued %+v, want no queue", got)
+	}
+	if got := recorded[MusicFollow](r); len(got) != 0 {
+		t.Errorf("the artist sent %+v, want no follow prompt", got)
+	}
+}
+
+// R1: an exact artist passes a prefix collection, but an exactly named album
+// still takes the top result over the artist.
+func TestPaletteArtistHeroPrecedence(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "549236696" {
+		t.Fatalf("selection = %+v, want the exact artist over the prefix playlist", l)
+	}
+
+	rows := []MusicItem{
+		mlShelfRow("pl.prefix", MusicPlaylist, "Travis Scott Mix", "Apple Music", 0, 12),
+		mlShelfRow("alb.exact", MusicAlbum, "Travis Scott", "2023", 0, 19),
+		{ID: "549236696", Kind: MusicArtist, Title: "Travis Scott", Sub: "Hip-Hop/Rap"},
+	}
+	m2, _ := mlSearchWithRows(t, "travis scott", rows)
+	if l, ok := m2.mlSelected(); !ok || l.it.ID != "alb.exact" {
+		t.Fatalf("selection = %+v, want the exact album", l)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the search itself played all: %+v", got)
+	}
+}
+
+// R2/B: the scene keeps a square portrait rail, every tagged shelf in editorial
+// order with real metadata, and the shared input and action bar.
+func TestArtistSceneShelvesAndPortrait(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlSolidCover(t, m, "549236696", 255, 0, 0)
+	mlEnterArtist(t, m, r, mlArtistRows())
+
+	frame := stripANSI(m.View())
+	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "плейлисты артиста", "лучшие альбомы", "последний релиз", "ctrl+k", "назад"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("the scene loses %q:\n%s", want, frame)
+		}
+	}
+	wantHeads := []string{
+		"плейлисты артиста", "лучшие альбомы", "последний релиз",
+		"лучшие песни", "альбомы", "синглы и EP",
+	}
+	if got := mlHeads(m.mlLines()); !eqStrings(got, wantHeads) {
+		t.Fatalf("shelf heads = %q, want %q", got, wantHeads)
+	}
+	counts := map[ArtistShelf]int{}
+	for _, l := range m.mlLines() {
+		if l.kind == mlSong && l.it.Shelf != 0 {
+			counts[l.it.Shelf]++
+			if l.note != l.it.Sub {
+				t.Errorf("row %q note = %q, want %q", l.it.Title, l.note, l.it.Sub)
+			}
+		}
+	}
+	for shelf, want := range map[ArtistShelf]int{
+		ArtistFeaturedPlaylists: 6, ArtistFeaturedAlbums: 2, ArtistLatestRelease: 1,
+		ArtistTopSongs: 2, ArtistAlbums: 1, ArtistSingles: 1,
+	} {
+		if counts[shelf] != want {
+			t.Errorf("shelf %d has %d rows, want %d", shelf, counts[shelf], want)
+		}
+	}
+
+	x, y, w, h := m.mlArtistSceneGeom()
+	_, _, pw, ph := m.mlPaletteGeom()
+	if w <= pw || h <= ph {
+		t.Fatalf("scene geom = %dx%d, want wider/taller than the palette %dx%d", w, h, pw, ph)
+	}
+	f := m.render()
+	red := 0
+	for yy := y + 3; yy < y+3+13; yy++ {
+		for xx := x + 2; xx < x+28; xx++ {
+			if c := f.at(xx, yy); c != nil && c.pix && c.fg.r > 0.9 && c.fg.g < 0.1 && c.fg.b < 0.1 {
+				red++
+			}
+		}
+	}
+	if red < 300 {
+		t.Fatalf("the rail shows %d cells of the artist's cover, want a square pixel block", red)
+	}
+	row := mlRowOf(m, "ASTROWORLD")
+	if row < 0 || !strings.Contains(rowText(f, row+1, x, w), "2018 · альбом · 17") {
+		t.Errorf("ASTROWORLD loses its year and count:\n%s", frame)
+	}
+	row = mlRowOf(m, "Travis Scott Essentials")
+	if row < 0 || !strings.Contains(rowText(f, row+1, x, w), "Apple Music · плейлист · 45") {
+		t.Errorf("the Essentials playlist loses its curator and count:\n%s", frame)
+	}
+}
+
+// R2/B: absent shelves leave no heading, and a narrow frame still scrolls to
+// the later shelves without losing the rail or the action bar.
+func TestArtistSceneMissingShelvesAndScroll(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	rows := []MusicItem{
+		mlShelfRow("pl.essentials", MusicPlaylist, "Travis Scott Essentials", "Apple Music", ArtistFeaturedPlaylists, 45),
+		mlShelfRow("1421241217", MusicAlbum, "ASTROWORLD", "2018", ArtistFeaturedAlbums, 17),
+		mlShelfRow("1150135924", MusicSong, "goosebumps", "ASTROWORLD", ArtistTopSongs, 0),
+		mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", ArtistAlbums, 19),
+	}
+	mlEnterArtist(t, m, r, rows)
+	frame := stripANSI(m.View())
+	for _, gone := range []string{"последний релиз", "синглы и EP"} {
+		if strings.Contains(frame, gone) {
+			t.Errorf("the absent shelf still has a heading %q:\n%s", gone, frame)
+		}
+	}
+	if got, want := mlHeads(m.mlLines()), []string{"плейлисты артиста", "лучшие альбомы", "лучшие песни", "альбомы"}; !eqStrings(got, want) {
+		t.Fatalf("shelf heads = %q, want %q", got, want)
+	}
+
+	narrow, nr := paletteRU(t, 100, 30)
+	narrow.JumpPlay(threeTracks(), 0, 0)
+	narrow.Key("m", "m")
+	steps(narrow, 0.2)
+	mlType(narrow, "travis scott")
+	steps(narrow, 0.4)
+	narrow.MusicRows(mlLastLoad(t, nr).Gen, mlArtistSearchRows(), "")
+	mlEnterArtist(t, narrow, nr, mlArtistRows())
+	mlSelectArtistRow(t, narrow, ArtistAlbums, "1699712635")
+	steps(narrow, 0.3)
+	frame = stripANSI(narrow.View())
+	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "лучшие песни", "альбомы", "ctrl+k", "назад"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("the narrow scene loses %q:\n%s", want, frame)
+		}
+	}
+	x, y, _, _ := narrow.mlArtistSceneGeom()
+	f := narrow.render()
+	pix := 0
+	for yy := y + 3; yy < y+3+12; yy++ {
+		for xx := x + 2; xx < x+26; xx++ {
+			if c := f.at(xx, yy); c != nil && c.pix {
+				pix++
+			}
+		}
+	}
+	if pix < 200 {
+		t.Errorf("the narrow scene has only %d portrait pixels", pix)
+	}
+}
+
+// R3: an album of the artist shelves uses the same defaults as the same album
+// in a direct search: play all on enter, open from ctrl+k, queue with ctrl+e.
+func TestArtistAlbumActionsMatchSearch(t *testing.T) {
+	for _, origin := range []string{"search", "artist"} {
+		t.Run(origin, func(t *testing.T) {
+			newModel := func() (*Model, *recorder) {
+				if origin == "search" {
+					m, r := mlSearchWithRows(t, "utopia", []MusicItem{
+						mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19),
+					})
+					return m, r
+				}
+				m, r := mlArtistSearch(t)
+				mlEnterArtist(t, m, r, mlArtistRows())
+				mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+				return m, r
+			}
+
+			m, r := newModel()
+			m.Key("enter", "")
+			alls := recorded[MusicPlayAll](r)
+			if len(alls) != 1 || alls[0].Item.ID != "1699712635" {
+				t.Fatalf("play all = %+v, want UTOPIA 1699712635", r.acts)
+			}
+			if got := recorded[MusicPlay](r); len(got) != 0 {
+				t.Errorf("enter played %+v, want play all alone", got)
+			}
+
+			m, r = newModel()
+			m.Key("ctrl+k", "")
+			m.Key("enter", "")
+			load := mlLastLoad(t, r)
+			if load.Parent == nil || load.Parent.ID != "1699712635" {
+				t.Fatalf("load = %+v, want the UTOPIA tracklist", load)
+			}
+			if got := recorded[MusicPlayAll](r); len(got) != 0 {
+				t.Errorf("opening played all %+v", got)
+			}
+			if got := recorded[MusicPlay](r); len(got) != 0 {
+				t.Errorf("opening played %+v", got)
+			}
+
+			m, r = newModel()
+			m.Key("ctrl+e", "")
+			apps := recorded[MusicAppend](r)
+			if len(apps) != 1 || apps[0].Item.ID != "1699712635" {
+				t.Fatalf("appends = %+v, want MusicAppend{1699712635}", r.acts)
+			}
+		})
+	}
+}
+
+// R3: an editorial playlist opens its tracks without playing, and a top song
+// plays alone instead of the whole shelf.
+func TestArtistPlaylistAndTopSongActions(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistFeaturedPlaylists, "pl.essentials")
+	m.Key("enter", "")
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.Kind != MusicPlaylist || load.Parent.ID != "pl.essentials" {
+		t.Fatalf("load = %+v, want the Essentials tracklist", load)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the playlist played all %+v", got)
+	}
+	if got := recorded[MusicPlay](r); len(got) != 0 {
+		t.Errorf("the playlist played %+v", got)
+	}
+
+	m2, r2 := mlArtistSearch(t)
+	mlEnterArtist(t, m2, r2, mlArtistRows())
+	mlSelectArtistRow(t, m2, ArtistTopSongs, "1150135924")
+	m2.Key("enter", "")
+	plays := recorded[MusicPlay](r2)
+	if len(plays) != 1 || len(plays[0].Items) != 1 || plays[0].Items[0].ID != "1150135924" || plays[0].Start != 0 {
+		t.Fatalf("plays = %+v, want the one goosebumps track at start 0", r2.acts)
+	}
+	if got := recorded[MusicPlayAll](r2); len(got) != 0 {
+		t.Errorf("the top song played the whole shelf: %+v", got)
+	}
+}
+
+// R4: leaving a child opened from the artist restores the exact shelf row, and
+// a child answer arriving after esc cannot replace the shelves.
+func TestArtistBackDropsLateChild(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+	m.Key("ctrl+k", "")
+	m.Key("enter", "")
+	child := mlLastLoad(t, r)
+	if child.Parent == nil || child.Parent.ID != "1699712635" {
+		t.Fatalf("load = %+v, want the album tracklist", child)
+	}
+
+	m.Key("esc", "")
+	if c := m.mu.coll; c == nil || c.parent.Kind != MusicArtist || c.back != nil {
+		t.Fatalf("collection after esc = %+v, want the artist root", c)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1699712635" || l.it.Shelf != ArtistAlbums {
+		t.Fatalf("selection after esc = %+v, want the exact UTOPIA shelf row", l)
+	}
+	m.MusicRows(child.Gen, []MusicItem{mlShelfRow("s.hyaena", MusicSong, "HYAENA", "UTOPIA", 0, 0)}, "")
+	if frame := stripANSI(m.View()); strings.Contains(frame, "HYAENA") {
+		t.Errorf("the late child answer reached the artist shelf:\n%s", frame)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1699712635" || l.it.Shelf != ArtistAlbums {
+		t.Fatalf("selection after the late answer = %+v", l)
+	}
+
+	m.Key("esc", "")
+	if m.mu.coll != nil || m.mu.list.query != "travis scott" {
+		t.Fatalf("after the second esc: coll=%+v query=%q", m.mu.coll, m.mu.list.query)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "549236696" {
+		t.Fatalf("selection = %+v, want the artist in the original search", l)
+	}
+}
+
+// R4: a temporary query inside the artist has its own restore step before the
+// shelf row and the original search come back.
+func TestArtistNestedQueryBackChain(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistFeaturedAlbums, "1421241217")
+	mlType(m, "utopia")
+	steps(m, 0.4)
+	q := mlLastLoad(t, r)
+	if q.Parent != nil || q.Query != "utopia" {
+		t.Fatalf("load = %+v, want the temporary utopia search", q)
+	}
+	m.MusicRows(q.Gen, []MusicItem{mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19)}, "")
+	m.Key("home", "")
+	mlSelectRow(t, m, "1699712635")
+	m.Key("ctrl+k", "")
+	m.Key("enter", "")
+	child := mlLastLoad(t, r)
+	if child.Parent == nil || child.Parent.ID != "1699712635" {
+		t.Fatalf("load = %+v, want the UTOPIA tracklist", child)
+	}
+
+	m.Key("esc", "")
+	if m.mu.list.query != "utopia" {
+		t.Fatalf("query after the first esc = %q, want utopia", m.mu.list.query)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1699712635" {
+		t.Fatalf("selection after the first esc = %+v, want UTOPIA", l)
+	}
+
+	m.Key("esc", "")
+	if m.mu.list.query != "" || m.mu.coll == nil || m.mu.coll.parent.Kind != MusicArtist {
+		t.Fatalf("after the second esc: query=%q coll=%+v", m.mu.list.query, m.mu.coll)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1421241217" || l.it.Shelf != ArtistFeaturedAlbums {
+		t.Fatalf("selection after the second esc = %+v, want the original shelf row", l)
+	}
+	m.MusicRows(child.Gen, []MusicItem{mlShelfRow("s.late", MusicSong, "Late track", "UTOPIA", 0, 0)}, "")
+	if frame := stripANSI(m.View()); strings.Contains(frame, "Late track") {
+		t.Errorf("the late child answer replaced the artist rows:\n%s", frame)
+	}
+
+	m.Key("esc", "")
+	if m.mu.coll != nil || m.mu.list.query != "travis scott" {
+		t.Fatalf("after the third esc: coll=%+v query=%q", m.mu.coll, m.mu.list.query)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "549236696" {
+		t.Fatalf("selection = %+v, want the artist in the original search", l)
+	}
+}
+
+func mlDetailText(m *Model) string {
+	x, y, w, h := m.mlPaletteGeom()
+	if m.artistRoot() && m.mlSceneFits() {
+		x, y, w, h = m.mlArtistSceneGeom()
+		x += w - 1 - musicDetailW
+	} else {
+		x += 1 + m.mlListW(w-2) + musicDetailGap
+	}
+	f := m.render()
+	var out strings.Builder
+	for yy := y + 3; yy < y+h-3 && yy < f.h; yy++ {
+		out.WriteString(rowText(f, yy, x, musicDetailW))
+		out.WriteString("\n")
+	}
+	return out.String()
+}
+
+// R2/B: the right pane follows the artist's selection, while a child tracklist
+// keeps the collection cover instead of the selected song.
+func TestArtistDetailFollowsSelection(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistFeaturedAlbums, "1421241217")
+	steps(m, 0.4)
+	if got := mlDetailText(m); !strings.Contains(got, "ASTROWORLD") {
+		t.Fatalf("the detail pane does not follow the album:\n%s", got)
+	}
+	mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
+	steps(m, 0.4)
+	if got := mlDetailText(m); !strings.Contains(got, "UTOPIA") || strings.Contains(got, "ASTROWORLD") {
+		t.Fatalf("the detail pane kept the old album:\n%s", got)
+	}
+
+	mlType(m, "utopia")
+	steps(m, 0.4)
+	q := mlLastLoad(t, r)
+	m.MusicRows(q.Gen, []MusicItem{mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19)}, "")
+	m.Key("home", "")
+	steps(m, 0.4)
+	if got := mlDetailText(m); !strings.Contains(got, "UTOPIA") {
+		t.Fatalf("the detail pane left the query's selection:\n%s", got)
+	}
+
+	m.Key("ctrl+k", "")
+	m.Key("enter", "")
+	child := mlLastLoad(t, r)
+	m.MusicRows(child.Gen, []MusicItem{mlShelfRow("s.hyaena", MusicSong, "HYAENA", "UTOPIA", 0, 0)}, "")
+	steps(m, 0.4)
+	if got := mlDetailText(m); !strings.Contains(got, "UTOPIA") || strings.Contains(got, "HYAENA") {
+		t.Fatalf("the tracklist detail pane is not the parent album:\n%s", got)
+	}
+}
+
+// The exact-artist preference must not change a query that has no exact artist:
+// the first non-song prefix still leads, even when a song title matches exactly.
+func TestArtistHeroKeepsNonArtistSearch(t *testing.T) {
+	rows := []MusicItem{
+		musicSong("s.utopia", "Travis Scott", "UTOPIA", 200),
+		mlShelfRow("alb.deluxe", MusicAlbum, "UTOPIA Deluxe", "2023", 0, 19),
+		{ID: "artist.one", Kind: MusicArtist, Title: "Other Artist", Sub: "Rock"},
+		{ID: "artist.two", Kind: MusicArtist, Title: "Another Artist", Sub: "Pop"},
+	}
+	m, r := mlSearchWithRows(t, "utopia", rows)
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "alb.deluxe" || !l.hero {
+		t.Fatalf("selection = %+v, want the UTOPIA Deluxe album hero", l)
+	}
+	m.Key("enter", "")
+	alls := recorded[MusicPlayAll](r)
+	if len(alls) != 1 || alls[0].Item.ID != "alb.deluxe" {
+		t.Fatalf("play all = %+v, want the album prefix hero", r.acts)
+	}
+}
+
+// An exact album of the same name keeps the top result when an exact artist is
+// also present.
+func TestArtistHeroExactAlbumWins(t *testing.T) {
+	rows := []MusicItem{
+		{ID: "artist.549", Kind: MusicArtist, Title: "UTOPIA", Sub: "Hip-Hop/Rap"},
+		mlShelfRow("alb.exact", MusicAlbum, "UTOPIA", "2023", 0, 19),
+	}
+	m, _ := mlSearchWithRows(t, "utopia", rows)
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "alb.exact" {
+		t.Fatalf("selection = %+v, want the exact album over the exact artist", l)
+	}
+}
+
+// A featured artist returned late in the host order is moved to the front of
+// its group before the cap, so it is the one highlighted and shown just once.
+func TestArtistHeroFifthIsFirstInGroup(t *testing.T) {
+	rows := make([]MusicItem, 0, 8)
+	for i := 1; i <= 4; i++ {
+		rows = append(rows, MusicItem{ID: fmt.Sprintf("artist.%d", i), Kind: MusicArtist, Title: fmt.Sprintf("Other %d", i), Sub: "Rock"})
+	}
+	rows = append(rows, MusicItem{ID: "549236696", Kind: MusicArtist, Title: "Travis Scott", Sub: "Hip-Hop/Rap"})
+	for i := 6; i <= 8; i++ {
+		rows = append(rows, MusicItem{ID: fmt.Sprintf("artist.%d", i), Kind: MusicArtist, Title: fmt.Sprintf("Other %d", i), Sub: "Rock"})
+	}
+	m, _ := mlSearchWithRows(t, "travis scott", rows)
+	lines := m.mlLines()
+	first := -1
+	for i, l := range lines {
+		if mlSelectable(l.kind) && l.it.Kind == MusicArtist {
+			first = i
+			break
+		}
+	}
+	if first < 0 || lines[first].it.ID != "549236696" || !lines[first].hero {
+		t.Fatalf("first artist row = %+v, want the exact hero at the front", lines[first])
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "549236696" {
+		t.Fatalf("selection = %+v, want the moved hero highlighted", l)
+	}
+	n := 0
+	for _, l := range lines {
+		if mlSelectable(l.kind) && l.it.ID == "549236696" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the hero is %d selectable rows, want one", n)
+	}
+	more := -1
+	for i, l := range lines {
+		if l.kind == mlMore {
+			more = i
+		}
+	}
+	if more < 0 || lines[more].pos != 4 || lines[more].it.Kind != MusicArtist {
+		t.Fatalf("show-more = %+v, want four hidden artists", lines[more])
+	}
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "ещё 4 ›") {
+		t.Errorf("the view has no show-more for the other four:\n%s", frame)
+	}
+	for {
+		if l, ok := m.mlSelected(); ok && l.kind == mlMore {
+			break
+		}
+		m.Key("down", "")
+	}
+	m.Key("enter", "")
+	shown := 0
+	for _, l := range m.mlLines() {
+		if l.kind == mlSong && l.it.Kind == MusicArtist {
+			shown++
+		}
+	}
+	if shown != 8 {
+		t.Errorf("expanded group shows %d artists, want all 8", shown)
+	}
+}
+
+// A nested artist has the same scene and Enter defaults as a top-level one, and
+// esc walks back through its temporary query to the artist it was opened from.
+func TestArtistNestedArtistKeepsScene(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	mlSelectArtistRow(t, m, ArtistFeaturedAlbums, "1421241217")
+	mlType(m, "kid cudi")
+	steps(m, 0.4)
+	q := mlLastLoad(t, r)
+	if q.Parent != nil || q.Query != "kid cudi" {
+		t.Fatalf("load = %+v, want the temporary artist query", q)
+	}
+	m.MusicRows(q.Gen, []MusicItem{
+		{ID: "987654321", Kind: MusicArtist, Title: "Kid Cudi", Sub: "Alternative"},
+		mlShelfRow("alb.other", MusicAlbum, "Other Album", "2020", 0, 9),
+	}, "")
+	m.Key("home", "")
+	mlSelectRow(t, m, "987654321")
+	m.Key("enter", "")
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.Kind != MusicArtist || load.Parent.ID != "987654321" {
+		t.Fatalf("load = %+v, want the Kid Cudi artist", load)
+	}
+	m.MusicRows(load.Gen, []MusicItem{
+		mlShelfRow("pl.cudi", MusicPlaylist, "Cudi Essentials", "Apple Music", ArtistFeaturedPlaylists, 12),
+		mlShelfRow("alb.cudi", MusicAlbum, "Satellite Flight", "2014", ArtistAlbums, 11),
+		mlShelfRow("s.cudi", MusicSong, "Pursuit of Happiness", "Man on the Moon", ArtistTopSongs, 0),
+	}, "")
+	steps(m, 0.3)
+	frame := stripANSI(m.View())
+	for _, want := range []string{"Kid Cudi", "Alternative", "плейлисты артиста", "альбомы", "лучшие песни"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("the nested scene loses %q:\n%s", want, frame)
+		}
+	}
+	_, _, sceneW, _ := m.mlArtistSceneGeom()
+	_, _, paletteW, _ := m.mlPaletteGeom()
+	if sceneW <= paletteW {
+		t.Fatalf("the nested artist fell back to the flat panel: %d vs %d", sceneW, paletteW)
+	}
+
+	mlSelectArtistRow(t, m, ArtistAlbums, "alb.cudi")
+	m.Key("enter", "")
+	alls := recorded[MusicPlayAll](r)
+	if len(alls) != 1 || alls[0].Item.ID != "alb.cudi" {
+		t.Fatalf("play all = %+v, want the nested artist's album", r.acts)
+	}
+
+	m.Key("esc", "")
+	if m.mu.list.query != "kid cudi" {
+		t.Fatalf("query after esc = %q, want the temporary artist search", m.mu.list.query)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "987654321" {
+		t.Fatalf("selection after esc = %+v, want the artist B row", l)
+	}
+	m.Key("esc", "")
+	if m.mu.list.query != "" || m.mu.coll == nil || m.mu.coll.parent.ID != "549236696" {
+		t.Fatalf("after the second esc: query=%q coll=%+v", m.mu.list.query, m.mu.coll)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "1421241217" {
+		t.Fatalf("selection = %+v, want the original row in artist A", l)
+	}
+	frame = stripANSI(m.View())
+	if !strings.Contains(frame, "Travis Scott") || !strings.Contains(frame, "плейлисты артиста") {
+		t.Errorf("artist A did not come back as a scene:\n%s", frame)
+	}
+}
+
+// R5: a failed artist load keeps the error line, ctrl+r re-sends the same artist
+// and a successful empty answer shows the normal empty affordance.
+func TestArtistErrorRetryAndEmpty(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	search := mlLastLoad(t, r)
+	m.Key("enter", "")
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.ID != "549236696" {
+		t.Fatalf("load = %+v, want the artist load", load)
+	}
+	if load.Gen == search.Gen {
+		t.Fatal("opening the artist did not send a fresh load")
+	}
+	m.MusicRows(load.Gen, nil, "Apple Music: unavailable")
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "Apple Music: unavailable") || !strings.Contains(frame, "ctrl+r") {
+		t.Fatalf("the artist error is not shown:\n%s", frame)
+	}
+
+	m.Key("ctrl+r", "")
+	retry := mlLastLoad(t, r)
+	if retry.Parent == nil || retry.Parent.Kind != MusicArtist || retry.Parent.ID != "549236696" {
+		t.Fatalf("retry = %+v, want another MusicLoad of the artist", retry)
+	}
+	if retry.Gen == load.Gen {
+		t.Fatalf("retry gen = %d, want a new generation", retry.Gen)
+	}
+
+	m.MusicRows(retry.Gen, nil, "")
+	frame := stripANSI(m.View())
+	if !strings.Contains(frame, "пусто") {
+		t.Errorf("an empty artist has no empty affordance:\n%s", frame)
+	}
+	for _, heading := range []string{"плейлисты артиста", "альбомы", "лучшие песни"} {
+		if strings.Contains(frame, heading) {
+			t.Errorf("an empty artist shows a fake %q heading:\n%s", heading, frame)
+		}
+	}
+}

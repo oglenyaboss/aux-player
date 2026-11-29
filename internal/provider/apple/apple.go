@@ -217,6 +217,7 @@ type songAttributes struct {
 
 type songResource struct {
 	ID         string         `json:"id"`
+	Type       string         `json:"type"`
 	Attributes songAttributes `json:"attributes"`
 }
 
@@ -234,15 +235,20 @@ type albumResource struct {
 	Attributes albumAttributes `json:"attributes"`
 }
 
+type artistAttributes struct {
+	Name       string       `json:"name"`
+	Artwork    artworkAttrs `json:"artwork"`
+	GenreNames []string     `json:"genreNames"`
+}
+
 type artistResource struct {
-	ID         string `json:"id"`
-	Attributes struct {
-		Name string `json:"name"`
-	} `json:"attributes"`
+	ID         string           `json:"id"`
+	Attributes artistAttributes `json:"attributes"`
 }
 
 type playlistAttributes struct {
 	Name       string       `json:"name"`
+	Curator    string       `json:"curatorName"`
 	Artwork    artworkAttrs `json:"artwork"`
 	TrackCount int          `json:"trackCount"`
 }
@@ -368,6 +374,7 @@ func toPlaylist(r playlistResource) provider.Playlist {
 	return provider.Playlist{
 		ID:         r.ID,
 		Name:       provider.Clean(r.Attributes.Name),
+		Curator:    provider.Clean(r.Attributes.Curator),
 		ArtworkURL: r.Attributes.Artwork.formatted(300),
 		TrackCount: r.Attributes.TrackCount,
 	}
@@ -547,11 +554,11 @@ func (a *AppleProvider) Search(ctx context.Context, query string) (*provider.Sea
 		for _, r := range catColl.albums {
 			result.Albums = append(result.Albums, toAlbum(r))
 		}
-		// The search limit applies to every type at once. An artist is a way
-		// into their albums rather than a result in itself, so a short list
-		// is enough.
+		// The search limit applies to every type at once. Artists are real
+		// results and carry their own detail view, but five is enough for the
+		// picker to choose one.
 		for _, r := range catColl.artists[:min(len(catColl.artists), searchArtistLimit)] {
-			result.Artists = append(result.Artists, provider.Artist{ID: r.ID, Name: provider.Clean(r.Attributes.Name)})
+			result.Artists = append(result.Artists, toArtist(r.ID, r.Attributes))
 		}
 
 		seenPlaylists := make(map[string]bool, len(result.Playlists))
@@ -1091,7 +1098,20 @@ func (a *AppleProvider) GetCatalogPlaylistTracks(ctx context.Context, playlistID
 		return nil, fmt.Errorf("GetCatalogPlaylistTracks: %w", err)
 	}
 	endpoint := fmt.Sprintf("/catalog/%s/playlists/%s/tracks?limit=100", sf, url.PathEscape(playlistID))
-	return a.fetchSongsPaginated(ctx, endpoint)
+	resources, err := a.fetchSongResources(ctx, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Catalog playlists can hold music videos alongside songs. Filter after
+	// every page has been fetched so the paging offsets still line up, and
+	// keep Apple's order and ID spelling for the audio that remains.
+	audio := make([]songResource, 0, len(resources))
+	for _, r := range resources {
+		if isAudioResource(r) {
+			audio = append(audio, r)
+		}
+	}
+	return toTracks(audio), nil
 }
 
 // getFavoriteTracks returns the library songs Apple Music marks as Favorites,
