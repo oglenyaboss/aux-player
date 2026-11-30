@@ -30,3 +30,15 @@ Five labels: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix
 ### Domain docs
 
 Single context: `GLOSSARY.md` and `docs/adr/` at the root. See `docs/agents/domain.md`.
+
+## Workflow
+
+- Decision owner: Leonid (`@oglenyaboss`)
+- Base branch: `origin/main`
+- Labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`, `rework`
+- Check before push: `lefthook run pre-push --all-files`
+- E2E for High changes: `not set up`
+- First hour after a High deploy: `not set up`
+- Reviewers: `openai-codex/gpt-6.2-astra` (`review-a`), `opencode-go/deepseek-v4.1-flash` (`review-b`, another family); strong: `not set up`
+- Recurring findings: `docs/agents/recurring-findings.md`
+- GitHub Project: `none`
