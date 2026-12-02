@@ -39,6 +39,6 @@ Single context: `GLOSSARY.md` and `docs/adr/` at the root. See `docs/agents/doma
 - Check before push: `lefthook run pre-push --all-files`
 - E2E for High changes: `not set up`
 - First hour after a High deploy: `not set up`
-- Reviewers: `openai-codex/gpt-6.2-astra` (`review-a`), `opencode-go/deepseek-v4.1-flash` (`review-b`, another family); strong: `not set up`
+- Reviewers: `openai-codex/gpt-6.2-astra` (`review-a`); strong: `openai-codex/gpt-6.2-astra` (`skeptic`)
 - Recurring findings: `docs/agents/recurring-findings.md`
 - GitHub Project: `none`
