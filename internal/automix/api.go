@@ -78,8 +78,19 @@ type Plan struct {
 // ResultQA carries measured DSP invariants from the worker.
 type ResultQA struct {
 	ResidualMaxError    float64
+	ResidualBeforeMax   float64
 	WetPreCutPeak       float64
 	PlatterInitialSpeed float64
+	RawRenderPeak       float64
+	HeadroomLimited     bool
+	ReturnRampFrames    int
+	BAttackBridgeSample int
+	AirgapStretchIn     int
+	AirgapStretchOut    int
+	HPFBars             int
+	HPFSweepSeconds     float64
+	VinylAExtent        int
+	AcapellaBLead       float64
 }
 
 // TransitionResult owns the private bridge WAV until Cleanup is called.
@@ -175,9 +186,20 @@ type workerRequest struct {
 
 type workerQA struct {
 	ResidualMaxError    float64 `json:"residual_max_error"`
+	ResidualBeforeMax   float64 `json:"residual_before_max"`
 	WetPreCutPeak       float64 `json:"wet_pre_cut_peak"`
 	PlatterInitialSpeed float64 `json:"platter_initial_speed"`
 	DecodedPeak         float64 `json:"decoded_peak"`
+	RawRenderPeak       float64 `json:"raw_render_peak"`
+	HeadroomLimited     bool    `json:"headroom_limited"`
+	ReturnRampFrames    int     `json:"return_ramp_frames"`
+	BAttackBridgeSample int     `json:"b_attack_bridge_sample"`
+	AirgapStretchIn     int     `json:"airgap_stretch_in"`
+	AirgapStretchOut    int     `json:"airgap_stretch_out"`
+	HPFBars             int     `json:"hpf_bars"`
+	HPFSweepSeconds     float64 `json:"hpf_sweep_s"`
+	VinylAExtent        int     `json:"vinyl_a_extent"`
+	AcapellaBLead       float64 `json:"acapella_b_lead"`
 }
 
 type workerPlan struct {
@@ -419,7 +441,13 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 		DecodedPeak:   peak,
 		Plan:          planFromWorker(resp.Plan),
 		QA: ResultQA{
-			ResidualMaxError: resp.QA.ResidualMaxError, WetPreCutPeak: resp.QA.WetPreCutPeak, PlatterInitialSpeed: resp.QA.PlatterInitialSpeed,
+			ResidualMaxError: resp.QA.ResidualMaxError, ResidualBeforeMax: resp.QA.ResidualBeforeMax,
+			WetPreCutPeak: resp.QA.WetPreCutPeak, PlatterInitialSpeed: resp.QA.PlatterInitialSpeed,
+			RawRenderPeak: resp.QA.RawRenderPeak, HeadroomLimited: resp.QA.HeadroomLimited,
+			ReturnRampFrames: resp.QA.ReturnRampFrames, BAttackBridgeSample: resp.QA.BAttackBridgeSample,
+			AirgapStretchIn: resp.QA.AirgapStretchIn, AirgapStretchOut: resp.QA.AirgapStretchOut,
+			HPFBars: resp.QA.HPFBars, HPFSweepSeconds: resp.QA.HPFSweepSeconds,
+			VinylAExtent: resp.QA.VinylAExtent, AcapellaBLead: resp.QA.AcapellaBLead,
 		},
 		Timings: resp.Timings,
 		cleanup: &cleanupState{dir: work},
@@ -478,7 +506,9 @@ func validateRenderResponse(resp workerResponse, req Req, rate, framesA, framesB
 	if !finite(resp.QA.ResidualMaxError) || resp.QA.ResidualMaxError > 1e-9 {
 		return 0, fmt.Errorf("automix: dry stem residual %.3g", resp.QA.ResidualMaxError)
 	}
-	for _, v := range []float64{resp.QA.WetPreCutPeak, resp.QA.PlatterInitialSpeed, resp.DecodedPeak} {
+	for _, v := range []float64{resp.QA.ResidualBeforeMax, resp.QA.WetPreCutPeak,
+		resp.QA.PlatterInitialSpeed, resp.QA.RawRenderPeak, resp.QA.HPFSweepSeconds,
+		resp.QA.AcapellaBLead, resp.DecodedPeak} {
 		if !finite(v) || v < 0 {
 			return 0, errors.New("automix: invalid QA value")
 		}

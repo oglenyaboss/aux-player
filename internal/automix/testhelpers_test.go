@@ -3,9 +3,11 @@ package automix
 import (
 	"encoding/binary"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,6 +67,53 @@ func makeConstantWAV(t *testing.T, rate, frames int, amp float64) []byte {
 	return raw
 }
 
+type wavRegion struct {
+	start, end int
+	amp        float64
+}
+
+func makeWAVRegions(t *testing.T, rate, frames int, base float64, regions []wavRegion) []byte {
+	t.Helper()
+	raw := makeWAVAmp(t, rate, frames, true, base)
+	for _, region := range regions {
+		value := int16(math.Round(math.Min(1, math.Max(-1, region.amp)) * 32767))
+		for i := max(0, region.start); i < min(frames, region.end); i++ {
+			binary.LittleEndian.PutUint16(raw[44+i*4:46+i*4], le16(value))
+			binary.LittleEndian.PutUint16(raw[46+i*4:48+i*4], le16(value))
+		}
+	}
+	return raw
+}
+
+func overwriteWAVFrom(t *testing.T, raw []byte, from, rate int) []byte {
+	t.Helper()
+	_, frames, err := parseWAV(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := append([]byte(nil), raw...)
+	value := int16(math.Round(0.37 * 32767))
+	for i := max(0, from); i < frames; i++ {
+		binary.LittleEndian.PutUint16(out[44+i*4:46+i*4], le16(value))
+		binary.LittleEndian.PutUint16(out[46+i*4:48+i*4], le16(-value))
+	}
+	return out
+}
+
+func withPlannedExit(t *testing.T, raw json.RawMessage, seconds float64, index int) json.RawMessage {
+	t.Helper()
+	var f map[string]any
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	f["planned_exit"] = map[string]any{"t": seconds, "idx": index}
+	out, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func grid(seconds, step float64) []float64 {
 	var out []float64
 	for t := 0.0; t <= seconds+1e-9; t += step {
@@ -90,6 +139,7 @@ func levelsFor(name string) map[string]float64 {
 		lv["drums"], lv["bass"], lv["rhythm_db"], lv["other"] = -40, -40, -80, -60
 		lv["vocals"] = -17
 		lv["intro_other"], lv["intro_vocals"] = -20, -30
+		lv["vocal_release"] = 12
 	case "echo":
 		lv["drums"], lv["bass"], lv["rhythm_db"] = -19, -30, -18
 		lv["drop_rhythm"] = -30
@@ -103,6 +153,13 @@ func levelsFor(name string) map[string]float64 {
 
 func featureJSON(t *testing.T, id, rendition, window string, rate, frames int, start, total int64, bpm float64, beats, down []float64, intro float64, lv map[string]float64) json.RawMessage {
 	t.Helper()
+	duration := float64(frames) / float64(rate)
+	if v, ok := lv["vocal_release"]; ok {
+		copyLV := make(map[string]float64, len(lv))
+		maps.Copy(copyLV, lv)
+		copyLV["vocal_release"] = math.Min(v, duration)
+		lv = copyLV
+	}
 	if beats == nil {
 		beats = []float64{}
 	}
@@ -115,7 +172,7 @@ func featureJSON(t *testing.T, id, rendition, window string, rate, frames int, s
 	f := map[string]any{
 		"version": CacheVersion, "catalog_id": id, "rendition": rendition, "window": window,
 		"sample_rate": rate, "frames": frames, "start_sample": start, "total_samples": total,
-		"duration_s": float64(frames) / float64(rate), "bpm": bpm,
+		"duration_s": duration, "bpm": bpm,
 		"beats": beats, "downbeats": down, "energy_db": -18.0, "onsets_10ms": 120,
 		"intro_end": intro, "levels": lv,
 	}
@@ -225,6 +282,27 @@ func cacheFiles(t *testing.T, dir string) []string {
 		t.Fatal(err)
 	}
 	return names
+}
+
+func musicalNoTransition(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "Traceback") || strings.Contains(msg, "TypeError") || strings.Contains(msg, "KeyError") {
+		return false
+	}
+	for _, reason := range []string{
+		"no feasible transition: empty source interval",
+		"no feasible transition: render returned no bridge",
+		"no feasible transition: unprocessed boundary exceeds ceiling",
+		"no feasible transition: unprocessed A entry exceeds ceiling",
+	} {
+		if strings.Contains(msg, reason) {
+			return true
+		}
+	}
+	return false
 }
 
 func testTempRoot(t *testing.T) string {

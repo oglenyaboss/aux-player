@@ -150,11 +150,17 @@ func TestCachedPlanningMatchesFreshAndIsFast(t *testing.T) {
 
 func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
 	cases := []struct {
-		name string
-		want string
+		name    string
+		want    string
+		bpm     float64
+		history []string
 	}{
-		{"airgap", "airgap_drop"}, {"hpf", "hpf_svf_wash"}, {"acapella", "acapella_smooth_bed"},
-		{"echo", "echo_out_djm"}, {"vinyl", "vinyl_brake_platter"}, {"clean", "clean_segue"},
+		{"airgap", "airgap_drop", 125, nil},
+		{"hpf", "hpf_svf_wash", 128, []string{"airgap_drop"}},
+		{"acapella", "acapella_smooth_bed", 120, nil},
+		{"echo", "echo_out_djm", 120, nil},
+		{"vinyl", "vinyl_brake_platter", 120, nil},
+		{"clean", "clean_segue", 120, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,8 +170,10 @@ func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
 			if tc.name == "airgap" {
 				intro = 4
 			}
-			req, _, _ := fixtureReq(t, rate, frames, frames, 120*int64(rate), levelsFor(tc.name), levelsFor(tc.name), 120, 120, intro,
-				grid(16, 2), grid(16, 2), nil)
+			step := 60 / tc.bpm
+			down := grid(16, step*4)
+			req, _, _ := fixtureReq(t, rate, frames, frames, 120*int64(rate), levelsFor(tc.name), levelsFor(tc.name), tc.bpm, tc.bpm, intro,
+				down, down, tc.history)
 			res := runFixture(t, req)
 			if res.Recipe != tc.want {
 				t.Fatalf("recipe=%s want %s candidates=%v", res.Recipe, tc.want, res.Plan.Candidates)
@@ -174,8 +182,8 @@ func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
 			if br != rate || len(bridge[0]) != res.BridgeFrames || res.BridgeFrames <= 0 {
 				t.Fatalf("bridge frames=%d rate=%d expected=%d", len(bridge[0]), br, res.BridgeFrames)
 			}
-			if res.DecodedPeak >= 0.95 || res.QA.ResidualMaxError > 1e-9 {
-				t.Fatalf("QA peak=%.4f residual=%g", res.DecodedPeak, res.QA.ResidualMaxError)
+			if res.DecodedPeak > peakCeiling+peakQuantizationEps || res.QA.ResidualMaxError > 1e-9 || res.QA.ResidualBeforeMax <= 0 {
+				t.Fatalf("QA peak=%.4f residual=%g before=%g", res.DecodedPeak, res.QA.ResidualMaxError, res.QA.ResidualBeforeMax)
 			}
 			if strings.Contains(tc.name, "echo") || tc.name == "hpf" || tc.name == "airgap" || tc.name == "acapella" {
 				if res.QA.WetPreCutPeak <= 0 {
@@ -203,8 +211,8 @@ func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
 				}
 			}
 			startRatio := rmsRatio(bridge[0][:min(441, len(bridge[0]))], aWav[0][aLocal:min(aLocal+441, len(aWav[0]))])
-			end := min(int(res.BResumeSample), len(bWav[0])-1)
-			endRatio := rmsRatio(bridge[0][max(0, len(bridge[0])-64):], bWav[0][end:min(end+64, len(bWav[0]))])
+			end := int(res.BResumeSample)
+			endRatio := rmsRatio(bridge[0][max(0, len(bridge[0])-64):], bWav[0][max(0, end-64):end])
 			for label, ratio := range map[string]float64{"A entry": startRatio, "B resume": endRatio} {
 				db := 20 * math.Log10(ratio)
 				if math.Abs(db) > 0.5 {
@@ -217,30 +225,68 @@ func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
 }
 
 func TestGainHeadroomAndBoundaryConflict(t *testing.T) {
-	rate, frames := 44100, 8*44100
-	lvA, lvB := levelsFor("echo"), levelsFor("clean")
-	lvA["a_ref_db"], lvB["b_body_db"] = -18, -22
-	req, _, _ := fixtureReq(t, rate, frames, frames, 90*int64(rate), lvA, lvB, 120, 120, 0,
-		grid(8, 2), grid(8, 2), nil)
-	res := runFixture(t, req)
-	if math.Abs(res.GainB-math.Pow(10, 4.0/20.0)) > 0.01 {
-		t.Fatalf("requested +4dB gain became %.4f", res.GainB)
+	rate, frames := 44100, 16*44100
+	for _, tc := range []struct {
+		name        string
+		aRef, bBody float64
+		wantGain    float64
+		aBurst      bool
+		bBurst      bool
+	}{
+		{name: "plus4dB interior B limiting", aRef: -18, bBody: -22, wantGain: 4, bBurst: true},
+		{name: "minus4dB interior A limiting", aRef: -26, bBody: -22, wantGain: -4, aBurst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lvA, lvB := levelsFor("echo"), levelsFor("clean")
+			lvA["a_ref_db"], lvB["b_body_db"] = tc.aRef, tc.bBody
+			start := int64(90 * rate)
+			fa := featureJSON(t, "a-track", "r1", "tail", rate, frames, start, start+int64(frames), 120, grid(16, 0.5), grid(16, 2), 0, lvA)
+			fb := featureJSON(t, "b-track", "r1", "head", rate, frames, 0, int64(frames), 120, grid(16, 0.5), grid(16, 2), 0, lvB)
+			var aBursts, bBursts []wavRegion
+			if tc.aBurst {
+				aBursts = []wavRegion{{int(13.5 * float64(rate)), int(13.52 * float64(rate)), 0.95}}
+			}
+			if tc.bBurst {
+				bBursts = []wavRegion{{int(0.4 * float64(rate)), int(0.42 * float64(rate)), 0.8}}
+			}
+			req := Req{
+				A:        Input{makeWAVRegions(t, rate, frames, 0.2, aBursts), "a-track", "r1", start, start + int64(frames)},
+				B:        Input{makeWAVRegions(t, rate, frames, 0.2, bBursts), "b-track", "r1", 0, int64(frames)},
+				CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb,
+			}
+			res := runFixture(t, req)
+			if math.Abs(20*math.Log10(res.GainB)-tc.wantGain) > 0.05 {
+				t.Fatalf("requested %+gdB gain became %.4f", tc.wantGain, res.GainB)
+			}
+			if !res.QA.HeadroomLimited || res.QA.RawRenderPeak <= peakCeiling {
+				t.Fatalf("test did not drive limiting: raw=%.4f limited=%v", res.QA.RawRenderPeak, res.QA.HeadroomLimited)
+			}
+			if res.DecodedPeak > peakCeiling+peakQuantizationEps {
+				t.Fatalf("decoded peak %.4f above ceiling", res.DecodedPeak)
+			}
+			bridge, _ := readWAVStereo(t, res.BridgePath)
+			aWav, _ := readWAVStereoBytes(t, req.A.WAV, rate)
+			bWav, _ := readWAVStereoBytes(t, req.B.WAV, rate)
+			aLocal := int(res.AStartSample - req.A.StartSample)
+			end := int(res.BResumeSample)
+			for label, ratio := range map[string]float64{
+				"A entry":  peakRatio(bridge[0][:44], aWav[0][aLocal:aLocal+44]),
+				"B return": peakRatio(bridge[0][len(bridge[0])-16:], bWav[0][end-16:end]),
+			} {
+				if db := 20 * math.Log10(ratio); math.Abs(db) > 0.5 {
+					t.Fatalf("%s step %.2f dB", label, db)
+				}
+			}
+			maxJump := 0.0
+			for i := len(bridge[0]) - res.QA.ReturnRampFrames; i < len(bridge[0])-1; i++ {
+				maxJump = math.Max(maxJump, math.Abs(bridge[0][i+1]-bridge[0][i]))
+			}
+			if res.QA.ReturnRampFrames < 441 || maxJump > 0.01 {
+				t.Fatalf("B return ramp frames=%d max adjacent step=%.4f", res.QA.ReturnRampFrames, maxJump)
+			}
+			t.Logf("%s: gain=%.3f raw=%.4f decoded=%.4f ramp=%d", tc.name, res.GainB, res.QA.RawRenderPeak, res.DecodedPeak, res.QA.ReturnRampFrames)
+		})
 	}
-	bridge, _ := readWAVStereo(t, res.BridgePath)
-	aWav, _ := readWAVStereoBytes(t, req.A.WAV, rate)
-	bWav, _ := readWAVStereoBytes(t, req.B.WAV, rate)
-	startRatio := peakRatio(bridge[0][:44], aWav[0][int(res.AStartSample-req.A.StartSample):int(res.AStartSample-req.A.StartSample)+44])
-	end := int(res.BResumeSample)
-	endRatio := peakRatio(bridge[0][len(bridge[0])-400:], bWav[0][end:end+400])
-	for label, ratio := range map[string]float64{"A entry": startRatio, "B resume": endRatio} {
-		if db := 20 * math.Log10(ratio); math.Abs(db) > 0.5 {
-			t.Fatalf("%s step under +4dB: %.2f dB", label, db)
-		}
-	}
-	if res.DecodedPeak >= 0.95 {
-		t.Fatalf("decoded peak %.4f", res.DecodedPeak)
-	}
-	t.Logf("+4dB request: gain=%.3f decoded peak=%.4f", res.GainB, res.DecodedPeak)
 
 	start := int64(100 * rate)
 	lv := levelsFor("clean")
@@ -284,8 +330,8 @@ func TestSparseGridEligibilityAndCooldown(t *testing.T) {
 		req, _, _ := fixtureReq(t, rate, frames, frames, 212*int64(rate), levelsFor("vinyl"), levelsFor("clean"), 120, 120, 27,
 			[]float64{2, 6}, []float64{9, 11}, nil)
 		res := runFixture(t, req)
-		if res.AEndSample != req.A.TotalSamples {
-			t.Fatalf("sparse grid must fall back to EOF: end=%d total=%d", res.AEndSample, req.A.TotalSamples)
+		if res.AEndSample < req.A.StartSample+10*int64(rate) || res.AEndSample > req.A.TotalSamples {
+			t.Fatalf("sparse grid must fall back inside final 18s: end=%d total=%d", res.AEndSample, req.A.TotalSamples)
 		}
 		if res.BEntrySample != 0 || res.BResumeSample > 8*int64(rate) {
 			t.Fatalf("reset/drop bound violated: entry=%d resume=%d", res.BEntrySample, res.BResumeSample)
@@ -295,7 +341,7 @@ func TestSparseGridEligibilityAndCooldown(t *testing.T) {
 		bpm   float64
 		beats int
 	}{
-		{114, 2}, {115, 3},
+		{114, 2}, {125, 3},
 	} {
 		t.Run(fmt.Sprintf("airgap_bpm_%g", tc.bpm), func(t *testing.T) {
 			step := 60 / tc.bpm
@@ -329,8 +375,8 @@ func TestSparseGridEligibilityAndCooldown(t *testing.T) {
 	})
 	t.Run("cooldown penalizes recent recipe", func(t *testing.T) {
 		newReq := func(history []string) Req {
-			req, _, _ := fixtureReq(t, rate, frames, frames, 100*int64(rate), levelsFor("airgap"), levelsFor("airgap"), 120, 120, 4,
-				grid(28, 2), grid(28, 2), history)
+			req, _, _ := fixtureReq(t, rate, frames, frames, 100*int64(rate), levelsFor("airgap"), levelsFor("airgap"), 125, 125, 4,
+				grid(28, 240.0/125), grid(28, 240.0/125), history)
 			return req
 		}
 		first := runFixture(t, newReq(nil))
@@ -374,13 +420,10 @@ func TestEdgeFixtures(t *testing.T) {
 			req := Req{A: Input{aw, "a-track", "r1", start, total}, B: Input{bw, "b-track", "r1", 0, int64(tc.framesB)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}
 			res, err := PlanAndRender(t.Context(), req)
 			if err != nil {
-				if strings.Contains(err.Error(), "Traceback") || strings.Contains(err.Error(), "TypeError") {
-					t.Fatalf("unexpected worker crash: %v", err)
-				}
-				if !strings.Contains(err.Error(), "no feasible transition") &&
-					!strings.Contains(err.Error(), "unprocessed boundary exceeds ceiling") {
+				if !musicalNoTransition(err) {
 					t.Fatalf("unexpected render error: %v", err)
 				}
+				t.Logf("musical no-transition: %v", err)
 				return
 			}
 			t.Cleanup(func() { _ = res.Cleanup() })
@@ -402,9 +445,10 @@ func TestEdgeFixtures(t *testing.T) {
 		req := Req{A: Input{makeWAV(t, rate, frames, true), "a-track", "r1", start, start + int64(frames)}, B: Input{makeWAV(t, rate, frames, true), "b-track", "r1", 0, int64(frames)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}
 		res, err := PlanAndRender(t.Context(), req)
 		if err != nil {
-			if !strings.Contains(err.Error(), "no feasible transition") {
+			if !musicalNoTransition(err) {
 				t.Fatalf("unexpected render error: %v", err)
 			}
+			t.Logf("silence no-transition: %v", err)
 			return
 		}
 		t.Cleanup(func() { _ = res.Cleanup() })

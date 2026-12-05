@@ -147,19 +147,6 @@ def write_wav(path, x, rate):
         w.writeframes(smp.tobytes())
 
 
-def decode_peak(path, rate):
-    p = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate), "-ac", "2", "-"],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    raw = p.stdout
-    if len(raw) < 4:
-        return 0.0
-    smp = array.array("h")
-    smp.frombytes(raw[:len(raw) // 4 * 4])
-    if sys.byteorder != "little":
-        smp.byteswap()
-    return max((abs(v) / 32768.0 for v in smp), default=0.0)
-
-
 def resample_st(x, src_rate, dst_rate, workdir, tag):
     if src_rate == dst_rate:
         return clone_st(x)
@@ -280,7 +267,8 @@ def vinyl_brake(audio, s_start, n_out, rate):
         acc += v
         pos.append(acc - speed[0])
     n_src = int(math.ceil(pos[-1])) + 2
-    src = slice_st(audio, s_start, min(len(audio[0]), s_start + n_src))
+    consumed = min(n_src, max(0, len(audio[0]) - s_start))
+    src = slice_st(audio, s_start, s_start + consumed)
     if len(src[0]) < n_src:
         src[0].extend(zeros(n_src - len(src[0])))
         src[1].extend(zeros(n_src - len(src[1])))
@@ -296,7 +284,7 @@ def vinyl_brake(audio, s_start, n_out, rate):
     filt = progressive_lpf(out, rate, n_out)
     fade = fade_env(n_out, "cos", 0.80, 1.0)
     apply_env(filt, fade)
-    return filt, speed[0]
+    return filt, speed[0], consumed
 
 
 def first_audible_offset(audio, s_start, rate):
@@ -306,6 +294,17 @@ def first_audible_offset(audio, s_start, rate):
         if rms_db(audio, i, i + win) >= -26.0:
             return i - s_start
     return 0
+
+
+def reconstruction_error(dry, stems):
+    err = 0.0
+    for c in range(2):
+        for i, v in enumerate(dry[c]):
+            total = 0.0
+            for name in STEMS:
+                total += stems[name][c][i]
+            err = max(err, abs(v - total))
+    return err
 
 
 def synthetic_stems(dry, levels):
@@ -318,10 +317,11 @@ def synthetic_stems(dry, levels):
         for c in range(2):
             for i, v in enumerate(out[name][c]):
                 residual[c][i] -= v
+    before = max((abs(v) for c in range(2) for v in residual[c]), default=0.0)
     for c in range(2):
         for i, v in enumerate(residual[c]):
             out["other"][c][i] += v
-    return out
+    return out, before
 
 
 def median(vals):
@@ -353,6 +353,11 @@ def natural_eof(audio, rate):
     return n
 
 
+def bounded_natural_exit(audio, rate):
+    dur = len(audio[0]) / rate
+    return clamp(natural_eof(audio, rate) / rate, max(0.0, dur - 18.0), dur)
+
+
 def auto_pick_exit(feat, audio, rate):
     dur = len(audio[0]) / rate
     down = feat["downbeats"]
@@ -366,31 +371,43 @@ def auto_pick_exit(feat, audio, rate):
         s1 = int(t * rate)
         if rms_db(audio, s0, s1) >= p85 - 11.0:
             return t, i, (nat - t) <= 4.0
-    return nat, None, True
+    return bounded_natural_exit(audio, rate), None, True
+
+
+def select_exit(feat, audio, rate):
+    dur = len(audio[0]) / rate
+    lower = max(0.0, dur - 18.0)
+    upper = bounded_natural_exit(audio, rate)
+    planned = feat.get("planned_exit")
+    if planned and finite_number(planned.get("t", -1)):
+        t = float(planned["t"])
+        if lower - 1e-9 <= t <= upper + 1e-9:
+            idx = int(planned.get("idx", -1))
+            return t, (None if idx < 0 else idx), upper
+    return auto_pick_exit(feat, audio, rate)[:2] + (upper,)
+
+
+def finite_number(v):
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
 
 
 def analyze_entry(feat, down, audio, rate):
-    intro = float(feat.get("intro_end", 0.0))
-    if intro < 0:
-        intro = 0.0
-    s_drop = 0
-    if down:
-        if 0.0 < intro <= MAX_B_INTRO_SKIP_S:
-            s_drop = min(range(len(down)), key=lambda i: abs(down[i] - intro))
-        else:
-            rhythm = feat.get("levels", {})
-            lvl = rhythm.get("drums", -90.0) + rhythm.get("bass", -90.0)
-            for i, t in enumerate(down):
-                if t > MAX_B_INTRO_SKIP_S:
-                    break
-                if lvl > -44.0:
-                    s_drop = i
-                    break
-        t_drop = clamp(float(down[s_drop]), 0.0, MAX_B_INTRO_SKIP_S)
-        s_drop = int(round(t_drop * rate))
+    intro = clamp(float(feat.get("intro_end", 0.0)), 0.0, MAX_B_INTRO_SKIP_S)
+    feasible = [i for i, t in enumerate(down) if 0.0 <= t <= MAX_B_INTRO_SKIP_S + 1e-9]
+    if not feasible:
+        return {"t_drop": 0.0, "s_drop": 0, "has_intro": False, "has_drop": False}
+    if 0.0 < intro <= MAX_B_INTRO_SKIP_S:
+        idx = min(feasible, key=lambda i: abs(down[i] - intro))
     else:
-        t_drop = 0.0
-    return {"t_drop": t_drop, "s_drop": s_drop, "has_intro": intro > 0.0}
+        lv = feat.get("levels", {})
+        energy = float(lv.get("drums", -90.0)) + float(lv.get("bass", -90.0))
+        idx = next((i for i in feasible if energy > -44.0), feasible[0])
+    t_drop = clamp(float(down[idx]), 0.0, MAX_B_INTRO_SKIP_S)
+    return {"t_drop": t_drop, "s_drop": int(round(t_drop * rate)),
+            "has_intro": True, "has_drop": True}
 
 
 MAX_B_INTRO_SKIP_S = 8.0
@@ -404,8 +421,38 @@ def bpm_ratio_ok(bpm_a, bpm_b):
 
 
 def find_vocal_release(feat, t_around):
-    rel = feat.get("vocal_release", t_around)
+    rel = feat.get("levels", {}).get("vocal_release", t_around)
     return clamp(float(rel), 0.0, float(feat.get("duration_s", t_around)))
+
+
+def measure_vocal_release(vocals, t_exit, rate):
+    end = int(round(t_exit * rate))
+    start = max(0, end - int(round(4.0 * rate)))
+    win = max(1, int(round(0.05 * rate)))
+    peak_db = rms_db(vocals, start, end)
+    threshold = max(-32.0, peak_db - 8.0)
+    last = None
+    for i in range(start, max(start, end - win + 1), win):
+        if rms_db(vocals, i, min(end, i + win)) >= threshold:
+            last = min(end, i + win)
+    return (last or end) / rate
+
+
+def measure_rhythmic_drop(dry, stems, down, rate):
+    rhythm = [array.array("d", (stems["drums"][c][i] + stems["bass"][c][i]
+                                 for i in range(len(dry[c])))) for c in range(2)]
+    win = min(len(dry[0]), int(round(0.6 * rate)))
+    for t in down:
+        if t < 0.0 or t > MAX_B_INTRO_SKIP_S + 1e-9 or t + win > len(dry[0]):
+            break
+        if t + win > len(rhythm[0]):
+            break
+        s = int(round(t * rate))
+        post = rms_db(rhythm, s, s + win)
+        pre = rms_db(rhythm, max(0, s - int(round(0.4 * rate))), s)
+        if post >= -26.0 and post - pre >= 3.0:
+            return t, True
+    return 0.0, False
 
 
 def match_gain_b(feat_a, feat_b):
@@ -419,18 +466,9 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
     down_a = feat_a["downbeats"]
     audio_a_len = int(feat_a["frames"])
     audio_b_len = int(feat_b["frames"])
-    audio_a_dur = audio_a_len / rate
     if audio_a is None:
         audio_a = [zeros(audio_a_len), zeros(audio_a_len)]
-    planned = feat_a.get("planned_exit")
-    if planned and 0 <= float(planned.get("t", -1)) <= audio_a_dur:
-        t_exit = float(planned["t"])
-        idx_a = int(planned.get("idx", -1))
-        if idx_a < 0:
-            idx_a = None
-    else:
-        t_exit, idx_a, _ = auto_pick_exit(feat_a, audio_a, rate)
-    t_exit = clamp(t_exit, 0.0, audio_a_dur)
+    t_exit, idx_a, natural = select_exit(feat_a, audio_a, rate)
     s_exit = min(audio_a_len, int(round(t_exit * rate)))
     entry = analyze_entry(feat_b, feat_b["downbeats"], None, rate)
     bpm_a = float(feat_a.get("bpm", 0.0))
@@ -447,13 +485,14 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
     intro_oth = float(lv_b.get("intro_other", -90.0))
     intro_vox = float(lv_b.get("intro_vocals", -90.0))
     gb_db = match_gain_b(feat_a, feat_b)
+    release = find_vocal_release(feat_a, t_exit)
 
     airgap = None
     d_idx = bisect.bisect_left(feat_b["downbeats"], entry["t_drop"])
     if d_idx < len(feat_b["downbeats"]) and abs(feat_b["downbeats"][d_idx] - entry["t_drop"]) > 1e-6:
         d_idx = max(0, d_idx - 1)
     gap_beats = 3 if bpm_b >= 115.0 else 2
-    if bpm_ok and idx_a is not None and idx_a >= 4 and entry["has_intro"] and len(feat_b["downbeats"]) > 0:
+    if bpm_ok and idx_a is not None and idx_a >= 4 and entry["has_drop"] and len(feat_b["downbeats"]) > 0:
         for na in (4, 8):
             for nb in (4, 8):
                 half = nb // 2
@@ -465,27 +504,31 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
                     continue
                 beat_ov = db / (nb * 4.0)
                 gap_s = beat_ov * gap_beats
-                upper = 1.65 if gap_beats == 3 else 1.45
-                if not (1.0 - 1e-9 <= gap_s <= upper + 1e-9):
+                if not (1.0 - 1e-9 <= gap_s <= 1.45 + 1e-9):
                     continue
                 overlap = int(round(db * rate))
-                if overlap <= 0 or overlap > min(audio_a_len - int(round(down_a[idx_a - na] * rate)), audio_b_len - int(round(feat_b["downbeats"][d_idx - half] * rate))):
+                if overlap <= 0 or overlap > audio_b_len - int(round(feat_b["downbeats"][d_idx - half] * rate)):
                     continue
                 airgap = {"na": na, "nb": nb, "ratio": da / db, "idx_b": d_idx - half,
-                          "gap_beats": gap_beats, "gap_s": gap_s}
+                          "gap_beats": gap_beats, "gap_s": gap_s, "bar_s": 4.0 * beat_ov}
                 break
             if airgap:
                 break
 
-    acapella_ok = vox_db > -21.0 and intro_oth > -28.0 and intro_vox < -24.0
-    hpf_ok = (bass_db > -14.5 and drop_db > -14.0 and idx_a is not None and idx_a >= 2 and bpm_ok)
+    bar_a_s = (down_a[idx_a] - down_a[idx_a - 1]) if idx_a is not None and idx_a >= 1 else 4.0 * beat_a
+    hpf_bars = 1 if bar_a_s > 0 and 240.0 / bar_a_s <= 108.0 else 2
+    hpf_sweep = hpf_bars * bar_a_s
+    hpf_ok = (bass_db > -14.5 and drop_db > -14.0 and idx_a is not None and idx_a >= 2
+              and bpm_ok and entry["has_drop"] and 2.4 - 1e-9 <= hpf_sweep <= 3.9 + 1e-9)
+    acapella_ok = (vox_db > -21.0 and intro_oth > -28.0 and intro_vox < -24.0
+                   and release <= t_exit - 0.05 + 1e-9)
     echo_ok = rhythm_db > -22.0 or vox_db > -22.0
     vinyl_ok = rhythm_db > -24.0
     heavy_to_airy = bass_db > -12.0 and drop_db < rhythm_db - 3.0
 
     candidates = []
-    if airgap:
-        candidates.append(("airgap_drop", 9.0 if heavy_to_airy else 11.5))
+    if airgap and not heavy_to_airy:
+        candidates.append(("airgap_drop", 11.5))
     if hpf_ok:
         candidates.append(("hpf_svf_wash", 12.0 if heavy_to_airy else 9.8))
     if acapella_ok:
@@ -496,13 +539,17 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
         candidates.append(("vinyl_brake_platter", 9.0 + (1.2 if not bpm_ok else 0.0)))
 
     scored = []
+    used = [h if isinstance(h, str) else h.get("recipe", "") for h in history]
     for name, base in candidates:
-        used = [h if isinstance(h, str) else h.get("recipe", "") for h in history]
         dist = used.index(name) + 1 if name in used else 99
         penalty = 24.0 / dist if dist <= 4 else 0.0
         scored.append((base - penalty, name))
     scored.sort(key=lambda p: (-p[0], p[1]))
     recipe = scored[0][1] if scored else "clean_segue"
+
+    if recipe == "clean_segue":
+        t_exit, idx_a = natural, None
+        s_exit = min(audio_a_len, int(round(t_exit * rate)))
 
     b_entry = 0
     if recipe in ("airgap_drop", "hpf_svf_wash"):
@@ -512,18 +559,19 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
     a_start = max(0, s_exit - int(round(beat_a * 2.0 * rate)))
     if recipe == "vinyl_brake_platter":
         a_start = max(0, s_exit - int(round(clamp(max(3, int(round(2.15 / beat_a))) * beat_a, 1.85, 2.45) * 0.48 * rate)))
-    out = {"recipe": recipe, "a_exit": s_exit, "a_exit_idx": -1 if idx_a is None else idx_a, "a_start": a_start, "b_entry": b_entry, "gain_b_db": gb_db,
+    out = {"recipe": recipe, "a_exit": s_exit, "a_exit_idx": -1 if idx_a is None else idx_a,
+           "a_start": a_start, "b_entry": b_entry, "gain_b_db": gb_db,
            "gain_b": 10.0 ** (gb_db / 20.0), "bpm_a": bpm_a, "bpm_b": bpm_b,
            "beat_a_s": beat_a, "beat_b_s": beat_b, "airgap": airgap,
-           "gap_beats": gap_beats if airgap else 0, "vocal_release": find_vocal_release(feat_a, t_exit),
-           "candidates": [n for _, n in scored]}
+           "bar_a_s": bar_a_s, "hpf_bars": hpf_bars, "hpf_sweep_s": hpf_sweep,
+           "gap_beats": gap_beats, "vocal_release": release, "candidates": [n for _, n in scored]}
     out["b_resume"] = min(audio_b_len, b_entry + int(round(beat_b * 2.0 * rate)))
     if recipe == "airgap_drop":
         ag = airgap
         t_a0 = down_a[idx_a - ag["na"]]
         t_b0 = feat_b["downbeats"][ag["idx_b"]]
         out["a_start"] = int(round(t_a0 * rate))
-        out["b_resume"] = min(audio_b_len, int(round((t_b0 + ag["nb"] * bar_beat_seconds(ag, feat_b, rate)) * rate)))
+        out["b_resume"] = min(audio_b_len, int(round((t_b0 + ag["nb"] * ag["bar_s"]) * rate)))
     qa["candidates"] = out["candidates"]
     return out
 
@@ -534,20 +582,32 @@ def bar_beat_seconds(ag, feat_b, rate):
     return (feat_b["downbeats"][d + half] - feat_b["downbeats"][d - half]) / (ag["nb"] * 4.0)
 
 
-def stereo_limit_preserve_edges(x, edges=0):
+def stereo_limit_preserve_entry(x, edges):
     peak = peak_st(x)
     if peak <= CEILING:
         return x, False, peak
     g = CEILING / peak
-    e = min(max(0, edges), max(1, len(x[0]) // 2 - 1))
-    env = fade_env(e, "cos")
+    e = min(max(1, edges), max(1, len(x[0]) // 2))
+    env = fade_env(e, "sin")
     y = scale_st(x, g)
     for c in range(2):
         for i, w in enumerate(env):
             y[c][i] = x[c][i] * (1.0 - w) + y[c][i] * w
-            j = len(x[c]) - 1 - i
-            y[c][j] = x[c][j] * (1.0 - w) + y[c][j] * w
     return y, True, peak
+
+
+def ramp_to_unmodified_b(x, unmodified, rate):
+    n = min(int(round(0.25 * rate)), len(x[0]), len(unmodified[0]))
+    if n <= 0:
+        return 0
+    at = len(x[0]) - n
+    for c in range(2):
+        for i in range(n):
+            p = i / max(1, n - 1)
+            w = p * p * (3.0 - 2.0 * p)
+            src = unmodified[c][len(unmodified[0]) - n + i]
+            x[c][at + i] = x[c][at + i] * (1.0 - w) + src * w
+    return n
 
 
 def render_airgap(A, B, sa, plan, rate, workdir, qa):
@@ -558,15 +618,20 @@ def render_airgap(A, B, sa, plan, rate, workdir, qa):
     t_b0 = B["downbeats"][d]
     b0 = int(round(t_b0 * rate))
     beat = bar_beat_seconds(ag, B, rate)
-    ov_len = max(1, min(a1 - a0, int(round(ag["nb"] * beat * 4.0 * rate))))
+    ov_len = int(round(ag["nb"] * ag["bar_s"] * rate))
     ov_len = min(ov_len, len(B["audio"][0]) - b0)
     if ov_len <= 0:
         return None
     ratio = ag["ratio"]
     sa2 = {}
     for name in STEMS:
-        seg = slice_st(A["stems"][name], a0, min(len(A["audio"][0]), a0 + int(round((a1 - a0) / ratio))))
+        seg = slice_st(A["stems"][name], a0, min(len(A["audio"][0]), a1))
         st = stretch_float(seg, ratio, rate, workdir)
+        if name == "other":
+            qa["airgap_stretch_in"] = len(seg[0])
+            qa["airgap_stretch_out"] = len(st[0])
+        if abs(len(st[0]) - ov_len) > max(4, int(0.005 * rate)):
+            return None
         if len(st[0]) < ov_len:
             st[0].extend(zeros(ov_len - len(st[0])))
             st[1].extend(zeros(ov_len - len(st[1])))
@@ -610,7 +675,7 @@ def render_airgap(A, B, sa, plan, rate, workdir, qa):
             g = math.sin(0.5 * math.pi * (i / max(1, ni - 1))) if i < ni else 1.0
             ov[c][mid + i] = b_audio[c][mid + i] * gb * g + wet[c][send_s + mid - gap_start + i] * env[i]
     qa["wet_pre_cut_peak"] = peak_st(scale_st(slice_st(wet, 0, send_s), 0.5))
-    return ov, a0, min(len(B["audio"][0]), b0 + ov_len), gb
+    return ov, a0, min(a1, len(A["audio"][0])), min(len(B["audio"][0]), b0 + ov_len), gb
 
 
 def render_acapella(A, B, sa, plan, rate, workdir, qa):
@@ -623,15 +688,17 @@ def render_acapella(A, B, sa, plan, rate, workdir, qa):
     pull = min(3.4, max(2.4, beat_a * 4.0))
     s_pull = max(0, max(M0, s_vox_end - int(round(pull * rate))))
     b_beat = local_beat_sec(B["beats"], plan["bpm_b"], 1.0)
-    lead = int(round(clamp(b_beat * 2.0, 1.0, 1.6) * rate))
+    lead_wanted = int(round(clamp(b_beat * 2.0, 1.0, 1.6) * rate))
     full = min(len(B["audio"][0]), int(round(clamp(b_beat * 4.0, 2.0, 3.2) * rate)))
     if full <= 0:
         return None
     m = s_vox_end - s_pull
     if m <= 0:
         return None
-    taper = min(int(0.16 * rate), m)
-    total = max(1, m - lead + full)
+    taper = min(int(0.16 * rate), m, s_exit - s_vox_end)
+    lead = min(lead_wanted, m, full)
+    mix_start = m - lead
+    total = mix_start + full
     out = stereo_zeros(total)
     bed = stereo_zeros(m + taper)
     for name in ("drums", "bass", "other"):
@@ -691,36 +758,44 @@ def render_acapella(A, B, sa, plan, rate, workdir, qa):
                                  + b_oth[c][lead + i] * (0.50 + 0.50 * s)
                                  + (b_drums[c][lead + i] + b_bass[c][lead + i]) * s
                                  + b_vox[c][lead + i] * clamp((p - 0.20) / 0.80, 0.0, 1.0))
-    add_st(out, dmix, max(0, m - lead))
-    return out, s_pull, min(len(B["audio"][0]), full), gb
+    add_st(out, dmix, mix_start)
+    qa["acapella_b_lead"] = lead / rate
+    return out, s_pull, min(len(audio_a[0]), s_pull + m + taper), min(len(B["audio"][0]), full), gb
 
 
 def render_hpf(A, B, sa, plan, rate, workdir, qa):
     audio_a = A["audio"]
     s_exit = plan["a_exit"]
     beat = plan["beat_a_s"]
-    n_bars = 1 if beat * 4.0 > 2.2 else 2
-    idx = None
+    n_bars = plan["hpf_bars"]
     down = A["downbeats"]
-    for i, t in enumerate(down):
-        if t * rate <= sa:
-            idx = i
-    start_idx = max(0, (idx if idx is not None else 0) - n_bars)
-    s0 = max(sa, int(round(down[start_idx] * rate))) if down else max(sa, s_exit - int(round(beat * 4.0 * n_bars * rate)))
-    s1 = s_exit
+    exit_idx = max((i for i, t in enumerate(down) if int(round(t * rate)) <= s_exit), default=-1)
+    if exit_idx < n_bars:
+        return None
+    s0 = int(round(down[exit_idx - n_bars] * rate))
+    if s0 < sa:
+        return None
     beat_s = max(1, int(round(beat * rate)))
-    dry_close = max(s0 + beat_s, s1 - beat_s)
-    sweep = dry_close - s0
+    sweep = s_exit - s0
     if sweep <= 0:
         return None
-    warm = min(beat_s, s0 - sa)
+    warm_start = max(sa, s0 - beat_s)
+    if exit_idx - n_bars > 0:
+        prev = int(round(down[exit_idx - n_bars - 1] * rate))
+        if sa <= prev <= s0 and s0 - prev <= beat_s * 2:
+            warm_start = prev
+    warm = s0 - warm_start
+    if warm < 0:
+        return None
     mid = sweep // 2
     freqs = [35.0] * warm + [35.0 * (180.0 / 35.0) ** (i / max(1, mid - 1)) for i in range(mid)] + [180.0 * (1150.0 / 180.0) ** (i / max(1, sweep - mid - 1)) for i in range(sweep - mid)]
     qs = [0.72] * warm + [0.80 + (1.05 - 0.80) * (i / max(1, sweep - 1)) for i in range(sweep)]
-    svf = slice_st(causal_svf_hpf(slice_st(audio_a, max(sa, s0 - warm), dry_close), freqs, qs, rate), warm, warm + sweep)
+    svf = slice_st(causal_svf_hpf(slice_st(audio_a, warm_start, s_exit), freqs, qs, rate), warm, warm + sweep)
     first = min(beat_s, sweep)
     blend = [math.sin(0.5 * math.pi * p) for p in fade_env(first, "linear")]
-    raw = slice_st(audio_a, s0, s0 + sweep)
+    raw = slice_st(audio_a, s0, s_exit)
+    if len(raw[0]) < sweep:
+        return None
     for c in range(2):
         for i in range(first):
             svf[c][i] = raw[c][i] * (1.0 - blend[i]) + svf[c][i] * blend[i]
@@ -742,9 +817,12 @@ def render_hpf(A, B, sa, plan, rate, workdir, qa):
         for c in range(2):
             for i in range(decay):
                 wet[c][b_rel + i] *= math.cos(0.5 * math.pi * (i / max(1, decay - 1))) ** 1.4
-    b_m0 = max(0, b_rel - off)
+    attack = mid + b_rel
+    b_m0 = max(0, attack - off)
     tail = min(decay + off, len(B["audio"][0]) - b_entry)
-    total = b_m0 + tail
+    if tail <= 0:
+        return None
+    total = max(attack, b_m0 + tail)
     out = stereo_zeros(total)
     add_st(out, svf, 0, 1.0)
     add_st(out, wet, mid, 1.0)
@@ -754,7 +832,10 @@ def render_hpf(A, B, sa, plan, rate, workdir, qa):
         apply_env(bseg, fade_env(ni, "sin"))
     add_st(out, bseg, b_m0)
     qa["wet_pre_cut_peak"] = peak_st(scale_st(slice_st(wet, 0, wash), 0.5))
-    return out, s0, min(len(B["audio"][0]), b_entry + tail), plan["gain_b"]
+    qa["hpf_bars"] = n_bars
+    qa["hpf_sweep_s"] = sweep / rate
+    qa["b_attack_bridge_sample"] = attack
+    return out, s0, s_exit, min(len(B["audio"][0]), b_entry + tail), plan["gain_b"]
 
 
 def render_echo(A, B, sa, plan, rate, workdir, qa):
@@ -807,7 +888,8 @@ def render_echo(A, B, sa, plan, rate, workdir, qa):
         apply_env(bseg, fade_env(ni, "sin"))
     add_st(out, bseg, b_m0)
     qa["wet_pre_cut_peak"] = peak_st(scale_st(slice_st(wet, 0, actual_send), 0.5))
-    return out, s0, min(len(B["audio"][0]), b_entry + tail), plan["gain_b"]
+    qa["b_attack_bridge_sample"] = b_m0 + off
+    return out, s0, s_exit, min(len(B["audio"][0]), b_entry + tail), plan["gain_b"]
 
 
 def render_vinyl(A, B, sa, plan, rate, workdir, qa):
@@ -816,8 +898,9 @@ def render_vinyl(A, B, sa, plan, rate, workdir, qa):
     brake = clamp(n_beats * beat, 1.85, 2.45)
     n_out = int(round(brake * rate))
     s0 = max(sa, plan["a_exit"] - int(round(brake * 0.48 * rate)))
-    fx, initial_speed = vinyl_brake(A["audio"], s0, n_out, rate)
+    fx, initial_speed, consumed = vinyl_brake(A["audio"], s0, n_out, rate)
     qa["platter_initial_speed"] = initial_speed
+    qa["vinyl_a_extent"] = consumed
     breath = zeros(int(0.11 * rate))
     head = min(len(B["audio"][0]) - plan["b_entry"], int(0.05 * rate))
     if head <= 0:
@@ -828,7 +911,7 @@ def render_vinyl(A, B, sa, plan, rate, workdir, qa):
         apply_env(bseg, fade_env(ni, "sin"))
     out = [array.array("d", fx[0]) + array.array("d", breath) + array.array("d", bseg[0]),
            array.array("d", fx[1]) + array.array("d", breath) + array.array("d", bseg[1])]
-    return out, s0, min(len(B["audio"][0]), plan["b_entry"] + head), plan["gain_b"]
+    return out, s0, min(len(A["audio"][0]), s0 + consumed), min(len(B["audio"][0]), plan["b_entry"] + head), plan["gain_b"]
 
 
 def render_clean(A, B, sa, plan, rate, workdir, qa):
@@ -848,27 +931,7 @@ def render_clean(A, B, sa, plan, rate, workdir, qa):
         apply_env(bseg, fade_env(ni, "sin"))
     out = [array.array("d", a_end[0]) + array.array("d", breath) + array.array("d", bseg[0]),
            array.array("d", a_end[1]) + array.array("d", breath) + array.array("d", bseg[1])]
-    return out, s_end - nf, min(len(B["audio"][0]), plan["b_entry"] + head), plan["gain_b"]
-
-
-def gain_edge_ramp(x, ruby_gain, unmodified_b, at, rate):
-    n = min(int(0.5 * rate), len(x[0]) - at, len(unmodified_b[0]))
-    if n <= 0:
-        return x
-    ramp = max(1, n - int(0.05 * rate))
-    for c in range(2):
-        for i in range(n):
-            w = min(1.0, i / ramp)
-            src = unmodified_b[c][i]
-            x[c][at + i] = x[c][at + i] * (1.0 - w) + src * w
-    return x
-
-
-def deliver(bridge, b_resume, B, rate):
-    bridge, limited, raw_peak = stereo_limit_preserve_edges(bridge, int(0.02 * rate))
-    if peak_st(bridge) > CEILING + 1e-6:
-        return None
-    return bridge, limited, raw_peak
+    return out, s_end - nf, s_end, min(len(B["audio"][0]), plan["b_entry"] + head), plan["gain_b"]
 
 
 def render(A, B, sa, plan, rate, workdir, qa):
@@ -879,32 +942,43 @@ def render(A, B, sa, plan, rate, workdir, qa):
     res = fn(A, B, sa, plan, rate, workdir, qa)
     if res is None:
         return None
-    bridge, a_start, b_resume, gb = res
+    bridge, a_start, a_end, b_resume, gb = res
     n = min(len(bridge[0]), len(bridge[1]))
     bridge = [array.array("d", bridge[0][:n]), array.array("d", bridge[1][:n])]
+    a_end = clamp(a_end, a_start, len(A["audio"][0]))
     b_resume = min(b_resume, len(B["audio"][0]))
-    edge = min(int(0.01 * rate), len(B["audio"][0]) - b_resume)
-    if edge > 0 and peak_st(slice_st(B["audio"], b_resume, b_resume + edge)) > CEILING:
+    if n <= 0 or a_end <= a_start or b_resume <= 0:
+        qa["fail"] = "empty source interval"
+        return None
+    entry_n = min(int(round(0.02 * rate)), n, a_end - a_start)
+    b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
+    if b_tail_n <= 0 or peak_st(slice_st(A["audio"], a_start, a_start + entry_n)) > CEILING:
+        qa["fail"] = "unprocessed A entry exceeds ceiling"
+        return None
+    if peak_st(slice_st(B["audio"], b_resume - b_tail_n, b_resume)) > CEILING:
         qa["fail"] = "unprocessed boundary exceeds ceiling"
         return None
-    bridge, _, _ = stereo_limit_preserve_edges(bridge, int(0.02 * rate))
-    if peak_st(bridge) > CEILING + 1e-6:
-        qa["fail"] = "raw %.4f peak %.4f after limit" % (qa.get("raw_render_peak", 0.0), peak_st(bridge))
+    raw_peak = peak_st(bridge)
+    bridge, limited, _ = stereo_limit_preserve_entry(bridge, entry_n)
+    qa["raw_render_peak"] = raw_peak
+    qa["headroom_limited"] = limited
+    qa["return_ramp_frames"] = ramp_to_unmodified_b(
+        bridge, slice_st(B["audio"], b_resume - b_tail_n, b_resume), rate)
+    final_peak = peak_st(bridge)
+    if final_peak > CEILING + 1e-9:
+        qa["fail"] = "raw %.4f peak %.4f after headroom" % (raw_peak, final_peak)
         return None
-    if b_resume > 0:
-        b_un = slice_st(B["audio"], max(0, b_resume - min(int(0.01 * rate), b_resume)), b_resume)
-        bridge = gain_edge_ramp(bridge, gb, b_un, max(0, n - len(b_un[0])), rate)
-    return {"bridge": bridge, "a_start": clamp(a_start, sa, max(sa, n and plan["a_exit"])),
-            "a_end": clamp(plan["a_exit"], a_start, len(A["audio"][0])),
-            "b_resume": b_resume, "gain_b": gb, "frames": n}
+    return {"bridge": bridge, "a_start": clamp(a_start, sa, a_end),
+            "a_end": a_end, "b_resume": b_resume, "gain_b": gb, "frames": n}
 
 
 def feature_levels(dry, stems, rate, t_drop, t_exit):
     lv = {}
     for name in STEMS:
         lv[name] = rms_db(stems[name], max(0, int((t_exit - 4.0 if name in ("drums", "bass") else t_exit - 3.0) * rate)), int(t_exit * rate))
-    n_rhythm = min(len(stems["drums"][0]), int((t_drop + 2.5) * rate))
-    rhythm = [array.array("d", (stems["drums"][c][i] + stems["bass"][c][i] for i in range(n_rhythm))) for c in range(2)]
+    drop0 = max(0, int(round(t_drop * rate)))
+    drop1 = min(len(stems["drums"][0]), drop0 + int(round(2.5 * rate)))
+    rhythm = [array.array("d", (stems["drums"][c][i] + stems["bass"][c][i] for i in range(drop0, drop1))) for c in range(2)]
     lv["drop_rhythm"] = rms_db(rhythm)
     n_a = min(len(stems["drums"][0]), int(t_exit * rate))
     a_rhythm = [array.array("d", (stems["drums"][c][i] + stems["bass"][c][i] for i in range(max(0, n_a - 4 * rate), n_a))) for c in range(2)]
@@ -912,8 +986,8 @@ def feature_levels(dry, stems, rate, t_drop, t_exit):
     lv["intro_other"] = rms_db(stems["other"], 0, int(2.5 * rate))
     lv["intro_vocals"] = rms_db(stems["vocals"], 0, int(2.5 * rate))
     lv["a_ref_db"] = rms_db(dry, max(0, int((t_exit - 8.0) * rate)), int(t_exit * rate))
-    lv["b_body_db"] = rms_db(dry, int(t_drop * rate), min(len(dry[0]), int(t_drop * rate) + 10 * rate))
-    lv["vocal_release"] = t_exit
+    lv["b_body_db"] = rms_db(dry, drop0, min(len(dry[0]), drop0 + int(round(10.0 * rate))))
+    lv["vocal_release"] = measure_vocal_release(stems["vocals"], t_exit, rate)
     return lv
 
 
@@ -989,8 +1063,8 @@ def analyze_heavy(path, rate, side, req, workdir, models, timings):
     t0 = time.perf_counter()
     beats, downbeats = bt(model_path)
     timings["beat_%s_s" % side] = time.perf_counter() - t0
-    beats = [float(v) * rate / 44100.0 for v in np.asarray(beats).ravel()]
-    downbeats = [float(v) * rate / 44100.0 for v in np.asarray(downbeats).ravel()]
+    beats = [float(v) for v in np.asarray(beats).ravel()]
+    downbeats = [float(v) for v in np.asarray(downbeats).ravel()]
     y44, sr44 = read_wav(model_path)
     x = np.asarray(np.stack(y44), dtype=np.float32)[None]
     t0 = time.perf_counter()
@@ -1027,21 +1101,29 @@ def analyze_heavy(path, rate, side, req, workdir, models, timings):
         for c in range(2):
             for i, v in enumerate(stems[name][c]):
                 corr[c][i] -= v
-    residual_err = 0.0
+    residual_before = 0.0
     for c in range(2):
         for i, v in enumerate(corr[c]):
-            residual_err = max(residual_err, abs(v))
+            residual_before = max(residual_before, abs(v))
             stems["other"][c][i] += v
+    residual_err = reconstruction_error(dry, stems)
     duration = len(dry[0]) / rate
     bpm = 60.0 / median([b for b in [beats[i + 1] - beats[i] for i in range(max(0, len(beats) - 5), len(beats) - 1)] if 0.25 < b < 1.5]) if len(beats) > 2 else 0.0
+    drop_t = 0.0
+    intro = estimate_intro(dry, downbeats, rate)
+    if side == "head":
+        measured_drop, has_drop = measure_rhythmic_drop(dry, stems, downbeats, rate)
+        if has_drop:
+            drop_t = measured_drop
+            intro = measured_drop
     feat = {"version": VERSION, "catalog_id": req["catalog_id"], "rendition": req["rendition"],
             "window": side, "sample_rate": rate, "frames": len(dry[0]),
             "start_sample": req["start_sample"], "total_samples": req["total_samples"],
             "duration_s": duration, "bpm": bpm, "beats": beats[:MAX_BEATS],
             "downbeats": downbeats[:MAX_BEATS], "energy_db": rms_db(dry),
-            "onsets_10ms": bounded_onsets(dry, rate), "intro_end": estimate_intro(dry, downbeats, rate)}
-    feat["levels"] = feature_levels(dry, stems, rate, 0.0 if side == "head" else duration - 1.0, duration)
-    return feat, stems, {"residual_max_error": residual_err}
+            "onsets_10ms": bounded_onsets(dry, rate), "intro_end": intro}
+    feat["levels"] = feature_levels(dry, stems, rate, drop_t, duration)
+    return feat, stems, {"residual_max_error": residual_err, "residual_before_max": residual_before, "rhythmic_drop_s": drop_t}
 
 
 def zeros_like_st(x):
@@ -1114,9 +1196,10 @@ def run_bridge(req):
     if injected:
         fa = normalize_injected(injected["a"], req["a"], rate, "tail")
         fb = normalize_injected(injected["b"], req["b"], rate, "head")
-        stems_a = synthetic_stems(a, fa["levels"])
-        stems_b = synthetic_stems(b, fb["levels"])
-        qa = {"residual_max_error": 0.0}
+        stems_a, before_a = synthetic_stems(a, fa["levels"])
+        stems_b, before_b = synthetic_stems(b, fb["levels"])
+        qa = {"residual_max_error": max(reconstruction_error(a, stems_a), reconstruction_error(b, stems_b)),
+              "residual_before_max": max(before_a, before_b)}
     else:
         ck_beat = req["beat_checkpoint"]
         ck_demucs = req["demucs_checkpoint"]
@@ -1124,25 +1207,46 @@ def run_bridge(req):
         models = load_models(ck_beat, ck_demucs, threads, timings)
         fa, stems_a, qa_a = analyze_heavy(req["a_wav"], rate, "tail", req["a"], workdir, models, timings)
         fb, stems_b, qa_b = analyze_heavy(req["b_wav"], rate, "head", req["b"], workdir, models, timings)
-        qa = {"residual_max_error": max(qa_a["residual_max_error"], qa_b["residual_max_error"])}
+        qa = {"residual_max_error": max(qa_a["residual_max_error"], qa_b["residual_max_error"]),
+              "residual_before_max": max(qa_a["residual_before_max"], qa_b["residual_before_max"]),
+              "rhythmic_drop_s": qa_b["rhythmic_drop_s"]}
     A = {"audio": a, "stems": stems_a, "beats": fa["beats"], "downbeats": fa["downbeats"], "duration": len(a[0]) / rate}
     B = {"audio": b, "stems": stems_b, "beats": fb["beats"], "downbeats": fb["downbeats"], "duration": len(b[0]) / rate}
     pl = plan(fa, fb, req.get("history") or [], rate, qa, a)
+    if not injected:
+        for _ in range(2):
+            t_exit = pl["a_exit"] / rate
+            fa["levels"] = feature_levels(a, stems_a, rate, 0.0, t_exit)
+            fa["planned_exit"] = {"t": t_exit, "idx": pl["a_exit_idx"]}
+            refined = plan(fa, fb, req.get("history") or [], rate, qa, a)
+            if refined["a_exit"] == pl["a_exit"] and refined["recipe"] == pl["recipe"]:
+                pl = refined
+                break
+            pl = refined
     fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
     out = render(A, B, 0, pl, rate, workdir, qa)
     if out is None:
         raise ValueError("no feasible transition: %s" % qa.get("fail", "render returned no bridge"))
     bridge = out["bridge"]
-    qa["raw_render_peak"] = peak_st(bridge)
     b_resume = out["b_resume"]
     if not boundary_ok(a, out["a_start"], b, b_resume, rate):
         raise ValueError("unprocessed boundary exceeds ceiling")
     out_wav = req["bridge_wav"]
     write_wav(out_wav, bridge, rate)
-    decoded = decode_peak(out_wav, rate)
+    decoded_wav, _ = read_wav(out_wav)
+    decoded = peak_st(decoded_wav)
     qa["decoded_peak"] = decoded
     qa["wet_pre_cut_peak"] = qa.get("wet_pre_cut_peak", 0.0)
     qa["platter_initial_speed"] = qa.get("platter_initial_speed", 0.0)
+    qa["headroom_limited"] = bool(qa.get("headroom_limited", False))
+    qa["return_ramp_frames"] = int(qa.get("return_ramp_frames", 0))
+    qa["b_attack_bridge_sample"] = int(qa.get("b_attack_bridge_sample", 0))
+    qa["airgap_stretch_in"] = int(qa.get("airgap_stretch_in", 0))
+    qa["airgap_stretch_out"] = int(qa.get("airgap_stretch_out", 0))
+    qa["hpf_bars"] = int(qa.get("hpf_bars", 0))
+    qa["hpf_sweep_s"] = float(qa.get("hpf_sweep_s", 0.0))
+    qa["vinyl_a_extent"] = int(qa.get("vinyl_a_extent", 0))
+    qa["acapella_b_lead"] = float(qa.get("acapella_b_lead", 0.0))
     result = {"ok": True, "sample_rate": rate, "bridge_frames": len(bridge[0]),
               "a_local_start": out["a_start"], "a_local_end": out["a_end"],
               "b_entry": pl["b_entry"], "b_resume": b_resume, "recipe": pl["recipe"],
