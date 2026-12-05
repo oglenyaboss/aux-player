@@ -355,9 +355,12 @@ func (s *stageScreen) act(a stage.Action) {
 	case stage.AutoMixSet:
 		ctrl := s.host.autoMixController()
 		if ctrl == nil {
+			if s.st.SettingsOpen() {
+				s.refreshSettings()
+			}
 			break
 		}
-		s.host.cfg.AutoMix = a.On
+		s.host.cfg.SetAutoMixEnabled(a.On)
 		ctrl.SetAutoMixEnabled(a.On)
 		s.host.saveConfig()
 		s.refreshSettings()

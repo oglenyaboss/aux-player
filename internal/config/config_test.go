@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/oglenyaboss/aux-player/internal/config"
@@ -467,6 +468,30 @@ func TestAutoMixDefaultsOffAndRoundTrips(t *testing.T) {
 	want := filepath.Join(home, ".cache", "aux", "automix")
 	if got := (&config.Config{}).ResolvedAutoMixCacheDir(); got != want {
 		t.Fatalf("default ResolvedAutoMixCacheDir = %q, want %q", got, want)
+	}
+}
+
+func TestAutoMixSetEnabledConcurrentSave(t *testing.T) {
+	path := writeCfg(t, map[string]any{"storefront": "us"})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	defer wg.Wait()
+	go func() {
+		defer wg.Done()
+		for i := range 64 {
+			cfg.SetAutoMixEnabled(i%2 == 0)
+		}
+	}()
+	for range 64 {
+		_ = cfg.AutoMixEnabled()
+		if err := cfg.Save(path); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
 	}
 }
 
