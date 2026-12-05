@@ -1,0 +1,161 @@
+//go:build linux && cgo
+
+package gst
+
+/*
+#cgo pkg-config: gstreamer-audio-1.0
+#include <gst/audio/audio.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    FILE *events, *pcm;
+    guint sink_stream, filter_stream;
+} SinkRecorder;
+
+static GstPadProbeReturn record_start(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_STREAM_START) {
+        SinkRecorder *r = data;
+        fprintf(r->events, "start %u %" G_GINT64_FORMAT "\n", ++r->filter_stream, g_get_real_time());
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn count_stream(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_STREAM_START)
+        ((SinkRecorder *)data)->sink_stream++;
+    return GST_PAD_PROBE_OK;
+}
+
+static void record_pcm(GstElement *sink, GstBuffer *buf, GstPad *pad, gpointer data) {
+    gint64 at = g_get_real_time();
+    SinkRecorder *r = data;
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    GstAudioInfo ai;
+    GstEvent *ev = gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0);
+    if (caps && ev && gst_audio_info_from_caps(&ai, caps)) {
+        const GstSegment *seg;
+        GstMapInfo m;
+        gst_event_parse_segment(ev, &seg);
+        if (gst_buffer_map(buf, &m, GST_MAP_READ)) {
+            fprintf(r->events, "pcm %u %s %d %d %zu %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT
+                " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GINT64_FORMAT "\n",
+                r->sink_stream, GST_AUDIO_INFO_NAME(&ai), ai.rate, ai.bpf, m.size,
+                GST_BUFFER_PTS(buf), GST_BUFFER_DURATION(buf), seg->start, seg->base, at);
+            fwrite(m.data, 1, m.size, r->pcm);
+            gst_buffer_unmap(buf, &m);
+        }
+    }
+    if (caps) gst_caps_unref(caps);
+    if (ev) gst_event_unref(ev);
+}
+
+static void record_parser(GstElement *p, GstElement *e, gpointer data) {
+    GstElementFactory *f = gst_element_get_factory(e);
+    const gchar *name = f ? gst_plugin_feature_get_name(f) : "";
+    if (strcmp(name, "aacparse") && strcmp(name, "auxaacparse")) return;
+    GstObject *obj = gst_object_get_parent(GST_OBJECT(e));
+    while (obj) {
+        f = GST_IS_ELEMENT(obj) ? gst_element_get_factory(GST_ELEMENT(obj)) : NULL;
+        if (f && !strcmp(gst_plugin_feature_get_name(f), "urisourcebin")) {
+            gchar *uri = NULL;
+            g_object_get(obj, "uri", &uri, NULL);
+            if (uri) fprintf(((SinkRecorder *)data)->events, "parser %u %s\n", g_str_hash(uri), name);
+            g_free(uri);
+            gst_object_unref(obj);
+            break;
+        }
+        GstObject *parent = gst_object_get_parent(obj);
+        gst_object_unref(obj);
+        obj = parent;
+    }
+}
+
+static GstBusSyncReply record_post(GstBus *bus, GstMessage *msg, gpointer data) {
+    const GstStructure *s = gst_message_get_structure(msg);
+    if (s && gst_structure_has_name(s, "aux-mix-boundary")) {
+        guint64 generation;
+        guint role;
+        if (gst_structure_get_uint64(s, "generation", &generation) && gst_structure_get_uint(s, "role", &role))
+            fprintf(((SinkRecorder *)data)->events, "post %" G_GUINT64_FORMAT " %u %" G_GINT64_FORMAT "\n",
+                generation, role, g_get_real_time());
+    }
+    return GST_BUS_PASS;
+}
+
+static void close_recording(gpointer data) {
+    SinkRecorder *r = data;
+    if (r->events) fclose(r->events);
+    if (r->pcm) fclose(r->pcm);
+    g_free(r);
+}
+
+static GstPadProbeReturn hold_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    return GST_PAD_PROBE_OK;
+}
+
+static gulong gate_filter(GstElement *p, gulong id) {
+    GstElement *filter = NULL;
+    g_object_get(p, "audio-filter", &filter, NULL);
+    GstPad *pad = gst_element_get_static_pad(filter, "src");
+    if (id) gst_pad_remove_probe(pad, id);
+    else id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER, hold_pcm, NULL, NULL);
+    gst_object_unref(pad);
+    gst_object_unref(filter);
+    return id;
+}
+
+static gboolean record_handoffs(GstElement *p, const char *events, const char *pcm) {
+    GstElement *sink = NULL, *filter = NULL;
+    g_object_get(p, "audio-sink", &sink, "audio-filter", &filter, NULL);
+    gboolean sync = FALSE, ok = FALSE;
+    if (sink) g_object_get(sink, "sync", &sync, NULL);
+    if (sync && filter && g_signal_lookup("handoff", G_OBJECT_TYPE(sink))) {
+        SinkRecorder *r = g_new0(SinkRecorder, 1);
+        r->events = fopen(events, "w");
+        r->pcm = fopen(pcm, "wb");
+        if (r->events && r->pcm) {
+            GstPad *fp = gst_element_get_static_pad(filter, "sink");
+            GstPad *sp = gst_element_get_static_pad(sink, "sink");
+            setvbuf(r->events, NULL, _IOLBF, 0);
+            setvbuf(r->pcm, NULL, _IONBF, 0);
+            gst_pad_add_probe(fp, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, record_start, r, NULL);
+            gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, count_stream, r, NULL);
+            g_object_set(sink, "signal-handoffs", TRUE, NULL);
+            g_signal_connect(sink, "handoff", G_CALLBACK(record_pcm), r);
+            g_signal_connect(p, "element-setup", G_CALLBACK(record_parser), r);
+            GstBus *bus = gst_element_get_bus(p);
+            gst_bus_set_sync_handler(bus, record_post, r, NULL);
+            gst_object_unref(bus);
+            g_object_set_data_full(G_OBJECT(p), "aux-test-recorder", r, close_recording);
+            gst_object_unref(fp);
+            gst_object_unref(sp);
+            ok = TRUE;
+        } else close_recording(r);
+    }
+    if (sink) gst_object_unref(sink);
+    if (filter) gst_object_unref(filter);
+    return ok;
+}
+*/
+import "C"
+
+import "unsafe"
+
+func recordingURI(uri string) uint32 {
+	s := C.CString(uri)
+	defer C.free(unsafe.Pointer(s))
+	return uint32(C.g_str_hash(C.gconstpointer(s)))
+}
+
+func (p *Player) holdRecordedPCM() func() {
+	id := C.gate_filter(p.pipeline, 0)
+	return func() { C.gate_filter(p.pipeline, id) }
+}
+
+func (p *Player) recordHandoffs(events, pcm string) bool {
+	e, b := C.CString(events), C.CString(pcm)
+	defer C.free(unsafe.Pointer(e))
+	defer C.free(unsafe.Pointer(b))
+	return C.record_handoffs(p.pipeline, e, b) != 0
+}
