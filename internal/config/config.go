@@ -26,6 +26,10 @@ type Config struct {
 	// Volume is the last user-set playback volume (0.0–1.0). nil means
 	// "not yet saved" and the player default (1.0) is used on startup.
 	Volume *float64 `json:"volume,omitempty"`
+	// AutoMix is an explicit opt-in for beat-matched transitions; default false.
+	AutoMix bool `json:"automix,omitempty"`
+	// AutoMixCacheDir overrides the directory for AutoMix metadata, not audio.
+	AutoMixCacheDir string `json:"automix_cache_dir,omitempty"`
 	// Last.fm scrobbling. LastfmAPIKey and LastfmAPISecret are typically
 	// embedded in the binary at build time via ldflags; set them manually here
 	// only when building from source without the embedded keys.
@@ -70,6 +74,23 @@ func (c *Config) VolumeOrDefault() float64 {
 		return *c.Volume
 	}
 	return 1.0
+}
+
+// AutoMixEnabled reports the saved AutoMix opt-in; absent means off.
+func (c *Config) AutoMixEnabled() bool {
+	return c.AutoMix
+}
+
+// ResolvedAutoMixCacheDir is the configured metadata cache or ~/.cache/aux/automix.
+func (c *Config) ResolvedAutoMixCacheDir() string {
+	if c.AutoMixCacheDir != "" {
+		return c.AutoMixCacheDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".cache", "aux", "automix")
+	}
+	return filepath.Join(home, ".cache", "aux", "automix")
 }
 
 // DiscordRPCEnabled reports whether Discord Rich Presence is enabled (default true).

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -414,4 +415,123 @@ func TestVibeContextLimitRoundTrips(t *testing.T) {
 
 func testConfigWithDefaults() *config.Config {
 	return &config.Config{AuthPort: 7777}
+}
+
+// AutoMix is opt-in, and its preference and cache directory survive a round trip.
+func TestAutoMixDefaultsOffAndRoundTrips(t *testing.T) {
+	path := writeCfg(t, map[string]any{"storefront": "us"})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AutoMixEnabled() {
+		t.Fatal("AutoMixEnabled = true for a config without automix")
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "mix-cache")
+	cfg.AutoMix = true
+	cfg.AutoMixCacheDir = cacheDir
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if !loaded.AutoMixEnabled() {
+		t.Fatal("AutoMixEnabled = false after saving true")
+	}
+	if loaded.AutoMixCacheDir != cacheDir {
+		t.Fatalf("AutoMixCacheDir = %q, want %q", loaded.AutoMixCacheDir, cacheDir)
+	}
+	if got := loaded.ResolvedAutoMixCacheDir(); got != cacheDir {
+		t.Fatalf("ResolvedAutoMixCacheDir = %q, want %q", got, cacheDir)
+	}
+
+	data, err := os.ReadFile(path) //nolint:gosec // test fixture in a temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["automix"] != true || raw["automix_cache_dir"] != cacheDir {
+		t.Fatalf("saved JSON lacks the AutoMix fields: %s", data)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home directory: %v", err)
+	}
+	want := filepath.Join(home, ".cache", "aux", "automix")
+	if got := (&config.Config{}).ResolvedAutoMixCacheDir(); got != want {
+		t.Fatalf("default ResolvedAutoMixCacheDir = %q, want %q", got, want)
+	}
+}
+
+// A config written before AutoMix existed keeps every existing preference after
+// normalization, migration of legacy LLM fields, and a save/reload cycle.
+func TestSavePreservesPreferencesWithoutAutoMix(t *testing.T) {
+	path := writeCfg(t, map[string]any{
+		"apple_developer_token": "dev",
+		"apple_user_token":      "usr",
+		"storefront":            "de",
+		"auth_port":             8888,
+		"audio_quality":         "standard",
+		"audio_cache_mb":        512,
+		"volume":                0.42,
+		"lastfm_api_key":        "lfm-key",
+		"lastfm_api_secret":     "lfm-secret",
+		"lastfm_session_key":    "lfm-session",
+		"eq_bands":              []map[string]any{{"frequency": 32, "q": 1.46, "gain": 2}},
+		"wsl":                   true,
+		"music_dir":             "/music",
+		"discord_rpc":           false,
+		"discord_client_id":     "cid",
+		"vibe_llm_base_url":     "https://api.commandcode.ai/provider/v1",
+		"vibe_llm_api_key":      "legacy-key",
+		"vibe_llm_model":        "legacy-model",
+		"vibe_llm_effort":       "low",
+		"vibe_lang":             "en",
+		"vibe_eggs":             false,
+		"vibe_context_limit":    8000,
+	})
+	first, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if first.AutoMixEnabled() {
+		t.Fatal("AutoMixEnabled = true for a legacy config without automix")
+	}
+	wantProvider := config.LLMProvider{APIKey: "legacy-key", Model: "legacy-model", Effort: "low"}
+	if got := first.VibeProviders["commandcode"]; !reflect.DeepEqual(got, wantProvider) {
+		t.Fatal("legacy LLM settings were not migrated")
+	}
+	if first.VibeLLMAPIKey != "" || first.VibeLLMModel != "" || first.VibeLLMEffort != "" {
+		t.Fatal("legacy LLM fields were not cleared")
+	}
+	if err := first.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	second, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if second.AutoMixEnabled() {
+		t.Fatal("AutoMixEnabled = true after a save/reload of a legacy config")
+	}
+	if second.AppleDeveloperToken != "dev" || second.AppleUserToken != "usr" ||
+		second.StoreFront != "de" || second.AuthPort != 8888 ||
+		second.AudioQuality != "standard" || second.AudioCacheMB != 512 ||
+		second.VolumeOrDefault() != 0.42 || second.LastfmAPIKey != "lfm-key" ||
+		second.LastfmAPISecret != "lfm-secret" || second.LastfmSessionKey != "lfm-session" ||
+		!reflect.DeepEqual(second.EQBands, first.EQBands) ||
+		!second.WSL || second.MusicDir != "/music" || second.DiscordRPCEnabled() ||
+		second.DiscordClientID != "cid" || second.VibeProvider != "commandcode" ||
+		!reflect.DeepEqual(second.VibeProviders, first.VibeProviders) ||
+		second.VibeLang != "en" || second.VibeEggs == nil || *second.VibeEggs ||
+		second.VibeContextLimit != 8000 {
+		t.Fatal("save/reload did not preserve the existing preference values")
+	}
 }

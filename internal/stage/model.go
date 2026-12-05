@@ -138,6 +138,10 @@ type LastfmDisconnect struct{}
 // DiscordSet switches Discord Rich Presence.
 type DiscordSet struct{ On bool }
 
+// AutoMixSet switches the AutoMix preference; the host ignores it when the
+// active player backend cannot run AutoMix.
+type AutoMixSet struct{ On bool }
+
 // LoadMemory is enter on the memory row of the settings: the host reads the picker
 // agent's memory and answers with SetMemory.
 type LoadMemory struct{}
