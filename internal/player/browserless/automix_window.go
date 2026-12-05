@@ -127,10 +127,10 @@ func parseAutomixADTS(data []byte, wantRate int) ([]adtsFrame, error) {
 	return frames, nil
 }
 
-func automixWAV(pcm []byte, rate int) []byte {
+func automixWAVHeader(size, rate int) []byte {
 	h := make([]byte, 44)
 	copy(h, "RIFF")
-	binary.LittleEndian.PutUint32(h[4:], uint32(36+len(pcm))) //nolint:gosec // bounded PCM window
+	binary.LittleEndian.PutUint32(h[4:], uint32(36+size)) //nolint:gosec // bounded PCM window
 	copy(h[8:], "WAVEfmt ")
 	binary.LittleEndian.PutUint32(h[16:], 16)
 	binary.LittleEndian.PutUint16(h[20:], 1)
@@ -140,8 +140,12 @@ func automixWAV(pcm []byte, rate int) []byte {
 	binary.LittleEndian.PutUint16(h[32:], 4)
 	binary.LittleEndian.PutUint16(h[34:], 16)
 	copy(h[36:], "data")
-	binary.LittleEndian.PutUint32(h[40:], uint32(len(pcm))) //nolint:gosec // bounded PCM window
-	return append(h, pcm...)
+	binary.LittleEndian.PutUint32(h[40:], uint32(size)) //nolint:gosec // bounded PCM window
+	return h
+}
+
+func automixWAV(pcm []byte, rate int) []byte {
+	return append(automixWAVHeader(len(pcm), rate), pcm...)
 }
 
 type boundedWriter struct {

@@ -93,6 +93,50 @@ esac
 	})
 }
 
+func TestPreflightContextJoinsProbe(t *testing.T) {
+	dir := testTempRoot(t)
+	marker := filepath.Join(dir, "child-pid")
+	t.Setenv("CHILD_PID", marker)
+	t.Setenv("AUX_AUTOMIX_PYTHON", writeStub(t, dir, "py", "#!/bin/sh\nsleep 30 &\necho $! > \"$CHILD_PID\"\nwait\n"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan Availability, 1)
+	go func() { done <- PreflightContext(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	var pid int
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(marker); err == nil { //nolint:gosec // test-owned pid file
+			if _, err := fmt.Sscan(string(raw), &pid); err == nil && pid > 0 {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pid == 0 {
+		t.Fatal("probe did not start its child")
+	}
+	cancel()
+	select {
+	case av := <-done:
+		if av.Available {
+			t.Fatal("canceled preflight reported available")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("preflight failed to join on cancellation")
+	}
+	if pidAlive(t, pid) {
+		t.Fatal("probe descendant survived cancellation")
+	}
+	if av := PreflightContext(ctx); av.Available || av.Reason != context.Canceled.Error() {
+		t.Fatalf("already canceled probe: %+v", av)
+	}
+	for _, name := range tempSubdirs(t, dir) {
+		if strings.HasPrefix(name, "aux-automix-preflight-") {
+			t.Fatal("preflight workspace leaked")
+		}
+	}
+}
+
 func TestReadCachedMetaPrefersHeadAndIgnoresInvalid(t *testing.T) {
 	dir := t.TempDir()
 	head := featureJSON(t, "id-1", "rendition-b", "head", 44100, 1000, 0, 1000, 98.5, []float64{0, 0.5}, []float64{0}, 0, map[string]float64{})

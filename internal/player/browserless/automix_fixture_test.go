@@ -88,6 +88,11 @@ func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindo
 
 func newAutomixFixtureOn(t *testing.T, server *StreamServer, rate int, groups []int) *automixWindowFixture {
 	t.Helper()
+	return newAutomixToneFixture(t, server, rate, groups, 330)
+}
+
+func newAutomixToneFixture(t *testing.T, server *StreamServer, rate int, groups []int, frequency float64) *automixWindowFixture {
+	t.Helper()
 	if rate != 44100 && rate != 48000 {
 		t.Fatalf("unsupported fixture rate %d", rate)
 	}
@@ -100,7 +105,7 @@ func newAutomixFixtureOn(t *testing.T, server *StreamServer, rate int, groups []
 	}
 	// The encoder contributes its own priming AU, so this input produces
 	// exactly totalAUs ADTS frames at both fixture rates.
-	pcm := automixFixturePCM((totalAUs-1)*automixFramesPerAU, rate, 330)
+	pcm := automixFixturePCM((totalAUs-1)*automixFramesPerAU, rate, frequency)
 	adts := automixFixtureEncode(t, pcm, rate)
 	frames, err := parseAutomixADTS(adts, rate)
 	if err != nil {
