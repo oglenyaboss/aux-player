@@ -21,13 +21,14 @@ const (
 )
 
 type AutomixCommit struct {
-	Generation   uint64
-	AURI         string
-	CutAU        int64
-	BridgeURI    string
-	BridgeFrames int
-	Remainder    Remainder
-	Recipe       string
+	Generation      uint64
+	ChildGeneration uint64
+	AURI            string
+	CutAU           int64
+	BridgeURI       string
+	BridgeFrames    int
+	Remainder       Remainder
+	Recipe          string
 }
 
 type automixGateState uint8
@@ -44,6 +45,7 @@ type AutomixGate struct {
 	uri        string
 	generation uint64
 	from       remainderGrant
+	track      *trackStream
 	manifest   automixManifest
 	rate       int
 	origin     int64
@@ -54,6 +56,7 @@ type AutomixGate struct {
 
 	mu           sync.Mutex
 	owner        bool
+	retired      bool
 	readers      int
 	frontier     int64
 	state        automixGateState
@@ -117,7 +120,7 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	}
 	key := fmt.Sprintf("%d-%s", generation, rand.Text())
 	g := &AutomixGate{
-		server: s, key: key, uri: uri + "automix_a=" + key, generation: generation, from: input,
+		server: s, key: key, uri: uri + "automix_a=" + key, generation: generation, from: input, track: st,
 		manifest: manifest, rate: rate, frontier: firstAU, origin: origin, clock: clock, stage: stage,
 		ready: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -144,13 +147,17 @@ func (g *AutomixGate) Done() <-chan struct{} { return g.done }
 func (g *AutomixGate) Committed() (AutomixCommit, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.state != automixStaged {
+	if g.retired || g.state != automixStaged {
 		return AutomixCommit{}, false
 	}
 	return g.plan, true
 }
 
 func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe string) bool {
+	return g.publish(cutAU, pcm, b, nil, recipe)
+}
+
+func (g *AutomixGate) publish(cutAU int64, pcm []byte, b Remainder, child *AutomixGate, recipe string) bool {
 	select {
 	case <-g.done:
 		return false
@@ -164,11 +171,24 @@ func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe strin
 		b.rate != g.rate || !valid {
 		return false
 	}
+	var childID uint64
+	if child == nil {
+		b.nonce = g.key
+		b.uri = g.server.automixURI(b.streamID, "aac") + "?automix_r=" + b.nonce
+		grant.Remainder = b
+	} else {
+		child.mu.Lock()
+		matches := child != g && child.server == g.server && child.state == automixOpen && !child.retired && child.from.Remainder == b && child.from.media == grant.media
+		child.mu.Unlock()
+		if !matches {
+			return false
+		}
+		childID, b.uri = child.generation, child.uri
+		grant = remainderGrant{}
+	}
 	wav := automixWAV(pcm, g.rate)
-	b.nonce = g.key
-	b.uri = g.server.automixURI(b.streamID, "aac") + "?automix_r=" + b.nonce
 	plan := AutomixCommit{
-		Generation: g.generation, AURI: g.uri, CutAU: cutAU, BridgeURI: g.server.automixURI(g.key, "wav"),
+		Generation: g.generation, ChildGeneration: childID, AURI: g.uri, CutAU: cutAU, BridgeURI: g.server.automixURI(g.key, "wav"),
 		BridgeFrames: len(pcm) / 4, Remainder: b, Recipe: recipe,
 	}
 	g.mu.Lock()
@@ -180,7 +200,6 @@ func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe strin
 		g.finishLocked(false)
 		return false
 	}
-	grant.Remainder = b
 	g.plan, g.wav, g.target = plan, wav, grant
 	close(g.ready)
 	return true
@@ -208,8 +227,9 @@ func (g *AutomixGate) retire() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.finishLocked(false)
+	g.retired = true
 	g.wav, g.from, g.target = nil, remainderGrant{}, remainderGrant{}
-	return g.readers == 0
+	return g.readers == 0 && !g.owner
 }
 
 func (g *AutomixGate) Release() {
@@ -247,11 +267,8 @@ func (gs *automixGates) claim(r *http.Request, key string) (*AutomixGate, remain
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.owner || g.state == automixStaged {
+	if g.retired || g.owner || g.state == automixStaged {
 		return nil, remainderGrant{}, false
-	}
-	if g.state == automixOrdinary {
-		return nil, g.from, true
 	}
 	g.owner = true
 	return g, g.from, true
@@ -261,7 +278,11 @@ func (g *AutomixGate) endRequest() {
 	g.mu.Lock()
 	g.owner = false
 	g.finishLocked(false)
+	remove := g.retired && g.readers == 0
 	g.mu.Unlock()
+	if remove {
+		g.server.gates.remove(g.key)
+	}
 }
 
 func (s *StreamServer) httpAutomixRemainder(nonce, streamID string) (remainderGrant, bool) {
@@ -308,7 +329,7 @@ func (s *StreamServer) serveAutomixBridge(w http.ResponseWriter, r *http.Request
 func (g *AutomixGate) endBridge() {
 	g.mu.Lock()
 	g.readers--
-	retired := g.readers == 0 && g.wav == nil
+	retired := g.retired && g.readers == 0 && !g.owner
 	g.mu.Unlock()
 	if retired {
 		g.server.gates.remove(g.key)

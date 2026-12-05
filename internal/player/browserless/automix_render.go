@@ -12,36 +12,26 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/automix"
 )
 
-func mixInput(w Window, prep preparedNext) automix.Input {
+func engineInput(w Window, prep preparedNext) automix.Input {
 	return automix.Input{CatalogID: prep.track.CatalogID, Rendition: fmt.Sprintf("aac-lc-%d-%d", w.Rate(), prep.bitrate), StartSample: w.StartSample(), TotalSamples: w.TotalSamples(), WAV: w.WAV()}
 }
 
-func (p *Player) renderMix(ctx context.Context, g *AutomixGate, a, b preparedNext, history []string) bool {
+func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput, history []string) bool {
+	g := m.gate
+	a, b := *m.prep, *whole.prep
 	rate := g.rate
 	bid := streamIDFromURL(b.streamURL)
-	st, err := p.streamer.automixStream(bid)
-	if err != nil {
-		return false
-	}
-	cfg := st.audioCfg
-	if cfg.ObjectType != 2 || cfg.ChanConfig != 2 || cfg.FreqIndex != 3 && cfg.FreqIndex != 4 || automixRates[cfg.FreqIndex] != rate {
-		return false
-	}
-	bm, err := automixManifestFor(st.segments, b.duration, rate)
-	if err != nil {
-		return false
-	}
 	limit := int64(automixWindowSeconds * rate)
 	total := g.manifest.totalSamples
 	tail, err := p.streamer.ExtractAutomixWindow(ctx, streamIDFromURL(a.streamURL), a.duration, max(0, total-limit), total, rate, automixDefaultPrerollAUs)
 	if err != nil {
 		return false
 	}
-	head, err := p.streamer.ExtractAutomixWindow(ctx, bid, b.duration, 0, min(limit, bm.totalSamples), rate, automixDefaultPrerollAUs)
+	head, err := p.streamer.ExtractAutomixWindow(ctx, bid, b.duration, 0, min(limit, whole.gate.manifest.totalSamples), rate, automixDefaultPrerollAUs)
 	if err != nil {
 		return false
 	}
-	result, err := p.mix.engine.render(ctx, automix.Req{A: mixInput(tail, a), B: mixInput(head, b), CacheDir: p.mix.cacheDir, History: history})
+	result, err := p.mix.engine.render(ctx, automix.Req{A: engineInput(tail, a), B: engineInput(head, b), CacheDir: p.mix.cacheDir, History: history})
 	if err != nil {
 		return false
 	}
@@ -65,7 +55,8 @@ func (p *Player) renderMix(ctx context.Context, g *AutomixGate, a, b preparedNex
 		return false
 	}
 	defer p.streamer.RevokeAutomixRemainder(remainder)
-	return ctx.Err() == nil && g.Publish(cut, pcm, remainder, result.Recipe)
+	child := p.registerTail(ctx, m, whole, remainder)
+	return child != nil && g.publish(cut, pcm, remainder, child.gate, result.Recipe)
 }
 
 func mixBridgePCM(r automix.TransitionResult) []byte {

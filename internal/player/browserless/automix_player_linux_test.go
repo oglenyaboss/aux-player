@@ -30,6 +30,7 @@ const (
 
 type playerGET struct {
 	id, role string
+	marker   string
 	data     []byte
 }
 
@@ -53,10 +54,17 @@ type observedSink struct {
 	marks             chan mixBoundary
 	stage             func(AutomixCommit) bool
 	beforeBoundary    func(mixBoundary)
+	beforeStart       func(string)
 }
 
 func (s *observedSink) OnStreamStart(fn func(string)) {
-	s.linuxSink.OnStreamStart(func(uri string) { fn(uri); s.starts <- streamIDFromURL(uri) })
+	s.linuxSink.OnStreamStart(func(uri string) {
+		if s.beforeStart != nil {
+			s.beforeStart(uri)
+		}
+		fn(uri)
+		s.starts <- streamIDFromURL(uri)
+	})
 }
 
 func (s *observedSink) PlayURI(uri string) {
@@ -95,19 +103,20 @@ func (s *observedSink) onMixBoundary(fn func(mixBoundary)) {
 }
 
 type mixFixture struct {
-	sources  map[string]*automixWindowFixture
-	sink     *observedSink
-	p        *Player
-	a, b, c  *automixWindowFixture
-	tracks   []provider.Track
-	gets     chan playerGET
-	states   <-chan player.State
-	requests chan automix.Req
-	probes   atomic.Int32
-	render   func(context.Context, automix.Req) (automix.TransitionResult, error)
-	probe    func(context.Context) automix.Availability
-	prepare  func(context.Context, string) error
-	bridge   []byte
+	sources          map[string]*automixWindowFixture
+	sink             *observedSink
+	p                *Player
+	a, b, c          *automixWindowFixture
+	tracks           []provider.Track
+	gets             chan playerGET
+	states           <-chan player.State
+	requests         chan automix.Req
+	probes, aacOpens atomic.Int32
+	render           func(context.Context, automix.Req) (automix.TransitionResult, error)
+	probe            func(context.Context) automix.Availability
+	prepare          func(context.Context, string) error
+	beforeGET        func(*http.Request)
+	bridge           []byte
 }
 
 func newMixFixture(t *testing.T, rate int) *mixFixture {
@@ -122,23 +131,6 @@ func newMixFixture(t *testing.T, rate int) *mixFixture {
 	}
 	observed := &observedSink{linuxSink: sink.(linuxSink), starts: make(chan string, 32), positions: make(chan time.Duration, 128), marks: make(chan mixBoundary, 12)}
 	f := &mixFixture{sink: observed, a: a, b: b, c: c, gets: make(chan playerGET, 50), requests: make(chan automix.Req, 12), bridge: automixFixturePCM(rate/3, rate, 550)}
-	mux := a.server.server.Handler.(*http.ServeMux)
-	mux.HandleFunc("GET /stream/{id}/{file}", func(w http.ResponseWriter, r *http.Request) {
-		role := "whole"
-		switch {
-		case strings.HasSuffix(r.PathValue("file"), ".wav"):
-			role = "bridge"
-		case r.URL.Query().Has("automix_a"):
-			role = "prefix"
-		case r.URL.Query().Has("automix_r"):
-			role = "remainder"
-		case r.URL.Query().Has("start_seg"):
-			role = "seek:" + r.URL.Query().Get("start_seg")
-		}
-		rec := &captureResponse{ResponseWriter: w}
-		a.server.handleStream(rec, r)
-		f.gets <- playerGET{r.PathValue("id"), role, rec.body.Bytes()}
-	})
 	byID := map[string]*automixWindowFixture{"A": a, "B": b, "C": c}
 	f.sources = byID
 	p := &Player{cfg: &config.Config{AutoMixCacheDir: t.TempDir()}, streamer: a.server, sink: observed, doneCh: make(chan struct{}), state: player.State{Volume: 1, Bitrate: 256}}
@@ -183,8 +175,34 @@ func newMixFixture(t *testing.T, rate int) *mixFixture {
 	return f
 }
 
+func (f *mixFixture) captureGET(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.PathValue("file"), ".aac") {
+		f.aacOpens.Add(1)
+	}
+	if f.beforeGET != nil {
+		f.beforeGET(r)
+	}
+	marker := r.URL.Query().Get("automix_a")
+	role := "whole"
+	switch {
+	case strings.HasSuffix(r.PathValue("file"), ".wav"):
+		role = "bridge"
+	case r.URL.Query().Has("automix_r"):
+		role = "remainder"
+	case marker != "" && r.PathValue("id") == f.a.streamID:
+		role = "prefix"
+	case r.URL.Query().Has("start_seg"):
+		role = "seek:" + r.URL.Query().Get("start_seg")
+	}
+	rec := &captureResponse{ResponseWriter: w}
+	f.a.server.handleStream(rec, r)
+	f.gets <- playerGET{r.PathValue("id"), role, marker, rec.body.Bytes()}
+}
+
 func (f *mixFixture) play(t *testing.T, on bool) {
 	t.Helper()
+	mux := f.a.server.server.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /stream/{id}/{file}", f.captureGET)
 	if on {
 		if !f.p.AutoMixSupported() {
 			t.Fatal("clocked Gst AutoMix sink unavailable before first opt-in")

@@ -19,9 +19,24 @@ func (p *Player) SetAutoMixEnabled(on bool) { p.setMixEnabled(on) }
 
 type linuxSink struct{ *gst.Player }
 
+func (s linuxSink) setNextMixInput(parent uint64, g *AutomixGate) bool {
+	return s.SetNextAutoMixInput(parent, gst.AutoMixInput{Generation: g.generation, AutoMixTail: gst.AutoMixTail{URI: g.uri, Rate: g.rate, TrimFrames: automixEncoderTrim}})
+}
+
+func sinkTail(uri string, r Remainder) gst.AutoMixTail {
+	return gst.AutoMixTail{URI: uri, Rate: r.Rate(), TrimFrames: int64(r.TrimFrames()), SourceFrame: r.ResumeSample()}
+}
+
+func (s linuxSink) registerMixTail(parent uint64, g *AutomixGate, r Remainder) bool {
+	return s.RegisterAutoMixTail(parent, gst.AutoMixInput{Generation: g.generation, AutoMixTail: sinkTail(g.uri, r)})
+}
+
 func (s linuxSink) stageMix(c AutomixCommit) bool {
-	b := c.Remainder
-	return s.StageAutoMix(c.Generation, c.BridgeURI, gst.AutoMixTail{URI: b.URI(), Rate: b.Rate(), TrimFrames: int64(b.TrimFrames()), SourceFrame: b.ResumeSample()})
+	t := sinkTail(c.Remainder.URI(), c.Remainder)
+	if c.ChildGeneration == 0 {
+		return s.StageAutoMix(c.Generation, c.BridgeURI, t)
+	}
+	return s.StageAutoMixInput(c.Generation, c.BridgeURI, gst.AutoMixInput{Generation: c.ChildGeneration, AutoMixTail: t})
 }
 
 func (s linuxSink) onMixBoundary(fn func(mixBoundary)) {

@@ -318,7 +318,9 @@ type automixSource struct {
 }
 
 func (st *trackStream) nativeAutomixRate() (int, error) {
-	if st.nativeLC == nil || len(st.segments) == 0 {
+	cfg := st.audioCfg
+	if st.nativeLC == nil || len(st.segments) == 0 || cfg.ObjectType != 2 || cfg.ChanConfig != 2 ||
+		cfg.FreqIndex != 3 && cfg.FreqIndex != 4 || automixRates[cfg.FreqIndex] != st.nativeLC.rate {
 		return 0, errors.New("automix: no verified AAC-LC stream")
 	}
 	return st.nativeLC.rate, nil

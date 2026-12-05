@@ -487,9 +487,13 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	var st *trackStream
 	if grant.media == nil {
-		s.mu.RLock()
-		st = s.streams[streamID]
-		s.mu.RUnlock()
+		if gate != nil {
+			st = gate.track
+		} else {
+			s.mu.RLock()
+			st = s.streams[streamID]
+			s.mu.RUnlock()
+		}
 		if st == nil {
 			http.NotFound(w, r)
 			return

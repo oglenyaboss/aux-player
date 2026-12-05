@@ -374,6 +374,53 @@ func TestAutomixCommitUnmarkedGETAlreadyDispatched(t *testing.T) {
 	}
 }
 
+func TestAutomixChildGrantOwnership(t *testing.T) {
+	a := newAutomixWindowFixture(t, 48000, []int{50, 55})
+	b := newAutomixFixtureOn(t, a.server, 48000, []int{30, 31, 25})
+	g := fixtureGate(t, a, Remainder{}, runningClock, func(AutomixCommit) bool { return true })
+	r := fixtureRemainder(t, b, 48000)
+	arm := func(id uint64, from Remainder) *AutomixGate {
+		t.Helper()
+		child, err := b.server.ArmAutomix(b.streamID, id, b.duration, from, runningClock, func(AutomixCommit) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(child.Release)
+		return child
+	}
+	child := arm(42, r)
+	other := fixtureRemainder(t, b, r.ResumeSample())
+	revoked := arm(43, other)
+	pcm := a.pcmRange(t, 12000, 16000)
+	if g.publish(40, pcm, other, child, "different grant") {
+		t.Fatal("accepted equal coordinates from another grant")
+	}
+	b.server.RevokeAutomixRemainder(other)
+	if g.publish(40, pcm, other, revoked, "revoked") || !g.publish(40, pcm, r, child, "pinned") {
+		t.Fatal("did not bind the exact live grant")
+	}
+	b.server.RevokeAutomixRemainder(r)
+	assertCommitBody(t, fixtureGET(t, t.Context(), g.URI()), a.fullADTS[:a.fullFrames[40].start])
+	c, ok := g.Committed()
+	if !ok || c.ChildGeneration != 42 || c.Remainder.URI() != child.URI() || c.BridgeURI != a.server.automixURI(g.key, "wav") {
+		t.Fatal("commit does not name its own WAV and exact child input")
+	}
+	child.Disarm()
+	g.Release()
+	b.server.mu.Lock()
+	delete(b.server.streams, b.streamID)
+	b.server.mu.Unlock()
+	if fixtureGET(t, t.Context(), r.URI()).StatusCode != http.StatusBadRequest || fixtureGET(t, t.Context(), c.BridgeURI).StatusCode != http.StatusNotFound {
+		t.Fatal("child access depends on an ancestor or the renderer grant")
+	}
+	first := (r.ResumeSample()+2112)/1024 - 4
+	assertCommitBody(t, fixtureGET(t, t.Context(), c.Remainder.URI()), b.fullADTS[b.fullFrames[first].start:])
+	child.Release()
+	if fixtureGET(t, t.Context(), c.Remainder.URI()).StatusCode != http.StatusConflict {
+		t.Fatal("retired child still authorizes a marked read")
+	}
+}
+
 func TestAutomixCommitRemainderFrameClock(t *testing.T) {
 	a := newAutomixWindowFixture(t, 44100, []int{32, 56, 110, 65})
 	const origin = 110*1024 + 57
