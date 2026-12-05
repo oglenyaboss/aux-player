@@ -3,6 +3,8 @@
 
 import array
 import bisect
+import inspect
+import io
 import json
 import math
 import os
@@ -927,11 +929,41 @@ def estimate_intro(audio, down, rate):
     return 0.0
 
 
+def local_checkpoint_bytes(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("checkpoint must be an absolute local path")
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise ValueError("checkpoint is not a regular local file")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if not raw:
+        raise ValueError("checkpoint is empty")
+    return raw
+
+
+def local_beat_detector(path, torch):
+    from beat_this.inference import File2Beats
+    from beat_this.model.beat_tracker import BeatThis
+    from beat_this.model.postprocessor import Postprocessor
+    from beat_this.preprocessing import LogMelSpect
+    from beat_this.utils import replace_state_dict_key
+    checkpoint = torch.load(io.BytesIO(local_checkpoint_bytes(path)), map_location="cpu", weights_only=True)
+    params = {k: v for k, v in checkpoint["hyper_parameters"].items() if k in inspect.signature(BeatThis).parameters}
+    model = BeatThis(**params)
+    model.load_state_dict(replace_state_dict_key(checkpoint["state_dict"], "model.", ""))
+    detector = File2Beats.__new__(File2Beats)
+    detector.device = torch.device("cpu")
+    detector.float16 = False
+    detector.model = model.to(detector.device).eval()
+    detector.spect = LogMelSpect(device=detector.device)
+    detector.frames2beats = Postprocessor(type="minimal")
+    return detector
+
+
 def load_models(ckpt_beat, ckpt_demucs, threads, timings):
     t0 = time.perf_counter()
     import numpy as np
     import torch
-    from beat_this.inference import File2Beats
     from demucs.apply import apply_model
     from demucs.states import load_model
     torch.set_num_threads(threads)
@@ -940,9 +972,10 @@ def load_models(ckpt_beat, ckpt_demucs, threads, timings):
     except RuntimeError:
         pass
     timings["import_s"] = time.perf_counter() - t0
-    bt = File2Beats(checkpoint_path=ckpt_beat, device="cpu", dbn=False)
+    bt = local_beat_detector(ckpt_beat, torch)
     timings["beat_init_s"] = time.perf_counter() - t0 - timings["import_s"]
-    model = load_model(ckpt_demucs)
+    package = torch.load(io.BytesIO(local_checkpoint_bytes(ckpt_demucs)), map_location="cpu", weights_only=False)
+    model = load_model(package)
     model.cpu().eval()
     timings["model_load_s"] = time.perf_counter() - t0 - timings["import_s"] - timings["beat_init_s"]
     return (bt, model, np, torch, apply_model)
@@ -1076,6 +1109,8 @@ def run_bridge(req):
     b, rate_b = read_wav(req["b_wav"])
     if rate_a != rate or rate_b != rate:
         raise ValueError("WAV rate mismatch")
+    if len(a[0]) != req["a"]["frames"] or len(b[0]) != req["b"]["frames"]:
+        raise ValueError("WAV frame count mismatch")
     if injected:
         fa = normalize_injected(injected["a"], req["a"], rate, "tail")
         fb = normalize_injected(injected["b"], req["b"], rate, "head")

@@ -103,6 +103,15 @@ func levelsFor(name string) map[string]float64 {
 
 func featureJSON(t *testing.T, id, rendition, window string, rate, frames int, start, total int64, bpm float64, beats, down []float64, intro float64, lv map[string]float64) json.RawMessage {
 	t.Helper()
+	if beats == nil {
+		beats = []float64{}
+	}
+	if down == nil {
+		down = []float64{}
+	}
+	if lv == nil {
+		lv = map[string]float64{}
+	}
 	f := map[string]any{
 		"version": CacheVersion, "catalog_id": id, "rendition": rendition, "window": window,
 		"sample_rate": rate, "frames": frames, "start_sample": start, "total_samples": total,

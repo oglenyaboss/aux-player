@@ -2,12 +2,27 @@
 
 package automix
 
-import "os/exec"
+import (
+	"errors"
+	"os/exec"
+)
 
-const workerSupported = false
+const processSupported = false
 
 func setProcessGroup(cmd *exec.Cmd) {}
 
+func processIdentity(pid int) (processOwner, error) {
+	return processOwner{}, errors.New("automix process ownership requires Linux")
+}
+
+func currentOwner() (processOwner, error) {
+	return processIdentity(0)
+}
+
+func processAlive(owner processOwner) bool { return false }
+
+func killOwnedGroup(owner processOwner) error { return nil }
+
 func killProcessGroup(pid int) error { return nil }
 
-func processAlive(pid int) bool { return false }
+func waitExited(owner processOwner) bool { return false }

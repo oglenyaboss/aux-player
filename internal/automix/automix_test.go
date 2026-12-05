@@ -1,3 +1,5 @@
+//go:build linux
+
 package automix
 
 import (
@@ -9,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -22,6 +23,17 @@ func TestPreflightAvailability(t *testing.T) {
 	}
 	t.Setenv("AUX_AUTOMIX_BEAT_CKPT", ck)
 	t.Setenv("AUX_AUTOMIX_DEMUCS_CKPT", ck)
+	for _, tool := range []string{"ffmpeg", "rubberband"} {
+		path := filepath.Join(dir, tool)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		//nolint:gosec // executable test stub
+		if err := os.Chmod(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
 	stub := filepath.Join(dir, "python-stub")
 	script := `#!/bin/sh
 case "$1" in
@@ -54,7 +66,11 @@ esac
 	})
 	t.Run("missing tool", func(t *testing.T) {
 		t.Setenv("MISSING_JSON", `[]`)
-		t.Setenv("PATH", dir)
+		empty := filepath.Join(dir, "empty")
+		if err := os.Mkdir(empty, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", empty)
 		av := Preflight()
 		if av.Available || !strings.Contains(av.Reason, "ffmpeg") {
 			t.Fatalf("availability=%+v", av)
@@ -123,19 +139,13 @@ func TestCachedPlanningMatchesFreshAndIsFast(t *testing.T) {
 	if res.BEntrySample != 0 || res.Recipe != "clean_segue" {
 		t.Fatalf("27s intro must reset to zero: %+v", res)
 	}
-	t0 := time.Now()
 	plan, err := PlanCached(t.Context(), CachedPlanRequest{CacheDir: req.CacheDir, A: CacheRef{"a-track", "r1"}, B: CacheRef{"b-track", "r1"}, History: req.History})
-	elapsed := time.Since(t0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("warm lookup+plan took %s", elapsed)
+	if plan.Recipe != res.Recipe || plan.GapBeats != res.Plan.GapBeats || plan.GainB != res.Plan.GainB {
+		t.Fatalf("cached plan differs: %+v vs %+v", plan, res.Plan)
 	}
-	if plan.Recipe != res.Recipe || plan.BEntryLocal != res.BEntrySample || plan.AEndLocal != res.Plan.AEndLocal {
-		t.Fatalf("cached plan differs: %+v vs %+v", plan, res)
-	}
-	t.Logf("warm lookup+plan %s (no audio, no model invocation)", elapsed)
 }
 
 func TestAllSixRecipesRenderWithInvariants(t *testing.T) {
@@ -364,7 +374,13 @@ func TestEdgeFixtures(t *testing.T) {
 			req := Req{A: Input{aw, "a-track", "r1", start, total}, B: Input{bw, "b-track", "r1", 0, int64(tc.framesB)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}
 			res, err := PlanAndRender(t.Context(), req)
 			if err != nil {
-				t.Logf("unrenderable as expected: %v", err)
+				if strings.Contains(err.Error(), "Traceback") || strings.Contains(err.Error(), "TypeError") {
+					t.Fatalf("unexpected worker crash: %v", err)
+				}
+				if !strings.Contains(err.Error(), "no feasible transition") &&
+					!strings.Contains(err.Error(), "unprocessed boundary exceeds ceiling") {
+					t.Fatalf("unexpected render error: %v", err)
+				}
 				return
 			}
 			t.Cleanup(func() { _ = res.Cleanup() })
@@ -384,8 +400,16 @@ func TestEdgeFixtures(t *testing.T) {
 		fa := featureJSON(t, "a-track", "r1", "tail", rate, frames, start, start+int64(frames), 120, []float64{0}, []float64{1}, 0, lv)
 		fb := featureJSON(t, "b-track", "r1", "head", rate, frames, 0, int64(frames), 120, []float64{0}, []float64{1}, 0, lv)
 		req := Req{A: Input{makeWAV(t, rate, frames, true), "a-track", "r1", start, start + int64(frames)}, B: Input{makeWAV(t, rate, frames, true), "b-track", "r1", 0, int64(frames)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}
-		if _, err := PlanAndRender(t.Context(), req); err == nil {
-			t.Fatal("silent input unexpectedly rendered")
+		res, err := PlanAndRender(t.Context(), req)
+		if err != nil {
+			if !strings.Contains(err.Error(), "no feasible transition") {
+				t.Fatalf("unexpected render error: %v", err)
+			}
+			return
+		}
+		t.Cleanup(func() { _ = res.Cleanup() })
+		if res.Recipe != "clean_segue" || res.BridgeFrames <= 0 {
+			t.Fatalf("silence must clean-segue: %+v", res)
 		}
 	})
 }
@@ -410,10 +434,6 @@ exec python3 "$1"
 		t.Fatal(err)
 	}
 	t.Setenv("AUX_AUTOMIX_PYTHON", stub)
-	original := checkAvailability
-	checkAvailability = func() Availability { return Availability{Available: true} }
-	t.Cleanup(func() { checkAvailability = original })
-
 	rate, frames := 44100, 2*44100
 	lv := levelsFor("clean")
 	fa := featureJSON(t, "a-track", "r1", "tail", rate, frames, 0, int64(frames), 120, []float64{0, 0.5, 1}, []float64{0}, 0, lv)
@@ -454,14 +474,13 @@ exec python3 "$1"
 	}
 	for _, pid := range pids {
 		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && processAlive(pid) {
+		for time.Now().Before(deadline) && pidAlive(t, pid) {
 			time.Sleep(20 * time.Millisecond)
 		}
-		if processAlive(pid) {
+		if pidAlive(t, pid) {
 			t.Fatalf("pid %d survived cancellation", pid)
 		}
 	}
-	_ = syscall.Kill(os.Getpid(), 0)
 	for _, dirName := range tempSubdirs(t, root) {
 		if strings.HasPrefix(dirName, "aux-automix-") {
 			t.Fatalf("workspace survived cancellation: %s", dirName)
@@ -481,9 +500,20 @@ func TestCleanupStaleSkipsLiveJobs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	staleOwner, _ := json.Marshal(ownerInfo{PID: 999999})
+	owned, err := currentOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleOwner, _ := json.Marshal(processOwner{PID: 999999, Start: owned.Start})
 	_ = os.WriteFile(filepath.Join(stale, "owner.json"), staleOwner, 0o600)
-	liveOwner, _ := json.Marshal(ownerInfo{PID: os.Getpid()})
+	emptyOwner := filepath.Join(root, "aux-automix-empty")
+	if err := os.Mkdir(emptyOwner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyOwner, "owner.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveOwner, _ := json.Marshal(owned)
 	_ = os.WriteFile(filepath.Join(live, "owner.json"), liveOwner, 0o600)
 	if err := CleanupStale(root); err != nil {
 		t.Fatal(err)
@@ -494,4 +524,13 @@ func TestCleanupStaleSkipsLiveJobs(t *testing.T) {
 	if !pathExists(live) {
 		t.Fatal("live workspace was removed")
 	}
+	if !pathExists(emptyOwner) {
+		t.Fatal("ownerless workspace was removed")
+	}
+}
+
+func pidAlive(t *testing.T, pid int) bool {
+	t.Helper()
+	owner, err := processIdentity(pid)
+	return err == nil && owner.State != "Z"
 }

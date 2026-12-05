@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,8 +19,11 @@ import (
 var workerFS embed.FS
 
 const (
-	workerScriptName = "automix_worker.py"
-	maxWorkerOutput  = 1 << 20
+	workerScriptName  = "automix_worker.py"
+	maxWorkerOutput   = 1 << 20
+	maxWorkerRequest  = 1 << 20
+	maxPathString     = 4096
+	maxIdentityString = 128
 )
 
 func extractWorker(dir string) (string, error) {
@@ -79,12 +82,7 @@ func Preflight() Availability {
 		{"AUX_AUTOMIX_BEAT_CKPT", "beat_this checkpoint"},
 		{"AUX_AUTOMIX_DEMUCS_CKPT", "htdemucs checkpoint"},
 	} {
-		path := os.Getenv(item.env)
-		if path == "" {
-			return Availability{Reason: "missing local " + item.name + ": set " + item.env}
-		}
-		info, err := os.Stat(path) //nolint:gosec // explicit offline checkpoint path
-		if err != nil || info.Size() == 0 || !info.Mode().IsRegular() {
+		if _, err := resolveCheckpoint(item.env); err != nil {
 			return Availability{Reason: item.name + " is not a readable local file: " + item.env}
 		}
 	}
@@ -120,12 +118,15 @@ print(json.dumps({"missing": missing}))`
 
 func interpreter() (string, error) {
 	if v := os.Getenv("AUX_AUTOMIX_PYTHON"); v != "" {
+		if len(v) > maxPathString {
+			return "", errors.New("AUX_AUTOMIX_PYTHON path too long")
+		}
 		abs, err := filepath.Abs(v)
 		if err != nil {
 			return "", err
 		}
 		info, err := os.Stat(abs) //nolint:gosec // explicit interpreter path
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			return "", errors.New("AUX_AUTOMIX_PYTHON is not a file: " + v)
 		}
 		return abs, nil
@@ -135,6 +136,25 @@ func interpreter() (string, error) {
 		return "", errors.New("python3 not found: set AUX_AUTOMIX_PYTHON")
 	}
 	return py, nil
+}
+
+func resolveCheckpoint(env string) (string, error) {
+	v := os.Getenv(env)
+	if v == "" {
+		return "", fmt.Errorf("missing local checkpoint: %s", env)
+	}
+	if len(v) > maxPathString {
+		return "", fmt.Errorf("checkpoint path too long: %s", env)
+	}
+	abs, err := filepath.Abs(v)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(abs) //nolint:gosec // explicit offline checkpoint path
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 {
+		return "", fmt.Errorf("checkpoint is not a readable local file: %s", env)
+	}
+	return abs, nil
 }
 
 func workerEnv() []string {
@@ -150,80 +170,87 @@ func workerEnv() []string {
 	return env
 }
 
+func validateWorkerRequest(req workerRequest) error {
+	if req.Mode != "plan" && req.Mode != "bridge" && req.Mode != "full" {
+		return errors.New("automix: invalid worker mode")
+	}
+	for _, s := range []string{req.A.CatalogID, req.A.Rendition, req.B.CatalogID, req.B.Rendition} {
+		if len(s) > maxIdentityString {
+			return errors.New("automix: worker identity too long")
+		}
+	}
+	if len(req.History) > maxHistoryEntries {
+		return errors.New("automix: history too long")
+	}
+	for _, r := range req.History {
+		if len(r) > maxRecipeString {
+			return errors.New("automix: history entry too long")
+		}
+	}
+	for _, s := range []string{req.Workdir, req.APath, req.BPath, req.BridgePath, req.BeatCheckpoint, req.DemucsCheckpoint} {
+		if len(s) > maxPathString {
+			return errors.New("automix: worker path too long")
+		}
+	}
+	if req.Threads < 2 || req.Threads > 3 {
+		return errors.New("automix: invalid worker threads")
+	}
+	if req.Features != nil {
+		if len(req.Features.A) == 0 || len(req.Features.B) == 0 ||
+			len(req.Features.A) > maxMetaBytes || len(req.Features.B) > maxMetaBytes {
+			return errors.New("automix: worker features out of range")
+		}
+	}
+	return nil
+}
+
 func runWorker(ctx context.Context, script, work string, req workerRequest, out *workerResponse) error {
 	py, err := interpreter()
 	if err != nil {
 		return err
 	}
-	input, err := json.Marshal(req)
+	if err := validateWorkerRequest(req); err != nil {
+		return err
+	}
+	input, err := json.Marshal(req) // sizes are bounded before allocation
 	if err != nil {
 		return err
 	}
-	if len(input) > maxWorkerOutput {
+	if len(input) > maxWorkerRequest {
 		return errors.New("automix: worker request too large")
 	}
-	cmd := exec.Command(py, script) //nolint:gosec // interpreter and script are explicit worker inputs
-	cmd.Dir = work
-	cmd.Env = workerEnv()
-	cmd.Stdin = bytes.NewReader(input)
-	setProcessGroup(cmd)
-	var stdout, stderr boundedBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("automix: worker exit: %w (%s)", err, firstLine(stderr.String(), ""))
+	stdout, stderr, err := runOwned(ctx, py, []string{script}, work, input)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("automix: worker: %w", err)
 		}
-	case <-ctx.Done():
-		_ = killProcessGroup(cmd.Process.Pid)
-		<-done
-		return ctx.Err()
+		return fmt.Errorf("automix: worker exit: %s", firstLine(err.Error(), stderr.String()))
 	}
-	if stdout.Len() > maxWorkerOutput {
+	if stdout.Overflow() {
 		return errors.New("automix: worker response too large")
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), out); err != nil {
-		return fmt.Errorf("automix: worker response invalid: %w: %s", err, firstLine(stdout.String(), ""))
+		return fmt.Errorf("automix: worker response invalid: %w: %s", err, firstLine("", stdout.String()))
 	}
 	return nil
 }
 
 func runSimple(ctx context.Context, py string, args []string, dir string) (string, error) {
-	cmd := exec.Command(py, args...) //nolint:gosec // explicit preflight interpreter
-	cmd.Dir = dir
-	cmd.Env = workerEnv()
-	setProcessGroup(cmd)
-	var stdout, stderr boundedBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			return stdout.String(), fmt.Errorf("probe: %w: %s", err, firstLine(stderr.String(), ""))
-		}
-	case <-ctx.Done():
-		_ = killProcessGroup(cmd.Process.Pid)
-		<-done
-		return "", ctx.Err()
+	stdout, stderr, err := runOwned(ctx, py, args, dir, nil)
+	if err != nil {
+		return stdout.String(), fmt.Errorf("probe: %w: %s", err, firstLine("", stderr.String()))
 	}
 	return stdout.String(), nil
 }
 
-type boundedBuffer struct{ buf bytes.Buffer }
+type boundedBuffer struct {
+	buf      bytes.Buffer
+	overflow atomic.Bool
+}
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	if b.buf.Len()+len(p) > maxWorkerOutput {
+		b.overflow.Store(true)
 		room := max(0, maxWorkerOutput-b.buf.Len())
 		_, _ = b.buf.Write(p[:room])
 		return len(p), nil
@@ -231,8 +258,9 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func (b *boundedBuffer) Len() int      { return b.buf.Len() }
-func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }
+func (b *boundedBuffer) Overflow() bool { return b.overflow.Load() }
+func (b *boundedBuffer) Len() int       { return b.buf.Len() }
+func (b *boundedBuffer) Bytes() []byte  { return b.buf.Bytes() }
 func (b *boundedBuffer) String() string {
 	return b.buf.String()
 }
@@ -258,48 +286,57 @@ func parseWAV(data []byte) (rate, frames int, err error) {
 	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
 		return 0, 0, errors.New("not a RIFF/WAVE file")
 	}
+	riffSize := uint32(data[4]) | uint32(data[5])<<8 | uint32(data[6])<<16 | uint32(data[7])<<24
+	if uint64(riffSize)+8 != uint64(len(data)) {
+		return 0, 0, errors.New("WAV RIFF size mismatch")
+	}
 	pos := 12
 	var fmtFound, dataFound bool
-	for pos+8 <= len(data) {
+	for pos < len(data) {
+		if pos+8 > len(data) {
+			return 0, 0, errors.New("WAV chunk header out of bounds")
+		}
 		kind := string(data[pos : pos+4])
-		size := int(uint32(data[pos+4]) | uint32(data[pos+5])<<8 | uint32(data[pos+6])<<16 | uint32(data[pos+7])<<24)
+		if kind != "fmt " && kind != "data" {
+			return 0, 0, errors.New("unsupported WAV chunk: " + kind)
+		}
+		if (kind == "fmt " && fmtFound) || (kind == "data" && dataFound) {
+			return 0, 0, errors.New("duplicate WAV chunk: " + kind)
+		}
+		size := uint32(data[pos+4]) | uint32(data[pos+5])<<8 | uint32(data[pos+6])<<16 | uint32(data[pos+7])<<24
 		body := pos + 8
-		if size < 0 || body > len(data) || size > len(data)-body {
+		if uint64(size) > uint64(len(data)-body) { //nolint:gosec // chunk bounds are checked against bounded input
 			return 0, 0, errors.New("WAV chunk out of bounds")
+		}
+		if (size&1) == 1 && body+int(size) == len(data) {
+			return 0, 0, errors.New("WAV chunk padding out of bounds")
 		}
 		switch kind {
 		case "fmt ":
-			if size < 16 {
-				return 0, 0, errors.New("short WAV fmt chunk")
+			if size != 16 {
+				return 0, 0, errors.New("unsupported WAV fmt chunk")
 			}
 			audioFormat := uint16(data[body]) | uint16(data[body+1])<<8
 			channels := uint16(data[body+2]) | uint16(data[body+3])<<8
 			rate = int(uint32(data[body+4]) | uint32(data[body+5])<<8 | uint32(data[body+6])<<16 | uint32(data[body+7])<<24)
+			byteRate := uint32(data[body+8]) | uint32(data[body+9])<<8 | uint32(data[body+10])<<16 | uint32(data[body+11])<<24
+			blockAlign := uint16(data[body+12]) | uint16(data[body+13])<<8
 			bits := uint16(data[body+14]) | uint16(data[body+15])<<8
-			if audioFormat != 1 || channels != 2 || bits != 16 {
+			if audioFormat != 1 || channels != 2 || bits != 16 || blockAlign != 4 || byteRate != uint32(rate*4) { //nolint:gosec // WAV header values are bounded
 				return 0, 0, errors.New("WAV must be stereo PCM s16le")
 			}
 			fmtFound = true
 		case "data":
-			if size%4 != 0 {
+			if !fmtFound || size%4 != 0 {
 				return 0, 0, errors.New("WAV data chunk is not frame aligned")
 			}
-			frames = size / 4
+			frames = int(size / 4)
 			dataFound = true
 		}
-		next := body + size
-		if size%2 == 1 {
-			next++
-		}
-		if next <= pos {
-			return 0, 0, errors.New("invalid WAV chunk size")
-		}
-		pos = next
+		pos = body + int(size) + int(size&1)
 	}
 	if !fmtFound || !dataFound {
 		return 0, 0, errors.New("WAV missing fmt or data chunk")
 	}
 	return rate, frames, nil
 }
-
-var _ io.Writer = (*boundedBuffer)(nil)

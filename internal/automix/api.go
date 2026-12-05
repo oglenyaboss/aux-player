@@ -3,21 +3,31 @@ package automix
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 )
 
 const (
 	// CacheVersion is the version of the metadata-only on-disk format.
-	CacheVersion       = 1
-	maxWindowFrames28k = 28 * 48000
-	maxReqBytes        = maxWindowFrames28k*4 + 8192
-	maxMetaBytes       = 64 << 10
+	CacheVersion        = 1
+	maxWindowFrames28k  = 28 * 48000
+	maxBridgeFrames     = 40 * 48000
+	maxReqBytes         = maxWindowFrames28k*4 + 8192
+	maxMetaBytes        = 64 << 10
+	maxHistoryEntries   = 16
+	maxRecipeString     = 64
+	maxCatalogString    = 128
+	peakCeiling         = 0.84
+	peakQuantizationEps = 1.0 / 32768
+	maxGainB            = 1.5848931924611136
 )
 
 // Availability describes whether the offline worker can be launched.
@@ -27,6 +37,7 @@ type Availability struct {
 }
 
 // TrackMeta is the compact metadata consumed by track pickers (#40).
+// Energy is RMS level in dBFS; BPM is zero when no usable tempo is cached.
 type TrackMeta struct {
 	BPM    float64
 	Energy float64
@@ -52,13 +63,10 @@ type Req struct {
 	fixtureB json.RawMessage
 }
 
-// Plan is the metadata-only output of the shared selector.
+// Plan carries the selector's recipe and informational metrics. It deliberately
+// carries no sample geometry: only TransitionResult's source intervals are binding.
 type Plan struct {
 	Recipe       string
-	AStartLocal  int64
-	AEndLocal    int64
-	BEntryLocal  int64
-	BResumeLocal int64
 	GainB        float64
 	BPM          float64
 	BeatASeconds float64
@@ -206,16 +214,32 @@ type workerResponse struct {
 	Timings      map[string]float64 `json:"timings"`
 }
 
-var checkAvailability = Preflight
+var knownRecipes = map[string]bool{
+	"airgap_drop": true, "hpf_svf_wash": true, "acapella_smooth_bed": true,
+	"echo_out_djm": true, "vinyl_brake_platter": true, "clean_segue": true,
+}
 
 // PlanCached runs the shared selector on cached metadata only. It never reads audio,
-// imports model code or launches a model.
+// imports model code or launches a model, and it cannot run without a worker platform.
 func PlanCached(ctx context.Context, req CachedPlanRequest) (Plan, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if req.CacheDir == "" || req.A.CatalogID == "" || req.B.CatalogID == "" || req.A.Rendition == "" || req.B.Rendition == "" {
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
+	if !workerSupported {
+		return Plan{}, errors.New("automix worker requires Linux")
+	}
+	if req.CacheDir == "" || len(req.CacheDir) > maxPathString ||
+		req.A.CatalogID == "" || req.B.CatalogID == "" ||
+		len(req.A.CatalogID) > maxCatalogString || len(req.B.CatalogID) > maxCatalogString ||
+		req.A.Rendition == "" || req.B.Rendition == "" ||
+		len(req.A.Rendition) > maxCatalogString || len(req.B.Rendition) > maxCatalogString {
 		return Plan{}, errors.New("automix: cached plan requires cache dir and both catalog IDs/renditions")
+	}
+	if err := validateHistory(req.History); err != nil {
+		return Plan{}, err
 	}
 	fa, err := readFeature(req.CacheDir, req.A, "tail")
 	if err != nil {
@@ -246,12 +270,16 @@ func PlanCached(ctx context.Context, req CachedPlanRequest) (Plan, error) {
 		B:          workerInput{CatalogID: req.B.CatalogID, Rendition: req.B.Rendition, Frames: framesB},
 		History:    req.History,
 		Features:   &workerFeatures{A: fa, B: fb},
+		Threads:    workerThreads(),
 	}
 	var resp workerResponse
 	if err := runWorker(ctx, script, work, wr, &resp); err != nil {
 		return Plan{}, err
 	}
-	if !resp.OK {
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
+	if !resp.OK || !knownRecipes[resp.Plan.Recipe] {
 		return Plan{}, fmt.Errorf("automix: cached plan failed: %s", resp.Error)
 	}
 	return planFromWorker(resp.Plan), nil
@@ -265,31 +293,42 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 	if err := ctx.Err(); err != nil {
 		return TransitionResult{}, err
 	}
+	if !workerSupported {
+		return TransitionResult{}, errors.New("automix worker requires Linux")
+	}
 	rate, framesA, framesB, err := validateReq(req)
 	if err != nil {
 		return TransitionResult{}, err
 	}
 	fixture := len(req.fixtureA) > 0 && len(req.fixtureB) > 0
-	if !fixture {
-		if err := ctx.Err(); err != nil {
-			return TransitionResult{}, err
-		}
-		if av := checkAvailability(); !av.Available {
-			return TransitionResult{}, fmt.Errorf("automix: worker unavailable: %s", av.Reason)
-		}
+	beatCheckpoint, demucsCheckpoint, err := localSetup(fixture)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return TransitionResult{}, err
 	}
 	work, err := os.MkdirTemp("", "aux-automix-")
 	if err != nil {
 		return TransitionResult{}, err
 	}
-	owner, _ := json.Marshal(ownerInfo{PID: os.Getpid()})
-	_ = os.WriteFile(filepath.Join(work, "owner.json"), owner, 0o600)
 	ok := false
 	defer func() {
 		if !ok {
 			_ = os.RemoveAll(work)
 		}
 	}()
+	owner, err := currentOwner()
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	ownerRaw, err := json.Marshal(owner)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	if err := os.WriteFile(filepath.Join(work, "owner.json"), ownerRaw, 0o600); err != nil {
+		return TransitionResult{}, err
+	}
 	if err := os.WriteFile(filepath.Join(work, "a.wav"), req.A.WAV, 0o600); err != nil {
 		return TransitionResult{}, err
 	}
@@ -311,8 +350,8 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 		APath:            filepath.Join(work, "a.wav"),
 		BPath:            filepath.Join(work, "b.wav"),
 		BridgePath:       bridgePath,
-		BeatCheckpoint:   os.Getenv("AUX_AUTOMIX_BEAT_CKPT"),
-		DemucsCheckpoint: os.Getenv("AUX_AUTOMIX_DEMUCS_CKPT"),
+		BeatCheckpoint:   beatCheckpoint,
+		DemucsCheckpoint: demucsCheckpoint,
 		Threads:          workerThreads(),
 	}
 	if fixture {
@@ -323,19 +362,49 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 	if err := runWorker(ctx, script, work, wr, &resp); err != nil {
 		return TransitionResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return TransitionResult{}, err
+	}
 	if !resp.OK {
 		return TransitionResult{}, fmt.Errorf("automix: render failed: %s", resp.Error)
 	}
-	if err := validateResponse(resp, rate, framesA, framesB); err != nil {
+	peak, err := validateRenderResponse(resp, req, rate, framesA, framesB, bridgePath)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	featureA, err := parseFeature(resp.Features.A)
+	if err != nil {
+		return TransitionResult{}, fmt.Errorf("automix: A metadata invalid: %w", err)
+	}
+	featureB, err := parseFeature(resp.Features.B)
+	if err != nil {
+		return TransitionResult{}, fmt.Errorf("automix: B metadata invalid: %w", err)
+	}
+	if err := featureMatchesInput(featureA, req.A, "tail", rate, framesA); err != nil {
+		return TransitionResult{}, err
+	}
+	if err := featureMatchesInput(featureB, req.B, "head", rate, framesB); err != nil {
+		return TransitionResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return TransitionResult{}, err
 	}
 	if req.CacheDir != "" {
-		if err := writeFeature(req.CacheDir, resp.Features.A); err != nil {
+		if err := writeFeatures(req.CacheDir, []cacheWrite{
+			{ref: CacheRef{req.A.CatalogID, req.A.Rendition}, data: featureA.canonical()},
+			{ref: CacheRef{req.B.CatalogID, req.B.Rendition}, data: featureB.canonical()},
+		}); err != nil {
 			return TransitionResult{}, err
 		}
-		if err := writeFeature(req.CacheDir, resp.Features.B); err != nil {
-			return TransitionResult{}, err
-		}
+	}
+	if err := os.Remove(filepath.Join(work, "a.wav")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return TransitionResult{}, err
+	}
+	if err := os.Remove(filepath.Join(work, "b.wav")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return TransitionResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return TransitionResult{}, err
 	}
 	result := TransitionResult{
 		SampleRate:    rate,
@@ -347,7 +416,7 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 		BResumeSample: resp.BResume,
 		Recipe:        resp.Recipe,
 		GainB:         resp.GainB,
-		DecodedPeak:   resp.DecodedPeak,
+		DecodedPeak:   peak,
 		Plan:          planFromWorker(resp.Plan),
 		QA: ResultQA{
 			ResidualMaxError: resp.QA.ResidualMaxError, WetPreCutPeak: resp.QA.WetPreCutPeak, PlatterInitialSpeed: resp.QA.PlatterInitialSpeed,
@@ -359,30 +428,120 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 	return result, nil
 }
 
+func localSetup(fixture bool) (beatCheckpoint, demucsCheckpoint string, err error) {
+	if _, err := interpreter(); err != nil {
+		return "", "", err
+	}
+	if fixture {
+		return "", "", nil
+	}
+	for _, tool := range []string{"ffmpeg", "rubberband"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			return "", "", fmt.Errorf("automix: required tool not found: %s", tool)
+		}
+	}
+	beatCheckpoint, err = resolveCheckpoint("AUX_AUTOMIX_BEAT_CKPT")
+	if err != nil {
+		return "", "", fmt.Errorf("automix: %w", err)
+	}
+	demucsCheckpoint, err = resolveCheckpoint("AUX_AUTOMIX_DEMUCS_CKPT")
+	if err != nil {
+		return "", "", fmt.Errorf("automix: %w", err)
+	}
+	return beatCheckpoint, demucsCheckpoint, nil
+}
+
 func planFromWorker(p workerPlan) Plan {
 	return Plan{
-		Recipe: p.Recipe, AStartLocal: p.AStart, AEndLocal: p.AExit,
-		BEntryLocal: p.BEntry, BResumeLocal: p.BResume, GainB: p.GainB,
-		BPM: p.BPMA, BeatASeconds: p.BeatASeconds, BeatBSeconds: p.BeatBSeconds,
+		Recipe: p.Recipe, GainB: p.GainB, BPM: p.BPMA,
+		BeatASeconds: p.BeatASeconds, BeatBSeconds: p.BeatBSeconds,
 		GapBeats: p.GapBeats, Candidates: p.Candidates,
 	}
 }
 
-func validateResponse(resp workerResponse, rate, framesA, framesB int) error {
-	if resp.SampleRate != rate || resp.BridgeFrames <= 0 {
-		return errors.New("automix: invalid bridge response")
+func validateRenderResponse(resp workerResponse, req Req, rate, framesA, framesB int, bridgePath string) (float64, error) {
+	if resp.SampleRate != rate || resp.BridgeFrames <= 0 || resp.BridgeFrames > maxBridgeFrames {
+		return 0, errors.New("automix: invalid bridge response")
+	}
+	if !knownRecipes[resp.Recipe] || resp.Recipe != resp.Plan.Recipe {
+		return 0, fmt.Errorf("automix: unknown recipe %q", resp.Recipe)
+	}
+	if !finite(resp.GainB) || resp.GainB <= 0 || resp.GainB > maxGainB+1e-9 {
+		return 0, fmt.Errorf("automix: invalid gain %.4f", resp.GainB)
 	}
 	if resp.ALocalStart < 0 || resp.ALocalEnd <= resp.ALocalStart || resp.ALocalEnd > int64(framesA) {
-		return errors.New("automix: A interval outside window")
+		return 0, errors.New("automix: A interval outside window")
 	}
-	if resp.BEntry < 0 || resp.BResume <= resp.BEntry || resp.BResume > int64(framesB) {
-		return fmt.Errorf("automix: B interval outside window: entry=%d resume=%d frames=%d", resp.BEntry, resp.BResume, framesB)
+	if resp.BEntry < 0 || resp.BResume <= resp.BEntry || resp.BResume > int64(framesB) || resp.BResume > req.B.TotalSamples {
+		return 0, fmt.Errorf("automix: B interval outside window: entry=%d resume=%d frames=%d", resp.BEntry, resp.BResume, framesB)
 	}
-	if !(resp.DecodedPeak > 0 && resp.DecodedPeak < 0.95) {
-		return fmt.Errorf("automix: decoded peak %.4f outside QA range", resp.DecodedPeak)
+	if !finite(resp.QA.ResidualMaxError) || resp.QA.ResidualMaxError > 1e-9 {
+		return 0, fmt.Errorf("automix: dry stem residual %.3g", resp.QA.ResidualMaxError)
 	}
-	if resp.QA.ResidualMaxError > 1e-9 {
-		return fmt.Errorf("automix: dry stem residual %.3g", resp.QA.ResidualMaxError)
+	for _, v := range []float64{resp.QA.WetPreCutPeak, resp.QA.PlatterInitialSpeed, resp.DecodedPeak} {
+		if !finite(v) || v < 0 {
+			return 0, errors.New("automix: invalid QA value")
+		}
+	}
+	peak, err := validateBridgeFile(bridgePath, resp.SampleRate, resp.BridgeFrames)
+	if err != nil {
+		return 0, err
+	}
+	if peak > peakCeiling+peakQuantizationEps {
+		return 0, fmt.Errorf("automix: decoded peak %.4f above ceiling", peak)
+	}
+	if math.Abs(peak-resp.DecodedPeak) > 2*peakQuantizationEps {
+		return 0, fmt.Errorf("automix: reported decoded peak %.4f != measured %.4f", resp.DecodedPeak, peak)
+	}
+	return peak, nil
+}
+
+func validateBridgeFile(path string, rate, frames int) (float64, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return 0, errors.New("automix: bridge is not a private regular file")
+	}
+	want := 44 + frames*4
+	if info.Size() != int64(want) {
+		return 0, fmt.Errorf("automix: bridge size %d != %d", info.Size(), want)
+	}
+	f, err := os.Open(path) //nolint:gosec // private worker output inside owned workspace
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err = f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, errors.New("automix: bridge changed while reading")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(want)+1))
+	if err != nil || len(raw) != want {
+		return 0, errors.New("automix: short bridge read")
+	}
+	gotRate, gotFrames, err := parseWAV(raw)
+	if err != nil || gotRate != rate || gotFrames != frames {
+		return 0, fmt.Errorf("automix: bridge format mismatch: %d/%d", gotRate, gotFrames)
+	}
+	var peak float64
+	for i := 44; i+1 < len(raw); i += 4 {
+		for _, at := range []int{i, i + 2} {
+			v := math.Abs(float64(pcm16(binary.LittleEndian.Uint16(raw[at:at+2]))) / 32768)
+			peak = max(peak, v)
+		}
+	}
+	return peak, nil
+}
+
+func pcm16(v uint16) int16 { return int16(v) } //nolint:gosec // PCM sample conversion
+
+func validateHistory(history []string) error {
+	if len(history) > maxHistoryEntries {
+		return errors.New("automix: history too long")
+	}
+	for _, r := range history {
+		if len(r) > maxRecipeString {
+			return errors.New("automix: history entry too long")
+		}
 	}
 	return nil
 }
@@ -393,6 +552,19 @@ func validateReq(req Req) (rate, framesA, framesB int, err error) {
 	}
 	if len(req.A.WAV) > maxReqBytes || len(req.B.WAV) > maxReqBytes {
 		return 0, 0, 0, errors.New("automix: WAV input too large")
+	}
+	if len(req.A.CatalogID) == 0 || len(req.A.CatalogID) > maxCatalogString ||
+		len(req.B.CatalogID) == 0 || len(req.B.CatalogID) > maxCatalogString ||
+		len(req.A.Rendition) == 0 || len(req.A.Rendition) > maxCatalogString ||
+		len(req.B.Rendition) == 0 || len(req.B.Rendition) > maxCatalogString ||
+		len(req.CacheDir) > maxPathString {
+		return 0, 0, 0, errors.New("automix: invalid request identity")
+	}
+	if len(req.fixtureA) > maxMetaBytes || len(req.fixtureB) > maxMetaBytes {
+		return 0, 0, 0, errors.New("automix: fixture metadata too large")
+	}
+	if err := validateHistory(req.History); err != nil {
+		return 0, 0, 0, err
 	}
 	ra, fa, err := parseWAV(req.A.WAV)
 	if err != nil {
@@ -411,38 +583,10 @@ func validateReq(req Req) (rate, framesA, framesB int, err error) {
 	if req.A.StartSample < 0 || req.A.TotalSamples <= req.A.StartSample || req.A.StartSample+int64(fa) != req.A.TotalSamples {
 		return 0, 0, 0, errors.New("automix: A must be a tail ending at TotalSamples")
 	}
-	if req.B.StartSample != 0 || req.B.TotalSamples <= 0 {
-		return 0, 0, 0, errors.New("automix: B must be a head starting at sample 0")
-	}
-	if len(req.History) > 16 {
-		return 0, 0, 0, errors.New("automix: history too long")
-	}
-	for _, r := range req.History {
-		if len(r) > 64 {
-			return 0, 0, 0, errors.New("automix: history entry too long")
-		}
+	if req.B.StartSample != 0 || req.B.TotalSamples <= 0 || int64(fb) > req.B.TotalSamples {
+		return 0, 0, 0, errors.New("automix: B must be a head starting at sample 0 with enough frames")
 	}
 	return ra, fa, fb, nil
-}
-
-func featureShape(fa, fb json.RawMessage) (rate, framesA, framesB int, err error) {
-	var a, b struct {
-		SampleRate int `json:"sample_rate"`
-		Frames     int `json:"frames"`
-	}
-	if err := json.Unmarshal(fa, &a); err != nil {
-		return 0, 0, 0, err
-	}
-	if err := json.Unmarshal(fb, &b); err != nil {
-		return 0, 0, 0, err
-	}
-	if a.SampleRate != b.SampleRate || (a.SampleRate != 44100 && a.SampleRate != 48000) {
-		return 0, 0, 0, errors.New("automix: cached rates mismatch")
-	}
-	if a.Frames <= 0 || b.Frames <= 0 || a.Frames > maxWindowFrames28k || b.Frames > maxWindowFrames28k {
-		return 0, 0, 0, errors.New("automix: cached frame counts out of range")
-	}
-	return a.SampleRate, a.Frames, b.Frames, nil
 }
 
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }

@@ -1,6 +1,7 @@
 package automix
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,12 +9,14 @@ import (
 	"strings"
 )
 
-type ownerInfo struct {
-	PID int `json:"pid"`
-}
+const maxOwnerBytes = 256
 
 // CleanupStale removes unowned automix workspaces without touching live jobs.
+// It is a no-op on platforms without validated process ownership.
 func CleanupStale(tempRoot string) error {
+	if !workerSupported {
+		return nil
+	}
 	if tempRoot == "" {
 		tempRoot = os.TempDir()
 	}
@@ -23,16 +26,18 @@ func CleanupStale(tempRoot string) error {
 	}
 	var errs []error
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "aux-automix-") {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasPrefix(entry.Name(), "aux-automix-") {
 			continue
 		}
 		dir := filepath.Join(tempRoot, entry.Name())
-		raw, err := os.ReadFile(filepath.Join(dir, "owner.json")) //nolint:gosec // scanned private workspace
+		raw, err := readBoundedRegular(filepath.Join(dir, "owner.json"), maxOwnerBytes)
 		if err != nil {
 			continue
 		}
-		var owner ownerInfo
-		if err := json.Unmarshal(raw, &owner); err != nil || processAlive(owner.PID) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var owner processOwner
+		if err := dec.Decode(&owner); err != nil || owner.PID <= 0 || owner.Start == 0 || processAlive(owner) {
 			continue
 		}
 		if err := os.RemoveAll(dir); err != nil {
