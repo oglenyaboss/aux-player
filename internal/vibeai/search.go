@@ -8,11 +8,100 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oglenyaboss/aux-player/internal/automix"
 )
 
 type searchQuery struct {
 	Artist string `json:"artist"`
 	Title  string `json:"title"`
+}
+
+type cachedMetaResult struct {
+	meta automix.TrackMeta
+	hit  bool
+}
+
+type trackMetaLookup struct {
+	dir     string
+	entries map[string]cachedMetaResult
+}
+
+func newTrackMetaLookup(am AutoMixContext) *trackMetaLookup {
+	if !am.Enabled || am.CacheDir == "" {
+		return nil
+	}
+	return &trackMetaLookup{dir: am.CacheDir, entries: make(map[string]cachedMetaResult)}
+}
+
+func (l *trackMetaLookup) prefetch(ids []string) {
+	if l == nil || len(ids) == 0 {
+		return
+	}
+	unknown := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		if _, ok := l.entries[id]; ok {
+			continue
+		}
+		seen[id] = true
+		unknown = append(unknown, id)
+	}
+	if len(unknown) == 0 {
+		return
+	}
+	results := automix.ReadCachedMetaBatch(l.dir, unknown)
+	for i, id := range unknown {
+		l.entries[id] = cachedMetaResult{meta: results[i].Meta, hit: results[i].OK}
+	}
+}
+
+func (l *trackMetaLookup) get(id string) (automix.TrackMeta, bool) {
+	if l == nil || id == "" {
+		return automix.TrackMeta{}, false
+	}
+	if result, ok := l.entries[id]; ok {
+		return result.meta, result.hit
+	}
+	l.prefetch([]string{id})
+	result := l.entries[id]
+	return result.meta, result.hit
+}
+
+func (l *trackMetaLookup) peek(id string) (automix.TrackMeta, bool) {
+	if l == nil {
+		return automix.TrackMeta{}, false
+	}
+	result, ok := l.entries[id]
+	return result.meta, ok && result.hit
+}
+
+func (a *Agent) cachedTrackMeta(id string) (automix.TrackMeta, bool) {
+	return a.metaLookup.peek(id)
+}
+
+func (a *Agent) withCachedTrackMeta(t Track) Track {
+	if m, ok := a.cachedTrackMeta(t.ID); ok {
+		t.BPM, t.Energy = m.BPM, m.Energy
+	}
+	return t
+}
+
+func trackHint(m automix.TrackMeta) string {
+	var parts []string
+	if m.BPM > 0 {
+		parts = append(parts, "["+formatHintNumber(m.BPM)+" BPM]")
+	}
+	if m.Energy != 0 {
+		parts = append(parts, "["+formatHintNumber(m.Energy)+" dBFS]")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " · " + strings.Join(parts, " · ")
 }
 
 func (a *Agent) searchTracks(ctx context.Context, qs []searchQuery) string {
@@ -22,6 +111,20 @@ func (a *Agent) searchTracks(ctx context.Context, qs []searchQuery) string {
 	}
 	songs, errs := searchAll(ctx, a.Backend, qs)
 	a.rememberFound(songs...)
+	visible := make([]string, 0, len(qs)*5)
+	for i := range qs {
+		if errs[i] != nil {
+			continue
+		}
+		hits := songs[i]
+		if len(hits) > 5 {
+			hits = hits[:5]
+		}
+		for _, s := range hits {
+			visible = append(visible, s.ID)
+		}
+	}
+	a.metaLookup.prefetch(visible)
 	var b strings.Builder
 	for i, q := range qs {
 		if i > 0 {
@@ -43,7 +146,11 @@ func (a *Agent) searchTracks(ctx context.Context, qs []searchQuery) string {
 				hits = hits[:5]
 			}
 			for _, s := range hits {
-				fmt.Fprintf(&b, "- %s · %s — %s · %s · %s · %s\n", s.ID, s.Artist, s.Title, s.Album, s.Year, a.Session.marks(s))
+				hint := ""
+				if meta, ok := a.cachedTrackMeta(s.ID); ok {
+					hint = trackHint(meta)
+				}
+				fmt.Fprintf(&b, "- %s · %s — %s · %s · %s · %s%s\n", s.ID, s.Artist, s.Title, s.Album, s.Year, a.Session.marks(s), hint)
 			}
 		}
 	}
@@ -77,10 +184,15 @@ func (a *Agent) rememberFound(groups ...[]Song) {
 	}
 }
 
+type nearestReason struct {
+	reason      string // unchanged text for the UI rejection card
+	modelReason string // the same text plus cached hints for the model
+}
+
 // nearestReasons answers every not-found free-text track with the nearest
 // catalog hits by that artist: up to 3 intersecting hits of the artist + title
 // search, else up to 3 of the artist's top songs.
-func (a *Agent) nearestReasons(ctx context.Context, tracks []trackArg, missing []int) []string {
+func (a *Agent) nearestReasons(ctx context.Context, tracks []trackArg, missing []int) []nearestReason {
 	byTitle := make([]searchQuery, len(missing))
 	for j, i := range missing {
 		byTitle[j] = searchQuery{Artist: tracks[i].Artist, Title: tracks[i].Title}
@@ -112,20 +224,38 @@ func (a *Agent) nearestReasons(ctx context.Context, tracks []trackArg, missing [
 	}
 	a.rememberFound(titled...)
 	a.rememberFound(tops...)
-	out := make([]string, len(missing))
+	visible := make([]string, 0, len(missing)*3)
 	for j := range missing {
-		if len(hits[j]) == 0 {
-			out[j] = "not in Apple Music; nothing by this artist found"
-			continue
-		}
 		if len(hits[j]) > 3 {
 			hits[j] = hits[j][:3]
 		}
-		parts := make([]string, 0, len(hits[j]))
 		for _, s := range hits[j] {
-			parts = append(parts, fmt.Sprintf("%s · %s — %s (%s, %s)", s.ID, s.Artist, s.Title, s.Album, s.Year))
+			visible = append(visible, s.ID)
 		}
-		out[j] = "not in Apple Music; nearest by this artist: " + strings.Join(parts, "; ")
+	}
+	a.metaLookup.prefetch(visible)
+	out := make([]nearestReason, len(missing))
+	for j := range missing {
+		if len(hits[j]) == 0 {
+			out[j] = nearestReason{reason: "not in Apple Music; nothing by this artist found"}
+			out[j].modelReason = out[j].reason
+			continue
+		}
+		parts := make([]string, 0, len(hits[j]))
+		modelParts := make([]string, 0, len(hits[j]))
+		for _, s := range hits[j] {
+			row := fmt.Sprintf("%s · %s — %s (%s, %s)", s.ID, s.Artist, s.Title, s.Album, s.Year)
+			parts = append(parts, row)
+			hint := ""
+			if meta, ok := a.cachedTrackMeta(s.ID); ok {
+				hint = trackHint(meta)
+			}
+			modelParts = append(modelParts, row+hint)
+		}
+		out[j] = nearestReason{
+			reason:      "not in Apple Music; nearest by this artist: " + strings.Join(parts, "; "),
+			modelReason: "not in Apple Music; nearest by this artist: " + strings.Join(modelParts, "; "),
+		}
 	}
 	return out
 }
