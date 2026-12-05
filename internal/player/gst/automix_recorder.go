@@ -13,8 +13,13 @@ typedef struct {
     guint sink_stream, filter_stream;
 } SinkRecorder;
 
+static GQuark replay_key(void) { return g_quark_from_static_string("aux-test-replay"); }
+
 static GstPadProbeReturn record_start(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
-    if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_STREAM_START) {
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    if (GST_EVENT_TYPE(ev) == GST_EVENT_STREAM_START && !gst_mini_object_get_qdata(GST_MINI_OBJECT(ev), replay_key())) {
+        if (!g_object_get_data(G_OBJECT(pad), "aux-first-group"))
+            g_object_set_data_full(G_OBJECT(pad), "aux-first-group", gst_event_copy(ev), (GDestroyNotify)gst_event_unref);
         SinkRecorder *r = data;
         fprintf(r->events, "start %u %" G_GINT64_FORMAT "\n", ++r->filter_stream, g_get_real_time());
     }
@@ -73,7 +78,9 @@ static void record_parser(GstElement *p, GstElement *e, gpointer data) {
 
 static GstBusSyncReply record_post(GstBus *bus, GstMessage *msg, gpointer data) {
     const GstStructure *s = gst_message_get_structure(msg);
-    if (s && gst_structure_has_name(s, "aux-mix-boundary")) {
+    if (s && gst_structure_has_name(s, "aux-mix-boundary") && !gst_mini_object_get_qdata(GST_MINI_OBJECT(msg), replay_key())) {
+        if (!g_object_get_data(G_OBJECT(bus), "aux-first-marker"))
+            g_object_set_data_full(G_OBJECT(bus), "aux-first-marker", gst_structure_copy(s), (GDestroyNotify)gst_structure_free);
         guint64 generation;
         guint role;
         if (gst_structure_get_uint64(s, "generation", &generation) && gst_structure_get_uint(s, "role", &role))
@@ -81,6 +88,28 @@ static GstBusSyncReply record_post(GstBus *bus, GstMessage *msg, gpointer data) 
                 generation, role, g_get_real_time());
     }
     return GST_BUS_PASS;
+}
+
+static gboolean replay_first_group(GstElement *p) {
+    GstElement *filter = NULL;
+    g_object_get(p, "audio-filter", &filter, NULL);
+    GstPad *pad = gst_element_get_static_pad(filter, "sink");
+    GstBus *bus = gst_element_get_bus(p);
+    GstEvent *first = g_object_get_data(G_OBJECT(pad), "aux-first-group");
+    GstStructure *marker = g_object_get_data(G_OBJECT(bus), "aux-first-marker");
+    gboolean ok = first && marker;
+    if (ok) {
+        GstEvent *ev = gst_event_copy(first);
+        gst_mini_object_set_qdata(GST_MINI_OBJECT(ev), replay_key(), GINT_TO_POINTER(1), NULL);
+        gst_pad_send_event(pad, ev);
+        GstMessage *msg = gst_message_new_application(NULL, gst_structure_copy(marker));
+        gst_mini_object_set_qdata(GST_MINI_OBJECT(msg), replay_key(), GINT_TO_POINTER(1), NULL);
+        ok = gst_bus_post(bus, msg);
+    }
+    gst_object_unref(bus);
+    gst_object_unref(pad);
+    gst_object_unref(filter);
+    return ok;
 }
 
 static void close_recording(gpointer data) {
@@ -147,6 +176,8 @@ func recordingURI(uri string) uint32 {
 	defer C.free(unsafe.Pointer(s))
 	return uint32(C.g_str_hash(C.gconstpointer(s)))
 }
+
+func (p *Player) replayFirstGroup() bool { return C.replay_first_group(p.pipeline) != 0 }
 
 func (p *Player) holdRecordedPCM() func() {
 	id := C.gate_filter(p.pipeline, 0)

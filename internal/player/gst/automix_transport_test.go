@@ -34,6 +34,15 @@ func TestAutoMixMiss(t *testing.T) {
 			}
 			waitClock(t, r, 1)
 			r.SetNextURI(url + "/b")
+			next := AutoMixInput{2, AutoMixTail{url + "/b?automix_r=tail", 44100, primingFrames, 0}}
+			if r.SetNextAutoMixInput(1, next) {
+				t.Fatal("whole fallback accepted a remainder")
+			}
+			next.URI = url + "/alternative"
+			if !r.SetNextAutoMixInput(1, next) || r.WithdrawAutoMixInput(1, 3, url+"/other") ||
+				!r.WithdrawAutoMixInput(1, 2, url+"/b") {
+				t.Fatal("failed to restore the ordinary successor")
+			}
 			wrong := 44100
 			if rate == 44100 {
 				wrong = 48000

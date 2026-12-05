@@ -477,6 +477,29 @@ func waitClock(t *testing.T, r *sinkRun, gen uint64) {
 	t.Fatal("no clock for armed A")
 }
 
+func (a aacFixture) servePaced(w http.ResponseWriter, req *http.Request) {
+	const batchAUs = 4
+	w.Header().Set("Content-Type", "audio/aac")
+	w.Header().Set("Content-Length", strconv.Itoa(len(a.wire)))
+	for first := 0; first < len(a.offsets); first += batchAUs {
+		if first > 0 {
+			select {
+			case <-req.Context().Done():
+				return
+			case <-time.After(4 * time.Millisecond):
+			}
+		}
+		end := len(a.wire)
+		if next := first + batchAUs; next < len(a.offsets) {
+			end = a.offsets[next]
+		}
+		if _, err := w.Write(a.wire[a.offsets[first]:end]); err != nil {
+			return
+		}
+		w.(http.Flusher).Flush()
+	}
+}
+
 func ordinaryPair(t *testing.T, r *sinkRun, rate int) ([]recording, []string) {
 	t.Helper()
 	a, b := encodedTone(t, rate, 90, 330), encodedTone(t, rate, 90, 770)
@@ -486,7 +509,7 @@ func ordinaryPair(t *testing.T, r *sinkRun, rate int) ([]recording, []string) {
 	gate := gateAAC(bytes.Repeat(unit, len(a.offsets)), len(unit)*60)
 	defer gate.release()
 	mux.HandleFunc("/a", gate.handler)
-	mux.HandleFunc("/b", body("audio/aac", b.wire))
+	mux.HandleFunc("/b", b.servePaced)
 	r.PlayURI(url + "/a")
 	r.SetNextURI(url + "/b")
 	time.Sleep(150 * time.Millisecond)
@@ -532,7 +555,30 @@ func ordinaryPair(t *testing.T, r *sinkRun, rate int) ([]recording, []string) {
 	if gap := next.base - (last.base + last.pts + last.dur - last.start); gap < -1 || gap > 1 {
 		t.Fatalf("ordinary gap = %d ns", gap)
 	}
+	verifyOrdinaryB(t, b, rate, s[1])
 	return s, r.parsers(t, url+"/b")
+}
+
+func verifyOrdinaryB(t *testing.T, b aacFixture, rate int, s recording) {
+	t.Helper()
+	h := s.buffers[0]
+	pcm, bpf := b.reference, 4
+	switch h.format {
+	case "S16LE":
+	case "F32LE":
+		pcm = ffmpeg(t, b.wire, exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "aac", "-i", "pipe:0", "-f", "f32le", "pipe:1"))
+		bpf = 8
+	default:
+		t.Fatalf("unexpected ordinary B format: %s", h.format)
+	}
+	if h.bpf != bpf || len(pcm) != len(b.offsets)*1024*bpf {
+		t.Fatal("ordinary B does not match the full stereo decode format")
+	}
+	first := int(h.start * int64(rate) / 1e9)
+	want := pcm[first*bpf:]
+	if !bytes.Equal(s.pcm, want) {
+		t.Fatalf("ordinary B from frame %d: %d bytes sha256=%x, want %d bytes sha256=%x", first, len(s.pcm), sha256.Sum256(s.pcm), len(want), sha256.Sum256(want))
+	}
 }
 
 func TestAutoMixOrdinaryBaseline(t *testing.T) {

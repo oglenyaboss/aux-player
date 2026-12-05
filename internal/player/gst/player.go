@@ -59,10 +59,13 @@ static inline double aux_biquad_run(AuxBiquad* bq, double x, int ch) {
 typedef struct AuxMix AuxMix;
 extern AuxMix *aux_mix_new(guint64, const gchar *);
 extern void aux_mix_unref(gpointer);
-extern void aux_mix_cancel(AuxMix *);
-extern gboolean aux_mix_live(AuxMix *, guint64);
-extern gboolean aux_mix_stage(AuxMix *, guint64, const gchar *, const gchar *, gint, guint64, guint64);
-extern gchar *aux_mix_next(AuxMix *);
+extern gboolean aux_mix_cancel(AuxMix *, guint64);
+extern gboolean aux_mix_live(AuxMix *);
+extern void aux_mix_set_next(AuxMix *, const gchar *);
+extern gchar *aux_mix_next(AuxMix *, gboolean *);
+extern void aux_mix_assigned(AuxMix *);
+extern void aux_mix_quiesce(AuxMix *);
+extern void aux_mix_reset(AuxMix *, GstElement *, GstState);
 extern gulong aux_mix_install(AuxMix *, GstElement *, GstPad *);
 extern void aux_mix_disconnect(AuxMix *, GstElement *);
 
@@ -296,6 +299,7 @@ static gboolean aux_aac_parse_sink_event(GstPad* pad, GstObject* parent, GstEven
 
 static GstStateChangeReturn aux_aac_parse_change_state(GstElement* element, GstStateChange transition) {
     AuxAacParse* self = (AuxAacParse*)element;
+    GstStateChangeReturn ret = GST_ELEMENT_CLASS(aux_aac_parse_parent_class)->change_state(element, transition);
     if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
         g_byte_array_set_size(self->adapter, 0);
         if (self->pending_segment) {
@@ -306,7 +310,7 @@ static GstStateChangeReturn aux_aac_parse_change_state(GstElement* element, GstS
         self->synced = FALSE;
         self->frames_pushed = 0;
     }
-    return GST_ELEMENT_CLASS(aux_aac_parse_parent_class)->change_state(element, transition);
+    return ret;
 }
 
 static void aux_aac_parse_finalize(GObject* object) {
@@ -631,15 +635,18 @@ static void on_about_to_finish(GstElement* playbin, gpointer user_data) {
     if (!st) return;
     gchar* uri = NULL;
     g_mutex_lock(&st->mu);
-    gboolean mixed = st->mix != NULL;
-    if (mixed) uri = aux_mix_next(st->mix);
-    if (!uri) uri = g_steal_pointer(&st->next_uri);
-    if (!mixed && uri) st->trim_next = aux_uri_is_whole_track(uri);
+    AuxMix *mix = st->mix;
+    gboolean mixed = FALSE;
+    if (mix) uri = aux_mix_next(mix, &mixed);
+    if (!mixed) {
+        uri = g_steal_pointer(&st->next_uri);
+        if (uri) st->trim_next = aux_uri_is_whole_track(uri);
+    }
     g_mutex_unlock(&st->mu);
     if (!uri) return;
 
     g_object_set(G_OBJECT(playbin), "uri", uri, NULL);
-    if (mixed) { g_free(uri); return; }
+    if (mixed) { aux_mix_assigned(mix); g_free(uri); return; }
     GstStructure* s = gst_structure_new("aux-about-to-finish",
         "uri", G_TYPE_STRING, uri, NULL);
     gst_element_post_message(playbin, gst_message_new_application(GST_OBJECT(playbin), s));
@@ -655,8 +662,11 @@ static AuxGstState* aux_gst_state_new(void) {
 static void aux_gst_state_set_next_uri(AuxGstState* st, const char* uri) {
     if (!st) return;
     g_mutex_lock(&st->mu);
-    g_free(st->next_uri);
-    st->next_uri = (uri && uri[0] != '\0') ? g_strdup(uri) : NULL;
+    if (st->mix && aux_mix_live(st->mix)) aux_mix_set_next(st->mix, uri);
+    else {
+        g_free(st->next_uri);
+        st->next_uri = g_strdup(uri);
+    }
     g_mutex_unlock(&st->mu);
 }
 
@@ -872,28 +882,6 @@ static gboolean aux_gst_mix_capable(GstElement *p, AuxGstState *st) {
         (aux_gst_autoplugs("avdec_aac") || aux_gst_autoplugs("faad") || aux_gst_autoplugs("fdkaacdec"));
 }
 
-static gboolean aux_gst_stage(AuxGstState *st, guint64 generation, const gchar *bridge, const gchar *b,
-                              gint rate, guint64 trim, guint64 source) {
-    g_mutex_lock(&st->mu);
-    gboolean ok = st->mix && aux_mix_stage(st->mix, generation, bridge, b, rate, trim, source);
-    if (ok) g_clear_pointer(&st->next_uri, g_free);
-    g_mutex_unlock(&st->mu);
-    return ok;
-}
-
-static gboolean aux_gst_mix_live(AuxGstState *st, guint64 generation) {
-    g_mutex_lock(&st->mu);
-    gboolean ok = st->mix && aux_mix_live(st->mix, generation);
-    g_mutex_unlock(&st->mu);
-    return ok;
-}
-
-static void aux_gst_cancel_mix(AuxGstState *st) {
-    g_mutex_lock(&st->mu);
-    if (st->mix) aux_mix_cancel(st->mix);
-    g_mutex_unlock(&st->mu);
-}
-
 static void aux_gst_mix_mode(GstElement *p, AuxGstState *st, AuxMix *next) {
     g_mutex_lock(&st->mu);
     AuxMix *old = st->mix;
@@ -906,6 +894,12 @@ static void aux_gst_mix_mode(GstElement *p, AuxGstState *st, AuxMix *next) {
         gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
 }
 
+static void aux_gst_seek_mode(AuxGstState *st) {
+    aux_mix_quiesce(st->mix);
+    gst_pad_remove_probe(st->filter_pad, st->mode_probe);
+    st->mode_probe = gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
+}
+
 static void aux_gst_clear_bus(GstElement *p) {
     GstBus *bus = gst_element_get_bus(p);
     gst_bus_set_flushing(bus, TRUE);
@@ -913,18 +907,18 @@ static void aux_gst_clear_bus(GstElement *p) {
     gst_object_unref(bus);
 }
 
-static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, guint64 generation) {
+static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, AuxMix *next) {
     // Use READY (not NULL) to release the current media while keeping the
     // pipeline and its PipeWire/PulseAudio connection alive. Going to NULL
     // would tear down the audio sink and create a new OS-level player entry
     // on every track change, causing dozens of stale entries in notification
     // centres that track MPRIS/PipeWire streams.
-    gboolean change = st->mix || generation;
-    aux_gst_cancel_mix(st);
-    gst_element_set_state(p, GST_STATE_READY);
+    gboolean change = st->mix || next;
+    if (st->mix) aux_mix_reset(st->mix, p, GST_STATE_READY);
+    else gst_element_set_state(p, GST_STATE_READY);
     if (change) {
         aux_gst_clear_bus(p);
-        aux_gst_mix_mode(p, st, generation ? aux_mix_new(generation, uri) : NULL);
+        aux_gst_mix_mode(p, st, next);
     }
     g_mutex_lock(&st->mu);
     st->trim_next = aux_uri_is_whole_track(uri);
@@ -960,7 +954,7 @@ static gint64 aux_gst_duration(GstElement* p) {
 // aux_gst_pop_bus pops one message from the pipeline bus.
 // Returns the GstMessageType (0 = no message).
 // For ERROR or APPLICATION messages, *strOut is set to a g_strdup'd string (caller frees).
-typedef struct { guint64 generation, source, running; guint role; } MixBoundary;
+typedef struct { guint64 epoch, generation, child, serial, source, running; guint role; } MixBoundary;
 static gint aux_gst_pop_bus(GstElement* p, gchar** strOut, MixBoundary *boundary) {
     GstBus* bus = gst_element_get_bus(p);
     if (!bus) return 0;
@@ -975,6 +969,9 @@ static gint aux_gst_pop_bus(GstElement* p, gchar** strOut, MixBoundary *boundary
     } else if (t == (gint)GST_MESSAGE_APPLICATION && strOut) {
         const GstStructure* s = gst_message_get_structure(msg);
         if (s && gst_structure_has_name(s, "aux-mix-boundary")) {
+            gst_structure_get_uint64(s, "epoch", &boundary->epoch);
+            gst_structure_get_uint64(s, "child", &boundary->child);
+            gst_structure_get_uint64(s, "serial", &boundary->serial);
             gst_structure_get_uint64(s, "generation", &boundary->generation);
             gst_structure_get_uint64(s, "source", &boundary->source);
             gst_structure_get_uint64(s, "running", &boundary->running);
@@ -1136,47 +1133,45 @@ func (p *Player) PlayURI(uri string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.st != nil {
-		p.openLocked(uri, nil)
+		p.openLocked(uri, 0)
 	}
 }
 
 func (p *Player) PlayAutoMixA(uri string, generation uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.mixCapable || p.st == nil || generation <= p.lastGeneration || !uriIsWholeTrack(uri) || strings.ContainsRune(uri, 0) {
-		return false
-	}
-	p.lastGeneration = generation
-	p.openLocked(uri, &mixSession{generation: generation})
-	return true
+	return p.mixCapable && p.st != nil && generation != 0 && wholeMixURI(uri) && p.openLocked(uri, generation)
 }
 
-func (p *Player) openLocked(uri string, session *mixSession) {
+func (p *Player) retireMixLocked() {
+	if s := p.mix.Swap(nil); s != nil {
+		C.aux_mix_cancel(s.native, 0)
+	}
+}
+
+func (p *Player) openLocked(uri string, generation uint64) bool {
 	cs := C.CString(uri)
 	defer C.free(unsafe.Pointer(cs))
-	p.mix.Store(nil)
-	C.aux_gst_state_set_next_uri(p.st, nil)
-	p.committedURI = ""
-	var gen C.guint64
-	if session != nil {
-		gen = C.guint64(session.generation)
-	}
-	C.aux_gst_set_uri(p.pipeline, p.st, cs, gen)
-	p.mix.Store(session)
-	C.aux_gst_play(p.pipeline)
-}
-
-func (p *Player) StageAutoMix(generation uint64, bridgeURI string, tail AutoMixTail) bool {
-	s := p.mix.Load()
-	if s == nil || generation != s.generation || (tail.Rate != 44100 && tail.Rate != 48000) || tail.TrimFrames < 0 || tail.SourceFrame < 0 || bridgeURI == "" || tail.URI == "" || strings.ContainsRune(bridgeURI, 0) || strings.ContainsRune(tail.URI, 0) {
+	p.staging.Lock()
+	if generation != 0 && generation <= p.lastGeneration {
+		p.staging.Unlock()
 		return false
 	}
-	bridge, b := C.CString(bridgeURI), C.CString(tail.URI)
-	defer C.free(unsafe.Pointer(bridge))
-	defer C.free(unsafe.Pointer(b))
-	p.staging.RLock()
-	defer p.staging.RUnlock()
-	return p.mix.Load() == s && C.aux_gst_stage(p.st, C.guint64(generation), bridge, b, C.gint(tail.Rate), C.guint64(tail.TrimFrames), C.guint64(tail.SourceFrame)) != 0
+	p.retireMixLocked()
+	var native *C.AuxMix
+	if generation != 0 {
+		p.lastGeneration = generation
+		native = C.aux_mix_new(C.guint64(generation), cs)
+	}
+	p.staging.Unlock()
+	C.aux_gst_state_set_next_uri(p.st, nil)
+	p.committedURI = ""
+	C.aux_gst_set_uri(p.pipeline, p.st, cs, native)
+	if native != nil {
+		p.mix.Store(&mixSession{epoch: generation, owner: generation, native: native})
+	}
+	C.aux_gst_play(p.pipeline)
+	return true
 }
 
 // Play resumes a paused pipeline.
@@ -1205,7 +1200,7 @@ func (p *Player) Stop() {
 func (p *Player) StopAutoMix(generation uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if s := p.mix.Load(); s == nil || s.generation != generation {
+	if s := p.mix.Load(); s == nil || generation == 0 || C.aux_mix_cancel(s.native, C.guint64(generation)) == 0 {
 		return false
 	}
 	p.stopLocked()
@@ -1213,21 +1208,28 @@ func (p *Player) StopAutoMix(generation uint64) bool {
 }
 
 func (p *Player) stopLocked() {
-	p.mix.Store(nil)
-	C.aux_gst_cancel_mix(p.st)
+	p.staging.Lock()
+	p.retireMixLocked()
+	p.staging.Unlock()
 	C.aux_gst_state_set_next_uri(p.st, nil)
 	p.committedURI = ""
-	C.aux_gst_stop(p.pipeline)
+	if p.st.mix != nil {
+		C.aux_mix_reset(p.st.mix, p.pipeline, C.GST_STATE_NULL)
+	} else {
+		C.aux_gst_stop(p.pipeline)
+	}
 	C.aux_gst_mix_mode(p.pipeline, p.st, nil)
 }
 
 // Seek seeks to the given position within the current stream.
 func (p *Player) Seek(pos time.Duration) {
 	p.mu.Lock()
-	if p.mix.Swap(nil) != nil {
-		C.aux_gst_cancel_mix(p.st)
+	if p.mix.Load() != nil {
+		p.staging.Lock()
+		p.retireMixLocked()
+		p.staging.Unlock()
 		C.aux_gst_state_set_next_uri(p.st, nil)
-		C.aux_gst_mix_mode(p.pipeline, p.st, nil)
+		C.aux_gst_seek_mode(p.st)
 		C.aux_gst_clear_bus(p.pipeline)
 	}
 	C.aux_gst_seek(p.pipeline, C.gint64(pos.Nanoseconds()))
@@ -1284,7 +1286,7 @@ func (p *Player) Destroy() {
 		p.wg.Wait()
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.mix.Load() != nil {
+		if p.st.mix != nil {
 			p.stopLocked()
 		}
 		C.aux_gst_destroy(p.pipeline)
@@ -1305,15 +1307,6 @@ func (p *Player) busLoop() {
 		case <-p.stop:
 			return
 		case <-tick.C:
-			if s := p.mix.Load(); s != nil {
-				p.mu.Lock()
-				if p.mix.Load() == s {
-					if ns := C.aux_gst_position(p.pipeline); ns >= 0 {
-						s.position.Store(int64(ns))
-					}
-				}
-				p.mu.Unlock()
-			}
 			p.drainBus()
 		}
 	}
@@ -1361,22 +1354,18 @@ func (p *Player) popLocked(session *mixSession) (bool, func()) {
 	}
 	switch C.GstMessageType(t) {
 	case C.GST_MESSAGE_APPLICATION:
-		if event.generation != 0 {
-			if session == nil || session.generation != uint64(event.generation) || C.aux_gst_mix_live(p.st, event.generation) == 0 {
+		if event.epoch != 0 {
+			if session == nil || session.epoch != uint64(event.epoch) || C.aux_mix_live(session.native) == 0 ||
+				!session.advance(uint64(event.serial), uint64(event.generation), uint64(event.child), AutoMixRole(event.role)) {
 				break
 			}
 			if value != "" {
 				if cb := p.onStreamStart; cb != nil {
 					return true, func() { cb(value) }
 				}
-				break
-			}
-			b := AutoMixBoundary{uint64(event.generation), AutoMixRole(event.role), int64(event.source), time.Duration(event.running)}
-			if (b.Role == AutoMixBridge && session.lastRole == 0) || (b.Role == AutoMixB && session.lastRole == AutoMixBridge) {
-				session.lastRole = b.Role
-				if cb := p.onBoundary; cb != nil {
-					return true, func() { cb(b) }
-				}
+			} else if cb := p.onBoundary; cb != nil {
+				b := AutoMixBoundary{uint64(event.generation), AutoMixRole(event.role), int64(event.source), time.Duration(event.running)}
+				return true, func() { cb(b) }
 			}
 		} else if session == nil {
 			p.committedURI = value
@@ -1390,8 +1379,14 @@ func (p *Player) popLocked(session *mixSession) (bool, func()) {
 			}
 		}
 	case C.GST_MESSAGE_EOS:
+		if session != nil {
+			C.aux_mix_cancel(session.native, 0)
+		}
 		return true, p.onEOS
 	case C.GST_MESSAGE_ERROR:
+		if session != nil {
+			C.aux_mix_cancel(session.native, 0)
+		}
 		if strings.Contains(value, "No suitable plugins found") || strings.Contains(value, "missing a plug-in") {
 			value = fmt.Sprintf("%s (%s)", value, aacDecoderHelp)
 		}
