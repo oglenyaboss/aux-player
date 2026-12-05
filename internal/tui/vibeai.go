@@ -239,11 +239,18 @@ func vibeAIConfig(cfg *config.Config) vibeai.Config {
 }
 
 func (m *Model) vibeAIAutoMixContext() vibeai.AutoMixContext {
+	return m.vibeAIAutoMixContextFor(nil)
+}
+
+func (m *Model) vibeAIAutoMixContextFor(track *provider.Track) vibeai.AutoMixContext {
 	if !m.cfg.AutoMixEnabled() || m.autoMixController() == nil {
 		return vibeai.AutoMixContext{}
 	}
+	if track == nil {
+		track = m.playerState.Track
+	}
 	id := ""
-	if track := m.playerState.Track; track != nil {
+	if track != nil {
 		if track.CatalogID != "" {
 			id = track.CatalogID
 		} else if !strings.HasPrefix(track.ID, "i.") {
@@ -267,6 +274,10 @@ func (m *Model) vibeAIAutoMixContext() vibeai.AutoMixContext {
 // goroutine forget that portion in the engine first; a fresh turn throws the
 // staged portion away altogether.
 func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
+	return m.vibeAITurnForTrack(text, fresh, refill, nil)
+}
+
+func (m *Model) vibeAITurnForTrack(text string, fresh, refill bool, track *provider.Track) tea.Cmd {
 	r := m.vibeAI
 	if r.cancel != nil {
 		r.cancel()
@@ -284,7 +295,7 @@ func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
 	r.savedSongs = nil
 	cfg := m.agentConfig()
 	cfg.LoadLibrary = m.vibeAILibrary()
-	autoMix := m.vibeAIAutoMixContext()
+	autoMix := m.vibeAIAutoMixContextFor(track)
 	if fresh {
 		r.tracks, r.portion = nil, 0
 		r.feed.reset()
@@ -858,9 +869,10 @@ func (m *Model) vibeAIStreamTick(s player.State) tea.Cmd {
 		return nil
 	}
 	r.streamForID = s.Track.ID
+	trigger := *s.Track
 	m.vibeAIP.m.cache.invalidate()
 	m.vibeAIP.m.NextGathering("")
-	return m.vibeAITurnCmd("", false, true)
+	return m.vibeAITurnForTrack("", false, true, &trigger)
 }
 
 const vibeAIPortion = 5

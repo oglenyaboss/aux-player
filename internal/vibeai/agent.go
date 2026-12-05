@@ -933,7 +933,7 @@ func (a *Agent) submitCandidates(ctx context.Context, tracks []trackArg) string 
 		song   Song
 		found  bool
 		reject string
-		near   string
+		near   nearestReason
 	}
 	subs := make([]sub, len(tracks))
 	lookup := make([]int, 0, len(tracks))
@@ -979,12 +979,14 @@ func (a *Agent) submitCandidates(ctx context.Context, tracks []trackArg) string 
 	rejected := make([]rejectedRow, 0)
 	for i, t := range tracks {
 		var v Verdict
+		modelReason := ""
 		if subs[i].reject != "" {
 			v = Verdict{Reason: subs[i].reject}
 		} else {
 			v = a.Session.Offer(subs[i].sug, subs[i].song, subs[i].found)
 			if !v.Accepted && !subs[i].found {
-				v.Reason = subs[i].near
+				v.Reason = subs[i].near.reason
+				modelReason = subs[i].near.modelReason
 			}
 		}
 		name := t.Artist + " — " + t.Title
@@ -1013,7 +1015,10 @@ func (a *Agent) submitCandidates(ctx context.Context, tracks []trackArg) string 
 			accepted = append(accepted, v.Song.Artist+" — "+v.Song.Title)
 			continue
 		}
-		rejected = append(rejected, rejectedRow{Track: name, Reason: v.Reason})
+		if modelReason == "" {
+			modelReason = v.Reason
+		}
+		rejected = append(rejected, rejectedRow{Track: name, Reason: modelReason})
 	}
 	out := struct {
 		Accepted []string      `json:"accepted"`

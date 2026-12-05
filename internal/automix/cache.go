@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 )
 
 const maxGridPoints = 4096
@@ -232,39 +231,88 @@ func featureShape(fa, fb json.RawMessage) (rate, framesA, framesB int, err error
 	return a.SampleRate, a.Frames, b.Frames, nil
 }
 
+// CachedMetaResult is one result of ReadCachedMetaBatch. OK is false for an
+// invalid ID, a cache miss, or an unreadable entry; results follow input order.
+type CachedMetaResult struct {
+	Meta TrackMeta
+	OK   bool
+}
+
 // ReadCachedMeta returns compact metadata for an exact catalog ID. It is read-only,
 // portable and ignores invalid, oversize, nonregular or stale-version entries.
 // Records with a usable BPM rank above those without, then head wins ties.
 func ReadCachedMeta(cacheDir, catalogID string) (TrackMeta, bool) {
-	if cacheDir == "" || catalogID == "" || len(catalogID) > maxCatalogString {
-		return TrackMeta{}, false
+	result := ReadCachedMetaBatch(cacheDir, []string{catalogID})[0]
+	return result.Meta, result.OK
+}
+
+// ReadCachedMetaBatch looks up exact catalog IDs with one directory read. It
+// shares the single-ID reader's validation and ranking; duplicate IDs agree.
+func ReadCachedMetaBatch(cacheDir string, ids []string) []CachedMetaResult {
+	results := make([]CachedMetaResult, len(ids))
+	if cacheDir == "" || len(ids) == 0 {
+		return results
+	}
+	unique := make([]string, 0, len(ids))
+	slot := make(map[string]int, len(ids))
+	first := make([]int, len(ids))
+	for i, id := range ids {
+		first[i] = -1
+		if id == "" || len(id) > maxCatalogString {
+			continue
+		}
+		if at, ok := slot[id]; ok {
+			first[i] = at
+			continue
+		}
+		first[i] = len(unique)
+		slot[id] = first[i]
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return results
+	}
+	byPrefix := make(map[string][]int, len(unique))
+	for i, id := range unique {
+		prefix := idPrefix(id)
+		byPrefix[prefix] = append(byPrefix[prefix], i)
 	}
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return TrackMeta{}, false
+		return results
 	}
-	var best *featureData
+	best := make([]*featureData, len(unique))
+	prefixLen := len(idPrefix(""))
 	for _, entry := range entries {
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasPrefix(entry.Name(), idPrefix(catalogID)) {
+		name := entry.Name()
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || len(name) < prefixLen {
 			continue
 		}
-		raw, err := readBoundedRegular(filepath.Join(cacheDir, entry.Name()), maxMetaBytes)
-		if err != nil {
-			continue
-		}
-		f, err := parseFeature(raw)
-		if err != nil || f.CatalogID != catalogID {
-			continue
-		}
-		if best == nil || preferMeta(f, *best) {
-			candidate := f
-			best = &candidate
+		for _, i := range byPrefix[name[:prefixLen]] {
+			raw, err := readBoundedRegular(filepath.Join(cacheDir, name), maxMetaBytes)
+			if err != nil {
+				break
+			}
+			f, err := parseFeature(raw)
+			if err != nil || f.CatalogID != unique[i] {
+				continue
+			}
+			if best[i] == nil || preferMeta(f, *best[i]) {
+				candidate := f
+				best[i] = &candidate
+			}
 		}
 	}
-	if best == nil {
-		return TrackMeta{}, false
+	for i, at := range first {
+		if at < 0 || best[at] == nil {
+			continue
+		}
+		results[i] = CachedMetaResult{
+			Meta: TrackMeta{BPM: usableBPM(best[at].BPM), Energy: best[at].EnergyDB},
+			OK:   true,
+		}
 	}
-	return TrackMeta{BPM: usableBPM(best.BPM), Energy: best.EnergyDB}, true
+	return results
 }
 
 func usableBPM(bpm float64) float64 {

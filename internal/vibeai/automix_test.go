@@ -144,18 +144,39 @@ func TestAutoMixCachedHintsBeforeSelection(t *testing.T) {
 }
 
 func TestAutoMixRepeatedMissAndHintPrecision(t *testing.T) {
-	lookup := newTrackMetaLookup(AutoMixContext{Enabled: true, CacheDir: t.TempDir()})
-	for range 2 {
-		if _, ok := lookup.get("missing"); ok {
-			t.Fatal("a cached miss must remain a miss on repeated lookup")
+	missDir := t.TempDir()
+	lookup := newTrackMetaLookup(AutoMixContext{Enabled: true, CacheDir: missDir})
+	if _, ok := lookup.get("miss"); ok {
+		t.Fatal("preexisting hit")
+	}
+	automixFixture(t, missDir, "miss", 123, -15)
+	if _, ok := lookup.get("miss"); ok {
+		t.Fatal("miss was read again after file appeared")
+	}
+	hitDir := t.TempDir()
+	automixFixture(t, hitDir, "hit", 125, -18)
+	hit := newTrackMetaLookup(AutoMixContext{Enabled: true, CacheDir: hitDir})
+	if m, ok := hit.get("hit"); !ok || m.BPM != 125 {
+		t.Fatalf("first hit = %+v, ok %v", m, ok)
+	}
+	files, err := filepath.Glob(filepath.Join(hitDir, "*.json"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("fixture files = %v, err %v", files, err)
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			t.Fatalf("remove %s: %v", f, err)
 		}
+	}
+	if m, ok := hit.get("hit"); !ok || m.BPM != 125 {
+		t.Fatalf("hit was read again after deletion: %+v, ok %v", m, ok)
 	}
 
 	cache := t.TempDir()
 	automixFixture(t, cache, "A", 125.55, -18.27)
-	hit := newTrackMetaLookup(AutoMixContext{Enabled: true, CacheDir: cache})
+	precise := newTrackMetaLookup(AutoMixContext{Enabled: true, CacheDir: cache})
 	for range 2 {
-		meta, ok := hit.get("A")
+		meta, ok := precise.get("A")
 		if !ok || meta.BPM != 125.55 {
 			t.Fatalf("repeated hit = %+v, ok %v", meta, ok)
 		}
@@ -169,6 +190,40 @@ func TestAutoMixRepeatedMissAndHintPrecision(t *testing.T) {
 	}
 	if user := capturedUserText(ch.got); !strings.Contains(user, "125.6 BPM") {
 		t.Fatalf("turn guidance = %q, want 125.6 BPM", user)
+	}
+}
+
+func TestAutoMixNearestRetryCarriesHints(t *testing.T) {
+	cache := t.TempDir()
+	automixFixture(t, cache, "101", 125, -18)
+	ch := &fakeChatter{resps: []llm.Response{
+		toolResp(call("p", "set_plan", `{"seeds":[],"exclusions":[]}`)),
+		toolResp(call("s", "submit_candidates", `{"tracks":[{"artist":"Ghost","title":"Wrong","why":"w"}]}`)),
+		toolResp(call("u", "submit_candidates", `{"tracks":[{"id":"101","why":"w"},{"artist":"B","title":"Two","why":"w"}]}`)),
+	}}
+	ui := &fakeUI{}
+	e := automixTestEngine(t, ch, ui)
+	e.agent.Backend.(*fakeBackend).searches["Ghost|Wrong"] = []Song{
+		{ID: "101", Artist: "Ghost", Title: "Right", Album: "LP", Year: "2022"},
+	}
+	portion, err := e.TurnWithAutoMix(t.Context(), "request", AutoMixContext{Enabled: true, CacheDir: cache})
+	if err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	if len(ch.got) < 3 {
+		t.Fatalf("model calls = %d, want 3", len(ch.got))
+	}
+	last := ch.got[len(ch.got)-1]
+	if len(last) == 0 || !strings.Contains(last[len(last)-1].Content, "125 BPM") ||
+		!strings.Contains(last[len(last)-1].Content, "-18 dBFS") {
+		t.Fatalf("nearest retry response = %+v, want cached hints", last)
+	}
+	if len(ui.picks) == 0 || ui.picks[0].Reason != "not in Apple Music; nearest by this artist: 101 · Ghost — Right (LP, 2022)" {
+		t.Fatalf("UI rejection = %+v, want unchanged plain text", ui.picks)
+	}
+	if len(portion.Tracks) == 0 || portion.Tracks[0].ID != "101" ||
+		portion.Tracks[0].BPM != 125 || portion.Tracks[0].Energy != -18 {
+		t.Fatalf("returned portion = %+v, want 101 with cached metadata", portion.Tracks)
 	}
 }
 
@@ -228,6 +283,7 @@ func TestAutoMixDisabledAndCacheMissMatchBaseline(t *testing.T) {
 func TestAutoMixToggleOnReusedEngineThenOff(t *testing.T) {
 	cache := t.TempDir()
 	automixFixture(t, cache, "A", 125, -18)
+	automixFixture(t, cache, "C", 125, -18)
 	ch := &fakeChatter{resps: append(automixResponses(
 		`{"tracks":[{"id":"A","why":"w"},{"id":"B","why":"w"}]}`),
 		toolResp(call("p2", "set_plan", `{"seeds":[],"exclusions":[]}`)),
