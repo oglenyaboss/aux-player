@@ -352,6 +352,18 @@ func (s *stageScreen) act(a stage.Action) {
 			s.host.discord(on)
 		}
 		s.refreshSettings()
+	case stage.AutoMixSet:
+		ctrl := s.host.autoMixController()
+		if ctrl == nil {
+			if s.st.SettingsOpen() {
+				s.refreshSettings()
+			}
+			break
+		}
+		s.host.cfg.SetAutoMixEnabled(a.On)
+		ctrl.SetAutoMixEnabled(a.On)
+		s.host.saveConfig()
+		s.refreshSettings()
 	case stage.AppleSignOut:
 		s.host.cfg.AppleUserToken = ""
 		s.host.saveConfig()

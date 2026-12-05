@@ -332,6 +332,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, waitForState(m.stateCh))
 		cmds = append(cmds, m.vibeAIFlushPending())
 		cmds = append(cmds, m.restoreAudioSettings()...)
+		if _, ok := msg.Player.(player.AutoMixController); ok && m.vibeAIP.m.st.SettingsOpen() {
+			m.vibeAIP.m.refreshSettings()
+		}
 
 	case InitErrMsg:
 		m.appendLog("[init error] " + msg.Err.Error())

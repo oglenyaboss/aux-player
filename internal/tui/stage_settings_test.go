@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/oglenyaboss/aux-player/internal/chatgpt"
 	"github.com/oglenyaboss/aux-player/internal/config"
+	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
 )
@@ -495,6 +497,228 @@ func TestSettingsStepError(t *testing.T) {
 	frame := ansi.Strip(s.Frame(100, 40))
 	if !strings.Contains(frame, "Last.fm did not answer in time") {
 		t.Fatalf("the settings overlay lacks the Last.fm error:\n%s", frame)
+	}
+}
+
+type mockAutoMixPlayer struct {
+	*mockPlayer
+	mu        sync.Mutex
+	supported bool
+	calls     []bool
+	armed     bool
+}
+
+func (m *mockAutoMixPlayer) AutoMixSupported() bool { return m.supported }
+
+func (m *mockAutoMixPlayer) SetAutoMixEnabled(on bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, on)
+	m.armed = on
+}
+
+func (m *mockAutoMixPlayer) snapshot() []bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]bool(nil), m.calls...)
+}
+
+func (m *mockAutoMixPlayer) transitionArmed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.armed
+}
+
+func TestSettingsAutoMixToggle(t *testing.T) {
+	isolatedHome(t)
+	cfg := testCfg()
+	cfg.VibeLang = "en"
+	p := &mockAutoMixPlayer{mockPlayer: newMockPlayer(), supported: true}
+	m := New(cfg, &mockProvider{}, p, Options{})
+	s := m.vibeAIP.m
+	s.st.OpenSettings(m.settingsInfo())
+	frame := ansi.Strip(s.Frame(100, 40))
+	if !strings.Contains(frame, "AutoMix") {
+		t.Fatalf("the settings overlay lacks the AutoMix row:\n%s", frame)
+	}
+
+	for range 9 {
+		s.st.Key("down", "")
+	}
+	s.st.Key("enter", "")
+	if saved := loadSaved(t); !saved.AutoMixEnabled() {
+		t.Fatal("automix is still off in the saved config")
+	}
+	if calls := p.snapshot(); !reflect.DeepEqual(calls, []bool{true}) {
+		t.Fatalf("setter calls = %v, want [true]", calls)
+	}
+
+	s.st.Key("enter", "")
+	if saved := loadSaved(t); saved.AutoMixEnabled() {
+		t.Fatal("automix is still on in the saved config")
+	}
+	if calls := p.snapshot(); !reflect.DeepEqual(calls, []bool{true, false}) {
+		t.Fatalf("setter calls = %v, want [true false]", calls)
+	}
+	if p.transitionArmed() {
+		t.Fatal("turning AutoMix off left a transition armed")
+	}
+}
+
+func TestSettingsAutoMixUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		withController bool
+		supported      bool
+		wantReason     bool
+	}{
+		{name: "no controller"},
+		{name: "worker not ready", withController: true, wantReason: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatedHome(t)
+			cfg := testCfg()
+			cfg.VibeLang = "en"
+			cfg.AutoMix = true
+			var plyr player.Player = newMockPlayer()
+			var ctrl *mockAutoMixPlayer
+			if tc.withController {
+				ctrl = &mockAutoMixPlayer{mockPlayer: newMockPlayer(), supported: tc.supported}
+				plyr = ctrl
+			}
+			m := New(cfg, &mockProvider{}, plyr, Options{})
+			info := m.settingsInfo()
+			if info.AutoMixCapable != tc.withController || info.AutoMixSupported || !info.AutoMix {
+				t.Fatalf("settings info = %+v, want capability=%v without readiness", info, tc.withController)
+			}
+			s := m.vibeAIP.m
+			s.st.OpenSettings(info)
+			frame := ansi.Strip(s.Frame(100, 40))
+			if got := strings.Contains(frame, "AutoMix"); got != tc.wantReason {
+				t.Fatalf("AutoMix rendered = %v, want %v:\n%s", got, tc.wantReason, frame)
+			}
+			if tc.wantReason && !strings.Contains(frame, "worker not ready") {
+				t.Fatalf("the settings overlay lacks the worker reason:\n%s", frame)
+			}
+			s.act(stage.AutoMixSet{On: false})
+			if cfg.AutoMix != true {
+				t.Fatal("the injected toggle changed the in-memory preference")
+			}
+			if _, err := os.Stat(savedConfigPath(t)); !os.IsNotExist(err) {
+				t.Fatalf("the injected toggle saved a config, stat error = %v", err)
+			}
+			if ctrl != nil && len(ctrl.snapshot()) != 0 {
+				t.Fatalf("setter calls = %v, want none", ctrl.snapshot())
+			}
+		})
+	}
+}
+
+func TestAutoMixToggleConcurrentProfileSave(t *testing.T) {
+	isolatedHome(t)
+	cfg := testCfg()
+	cfg.VibeLang = "en"
+	if err := cfg.Save(""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	p := &mockAutoMixPlayer{mockPlayer: newMockPlayer(), supported: true}
+	m := New(cfg, &mockProvider{}, p, Options{})
+	done := make(chan error, 1)
+	go func() {
+		for range 32 {
+			if err := cfg.Save(""); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := range 32 {
+		m.vibeAIP.m.act(stage.AutoMixSet{On: i%2 == 0})
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("concurrent Save: %v", err)
+	}
+}
+
+func TestSettingsAutoMixRejectedToggle(t *testing.T) {
+	isolatedHome(t)
+	cfg := testCfg()
+	cfg.VibeLang = "en"
+	cfg.AutoMix = true
+	if err := cfg.Save(""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	p := &mockAutoMixPlayer{mockPlayer: newMockPlayer(), supported: true}
+	m := New(cfg, &mockProvider{}, p, Options{})
+	s := m.vibeAIP.m
+	s.act(stage.Settings{})
+	for range 9 {
+		s.st.Key("down", "")
+	}
+	p.supported = false
+	s.st.Key("enter", "")
+
+	if saved := loadSaved(t); !saved.AutoMixEnabled() {
+		t.Fatal("the rejected toggle changed the saved preference")
+	}
+	if calls := p.snapshot(); len(calls) != 0 {
+		t.Fatalf("setter calls = %v, want none", calls)
+	}
+	frame := ansi.Strip(s.Frame(100, 40))
+	found := false
+	for line := range strings.SplitSeq(frame, "\n") {
+		if !strings.Contains(line, "AutoMix") {
+			continue
+		}
+		found = true
+		if !strings.Contains(line, "worker not ready") {
+			t.Fatalf("the rejected toggle left an actionable row: %s", strings.Join(strings.Fields(line), " "))
+		}
+	}
+	if !found {
+		t.Fatalf("the settings overlay lacks the AutoMix reason:\n%s", frame)
+	}
+}
+
+func TestSettingsAutoMixInjectedToggleStaysClosed(t *testing.T) {
+	isolatedHome(t)
+	m := New(testCfg(), &mockProvider{}, nil, Options{})
+	s := m.vibeAIP.m
+	s.act(stage.AutoMixSet{On: true})
+	if s.st.SettingsOpen() {
+		t.Fatal("an injected AutoMix toggle opened Settings")
+	}
+}
+
+func TestSettingsAutoMixEngineReadyRefresh(t *testing.T) {
+	isolatedHome(t)
+	for _, tc := range []struct {
+		name    string
+		capable bool
+	}{
+		{name: "no controller"},
+		{name: "capable player", capable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.VibeLang = "en"
+			m := New(cfg, nil, nil, Options{})
+			s := m.vibeAIP.m
+			s.act(stage.Settings{})
+			if !s.st.SettingsOpen() {
+				t.Fatal("setup failed: Settings is closed")
+			}
+			var plyr player.Player = newMockPlayer()
+			if tc.capable {
+				plyr = &mockAutoMixPlayer{mockPlayer: newMockPlayer(), supported: true}
+			}
+			m.Update(EngineReadyMsg{Player: plyr, Provider: &mockProvider{}})
+			got := strings.Contains(ansi.Strip(s.Frame(100, 40)), "AutoMix")
+			if got != tc.capable {
+				t.Fatalf("AutoMix rendered = %v, want %v", got, tc.capable)
+			}
+		})
 	}
 }
 

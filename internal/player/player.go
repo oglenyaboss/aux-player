@@ -103,6 +103,15 @@ type TrackQueuer interface {
 	AppendQueueTracks(tracks []provider.Track) error
 }
 
+// AutoMixController is the optional capability of a player whose backend can
+// run the AutoMix worker. AutoMixSupported reports backend capability together
+// with worker preflight. SetAutoMixEnabled is synchronous and race-safe: turning
+// AutoMix off disarms an uncommitted transition before it returns.
+type AutoMixController interface {
+	AutoMixSupported() bool
+	SetAutoMixEnabled(on bool)
+}
+
 // LogID returns id unchanged when it is an Apple Music identifier and an opaque
 // hash otherwise, so a debug line never carries a local path, a URL or free text.
 func LogID(id string) string {

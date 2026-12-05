@@ -7,20 +7,23 @@ import (
 
 // SettingsInfo is what the settings overlay shows: the active agent and the preferences.
 type SettingsInfo struct {
-	Provider    string // active provider id; "" when none
-	URL         string // active base URL (prefills the custom address)
-	Model       string
-	Effort      string          // "", "low", "medium", "high"
-	Keys        map[string]bool // provider ids with a stored key
-	Lang        string          // "ru" or "en"
-	Eggs        bool
-	Usage       string // ChatGPT subscription usage, e.g. "5h: 34% · week: 12%"; "" unknown
-	Apple       bool   // signed in to Apple Music
-	Lastfm      bool   // Last.fm connected
-	Discord     bool   // Discord Rich Presence on
-	MemoryCount int    // lines in the picker agent's memory
-	RatedCount  int    // liked and disliked tracks
-	Error       string // why the last settings action failed; "" none
+	Provider         string // active provider id; "" when none
+	URL              string // active base URL (prefills the custom address)
+	Model            string
+	Effort           string          // "", "low", "medium", "high"
+	Keys             map[string]bool // provider ids with a stored key
+	Lang             string          // "ru" or "en"
+	Eggs             bool
+	Usage            string // ChatGPT subscription usage, e.g. "5h: 34% · week: 12%"; "" unknown
+	Apple            bool   // signed in to Apple Music
+	Lastfm           bool   // Last.fm connected
+	Discord          bool   // Discord Rich Presence on
+	AutoMix          bool
+	AutoMixCapable   bool   // player implements AutoMixController; absent means no AutoMix UI at all
+	AutoMixSupported bool   // capable and its worker is ready
+	MemoryCount      int    // lines in the picker agent's memory
+	RatedCount       int    // liked and disliked tracks
+	Error            string // why the last settings action failed; "" none
 }
 
 type settingsUI struct {
@@ -47,6 +50,7 @@ const (
 	setRowApple
 	setRowLastfm
 	setRowDiscord
+	setRowAutoMix
 	setRowMemory
 	setRowRated
 )
@@ -198,6 +202,12 @@ func (m *Model) settingsAct() {
 	case setRowDiscord:
 		s.info.Discord = !s.info.Discord
 		m.send(DiscordSet{On: s.info.Discord})
+	case setRowAutoMix:
+		if !s.info.AutoMixSupported {
+			return
+		}
+		s.info.AutoMix = !s.info.AutoMix
+		m.send(AutoMixSet{On: s.info.AutoMix})
 	case setRowMemory:
 		s.mem = &memUI{loading: true}
 		m.send(LoadMemory{})
@@ -328,6 +338,17 @@ func (s *settingsUI) lines() []settingsLine {
 		discord = tr("вкл", "on")
 	}
 	out = append(out, settingsLine{row: setRowDiscord, label: "Discord", value: discord})
+	if s.info.AutoMixCapable {
+		if s.info.AutoMixSupported {
+			automix := tr("выкл", "off")
+			if s.info.AutoMix {
+				automix = tr("вкл", "on")
+			}
+			out = append(out, settingsLine{row: setRowAutoMix, label: tr("Автомикс", "AutoMix"), value: automix})
+		} else {
+			out = append(out, settingsLine{row: setInfoLine, label: tr("Автомикс", "AutoMix"), value: tr("воркер не готов", "worker not ready")})
+		}
+	}
 	out = append(out, settingsLine{row: setGapLine})
 	out = append(out, settingsLine{row: setHeadLine, label: tr("вкус", "taste")})
 	out = append(out, settingsLine{row: setRowMemory, label: tr("память", "memory"), value: strconv.Itoa(s.info.MemoryCount), arrow: true})
