@@ -57,6 +57,7 @@ type StreamServer struct {
 	mu         sync.RWMutex
 	streams    map[string]*trackStream
 	remainders map[string]remainderGrant
+	gates      automixGates
 	serverCert []byte
 	segs       *segCache
 
@@ -391,6 +392,14 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	streamID := parts[0]
 	filePart := parts[1]
+	if strings.HasSuffix(filePart, ".wav") {
+		if filePart != s.authToken+".wav" {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		s.serveAutomixBridge(w, r, streamID)
+		return
+	}
 	token := strings.TrimSuffix(filePart, ".aac")
 	if token != s.authToken {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -406,23 +415,39 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	query := r.URL.Query()
+	var gate *AutomixGate
+	if key := query.Get("automix_a"); key != "" {
+		var busy bool
+		gate, busy = s.gates.claim(r, key)
+		if busy {
+			http.Error(w, "Conflict", http.StatusConflict)
+			return
+		}
+		if gate != nil {
+			defer gate.endRequest()
+		}
+	}
+
 	// A prepared B remainder is the only query that may skip ADTS AUs.
 	startSeg := 0
 	skipAU := 0
 	skipRate := 0
-	if nonce := r.URL.Query().Get("automix_r"); nonce != "" {
-		grant, ok := s.automixRemainderFor(nonce, streamID)
+	if gate != nil && gate.from.uri != "" {
+		startSeg, skipAU, skipRate = gate.from.segment, gate.from.skipAU, gate.from.rate
+	} else if nonce := query.Get("automix_r"); nonce != "" && !query.Has("start_seg") && !query.Has("t") {
+		grant, ok := s.httpAutomixRemainder(nonce, streamID)
 		if !ok || grant.segment < 0 || grant.segment >= len(st.segments) ||
 			grant.skipAU < 0 || (grant.rate != 44100 && grant.rate != 48000) {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
 		startSeg, skipAU, skipRate = grant.segment, grant.skipAU, grant.rate
-	} else if qSeg := r.URL.Query().Get("start_seg"); qSeg != "" {
+	} else if qSeg := query.Get("start_seg"); qSeg != "" {
 		if val, err := strconv.Atoi(qSeg); err == nil && val >= 0 && val < len(st.segments) {
 			startSeg = val
 		}
-	} else if qTime := r.URL.Query().Get("t"); qTime != "" {
+	} else if qTime := query.Get("t"); qTime != "" {
 		if sec, err := strconv.ParseFloat(qTime, 64); err == nil && sec > 0 {
 			var acc float64
 			for i, seg := range st.segments {
@@ -438,6 +463,9 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "audio/aac")
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher, _ := w.(http.Flusher)
+	if gate != nil && flusher != nil {
+		flusher.Flush()
+	}
 
 	ctx := r.Context()
 	client := &http.Client{Timeout: 15 * time.Second}
@@ -454,6 +482,18 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			s.onFail(streamID, fmt.Errorf("stream %s: segment %d/%d: %s: %w", st.trackID, seg+1, len(st.segments), stage, err))
 		}
 		panic(http.ErrAbortHandler)
+	}
+	write := func(i int, data []byte) bool {
+		if _, err := w.Write(data); err != nil {
+			if ctx.Err() == nil && s.onLog != nil {
+				s.onLog(fmt.Sprintf("browserless stream: %s: segment %d/%d: write: %v", st.trackID, i+1, len(st.segments), err))
+			}
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
 	}
 
 	for i := startSeg; i < len(st.segments); i++ {
@@ -482,6 +522,19 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if gate != nil {
+			if frames := gate.segmentFrames(i, aacData); frames != nil {
+				skip := 0
+				if i == startSeg {
+					skip = skipAU
+				}
+				if !gate.writeSegment(ctx, i, skip, frames, aacData, write) {
+					return
+				}
+				continue
+			}
+			gate = nil
+		}
 		if i == startSeg && skipAU > 0 {
 			frames, err := parseAutomixADTS(aacData, skipRate)
 			if err != nil || skipAU >= len(frames) {
@@ -491,16 +544,8 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			aacData = aacData[frames[skipAU].start:]
 		}
 
-		// Write to HTTP client (GStreamer). A failed write means the client
-		// has gone, so there is nobody left to abort for; log it only.
-		if _, err := w.Write(aacData); err != nil {
-			if ctx.Err() == nil && s.onLog != nil {
-				s.onLog(fmt.Sprintf("browserless stream: %s: segment %d/%d: write: %v", st.trackID, i+1, len(st.segments), err))
-			}
+		if !write(i, aacData) {
 			return
-		}
-		if flusher != nil {
-			flusher.Flush()
 		}
 	}
 }
@@ -679,6 +724,7 @@ func fetchSegmentWithRetry(ctx context.Context, client *http.Client, segURL stri
 
 // Close terminates the local HTTP stream server.
 func (s *StreamServer) Close() error {
+	s.gates.close()
 	if s.server != nil {
 		return s.server.Close()
 	}

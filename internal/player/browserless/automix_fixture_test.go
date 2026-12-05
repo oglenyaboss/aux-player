@@ -83,6 +83,11 @@ func automixFixtureDecode(t *testing.T, adts []byte, rate int) []byte {
 
 func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindowFixture {
 	t.Helper()
+	return newAutomixFixtureOn(t, nil, rate, groups)
+}
+
+func newAutomixFixtureOn(t *testing.T, server *StreamServer, rate int, groups []int) *automixWindowFixture {
+	t.Helper()
 	if rate != 44100 && rate != 48000 {
 		t.Fatalf("unsupported fixture rate %d", rate)
 	}
@@ -133,12 +138,14 @@ func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindo
 	}))
 	t.Cleanup(f.upstream.Close)
 
-	server, err := NewStreamServer(nil, nil)
-	if err != nil {
-		t.Fatalf("NewStreamServer: %v", err)
+	if server == nil {
+		server, err = NewStreamServer(nil, nil)
+		if err != nil {
+			t.Fatalf("NewStreamServer: %v", err)
+		}
+		t.Cleanup(func() { _ = server.Close() })
+		server.decrypt = func(segData []byte, _ *trackStream) ([]byte, error) { return segData, nil }
 	}
-	t.Cleanup(func() { _ = server.Close() })
-	server.decrypt = func(segData []byte, _ *trackStream) ([]byte, error) { return segData, nil }
 
 	cfg := mp4.AudioConfig{ObjectType: 2, FreqIndex: 4, ChanConfig: 2}
 	if rate == 48000 {
@@ -150,6 +157,7 @@ func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindo
 	}
 	f.duration = time.Duration(totalSeconds * float64(time.Second))
 	f.streamID = fmt.Sprintf("window-%d-%d", rate, automixFixtureSeq.Add(1))
+	server.mu.Lock()
 	server.streams[f.streamID] = &trackStream{
 		trackID:   f.streamID,
 		baseURI:   f.upstream.URL + "/",
@@ -158,6 +166,7 @@ func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindo
 		createdAt: time.Now(),
 		audioCfg:  cfg,
 	}
+	server.mu.Unlock()
 	f.server = server
 	f.url = fmt.Sprintf("http://127.0.0.1:%d/stream/%s/%s.aac", server.port, f.streamID, server.authToken)
 	f.decoded = automixFixtureDecode(t, adts, rate)
