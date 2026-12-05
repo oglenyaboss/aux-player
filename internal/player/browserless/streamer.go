@@ -36,13 +36,23 @@ type trackStream struct {
 	keyURI    string
 	keyServer string
 	audioCfg  mp4.AudioConfig
+	nativeLC  *automixSource
 	baseURI   string
 	segments  []segmentRef
 	totalDur  time.Duration
 	createdAt time.Time
 
-	seg0Mu  sync.Mutex
-	seg0AAC []byte
+	seg0Once sync.Once
+	seg0Lock chan struct{}
+	seg0AAC  []byte
+}
+
+func (st *trackStream) setAudioConfig(init []byte, complete bool) {
+	st.audioCfg, _ = mp4.ParseAudioConfig(init)
+	st.nativeLC = nil
+	if complete && mp4.MatchesNativeAACLC(init, st.audioCfg) {
+		st.nativeLC = &automixSource{rate: automixRates[st.audioCfg.FreqIndex]}
+	}
 }
 
 // StreamServer manages local HTTP streaming for decrypted Apple Music tracks.
@@ -54,14 +64,16 @@ type StreamServer struct {
 	port      int
 	authToken string
 
-	mu         sync.RWMutex
-	streams    map[string]*trackStream
-	remainders map[string]remainderGrant
-	gates      automixGates
-	serverCert []byte
-	segs       *segCache
+	mu               sync.RWMutex
+	streams          map[string]*trackStream
+	remainders       map[string]remainderGrant
+	remainderMu      sync.Mutex
+	remainderReaders int
+	closed           bool
+	gates            automixGates
+	serverCert       []byte
+	segs             *segCache
 
-	// decrypt overrides decryptSegment in tests that stub out the CDM.
 	decrypt func(segData []byte, st *trackStream) ([]byte, error)
 
 	// onFail and onLog are set once, before the first stream is prepared.
@@ -177,7 +189,8 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 	// 4. Parse HLS playlist
 	lines := strings.Split(string(playlistBytes), "\n")
 	var keyURI string
-	var initURI string
+	var initURI, firstMap string
+	uncertainInit := false
 	var initOffset, initLength int64
 	var nextByteRangeEnd int64
 	var segments []segmentRef
@@ -192,6 +205,12 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 				}
 			}
 		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			if firstMap == "" {
+				firstMap = line
+				uncertainInit = len(segments) != 0
+			} else if line != firstMap {
+				uncertainInit = true
+			}
 			if _, rest, ok := strings.Cut(line, "URI=\""); ok {
 				if uri, _, ok := strings.Cut(rest, "\""); ok {
 					initURI = uri
@@ -200,14 +219,21 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 			if _, rest, ok := strings.Cut(line, "BYTERANGE=\""); ok {
 				if rangeStr, _, ok := strings.Cut(rest, "\""); ok {
 					if lStr, oStr, hasAt := strings.Cut(rangeStr, "@"); hasAt {
-						initLength, _ = strconv.ParseInt(strings.TrimSpace(lStr), 10, 64)
-						initOffset, _ = strconv.ParseInt(strings.TrimSpace(oStr), 10, 64)
+						var lerr, oerr error
+						initLength, lerr = strconv.ParseInt(strings.TrimSpace(lStr), 10, 64)
+						initOffset, oerr = strconv.ParseInt(strings.TrimSpace(oStr), 10, 64)
+						uncertainInit = uncertainInit || lerr != nil || oerr != nil
 					} else {
 						initLength, _ = strconv.ParseInt(strings.TrimSpace(rangeStr), 10, 64)
 						initOffset = 0
 					}
+					uncertainInit = uncertainInit || initLength <= 0 || initOffset < 0
 					nextByteRangeEnd = initOffset + initLength
+				} else {
+					uncertainInit = true
 				}
+			} else if strings.Contains(line, "BYTERANGE=") {
+				uncertainInit = true
 			}
 		case strings.HasPrefix(line, "#EXTINF:"):
 			val := strings.TrimPrefix(line, "#EXTINF:")
@@ -269,20 +295,10 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 	}
 
 	var initBytes []byte
+	var completeInit bool
 	if initURI != "" {
-		fullInitURL := baseURI + initURI
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fullInitURL, nil)
-		if initLength > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", initOffset, initOffset+initLength-1))
-		}
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-				initBytes, _ = io.ReadAll(resp.Body)
-			}
-			_ = resp.Body.Close()
-		}
+		initBytes, completeInit = readTrackInit(ctx, baseURI+initURI, initOffset, initLength)
 	}
-	audioCfg, _ := mp4.ParseAudioConfig(initBytes)
 
 	// Calculate total duration
 	var totalSeconds float64
@@ -297,12 +313,13 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 		kid:       kidBytes,
 		keyURI:    keyURI,
 		keyServer: info.HLSKeyServerURL,
-		audioCfg:  audioCfg,
 		baseURI:   baseURI,
 		segments:  segments,
 		totalDur:  totalDur,
 		createdAt: time.Now(),
 	}
+
+	st.setAudioConfig(initBytes, completeInit && !uncertainInit)
 
 	s.mu.Lock()
 	// Prune inactive/stale streams older than 2 hours
@@ -328,6 +345,45 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 
 	streamURL := fmt.Sprintf("http://127.0.0.1:%d/stream/%s/%s.aac", s.port, streamID, s.authToken)
 	return streamURL, totalDur, nil
+}
+
+func readTrackInit(ctx context.Context, uri string, offset, length int64) ([]byte, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, false
+	}
+	if length > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return nil, false
+	}
+	data, err := io.ReadAll(resp.Body)
+	return data, err == nil && exactSegmentRange(resp, offset, length) && (length == 0 || int64(len(data)) == length)
+}
+
+func exactSegmentRange(resp *http.Response, offset, length int64) bool {
+	if length == 0 {
+		return offset == 0 && resp.StatusCode == http.StatusOK
+	}
+	last := offset + length - 1
+	if length < 0 || offset < 0 || last < offset || resp.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	total, ok := strings.CutPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-%d/", offset, last))
+	if !ok {
+		return false
+	}
+	if total == "*" {
+		return true
+	}
+	size, err := strconv.ParseInt(total, 10, 64)
+	return err == nil && size > last
 }
 
 // streamIDFromURL returns the stream ID a PrepareTrack URL carries.
@@ -406,21 +462,14 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.RLock()
-	st, ok := s.streams[streamID]
-	s.mu.RUnlock()
-
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-
 	query := r.URL.Query()
+	seek := query.Has("start_seg") || query.Has("t")
 	var gate *AutomixGate
-	if key := query.Get("automix_a"); key != "" {
-		var busy bool
-		gate, busy = s.gates.claim(r, key)
-		if busy {
+	var grant remainderGrant
+	if key := query.Get("automix_a"); key != "" && !seek {
+		var ok bool
+		gate, grant, ok = s.gates.claim(r, key)
+		if !ok {
 			http.Error(w, "Conflict", http.StatusConflict)
 			return
 		}
@@ -429,20 +478,42 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// A prepared B remainder is the only query that may skip ADTS AUs.
-	startSeg := 0
-	skipAU := 0
-	skipRate := 0
-	if gate != nil && gate.from.uri != "" {
-		startSeg, skipAU, skipRate = gate.from.segment, gate.from.skipAU, gate.from.rate
-	} else if nonce := query.Get("automix_r"); nonce != "" && !query.Has("start_seg") && !query.Has("t") {
-		grant, ok := s.httpAutomixRemainder(nonce, streamID)
-		if !ok || grant.segment < 0 || grant.segment >= len(st.segments) ||
-			grant.skipAU < 0 || (grant.rate != 44100 && grant.rate != 48000) {
+	if nonce := query.Get("automix_r"); nonce != "" && !seek && grant.media == nil {
+		var ok bool
+		if grant, ok = s.httpAutomixRemainder(nonce, streamID); !ok {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		startSeg, skipAU, skipRate = grant.segment, grant.skipAU, grant.rate
+	}
+	var st *trackStream
+	if grant.media == nil {
+		s.mu.RLock()
+		st = s.streams[streamID]
+		s.mu.RUnlock()
+		if st == nil {
+			http.NotFound(w, r)
+			return
+		}
+	} else {
+		st = grant.media.track
+		s.remainderMu.Lock()
+		if s.closed || s.remainderReaders >= automixMaxRemainders {
+			s.remainderMu.Unlock()
+			http.Error(w, "Busy", http.StatusServiceUnavailable)
+			return
+		}
+		s.remainderReaders++
+		s.remainderMu.Unlock()
+		defer func() {
+			s.remainderMu.Lock()
+			s.remainderReaders--
+			s.remainderMu.Unlock()
+		}()
+	}
+
+	startSeg, skipAU := 0, 0
+	if grant.media != nil {
+		startSeg, skipAU = grant.segment, grant.skipAU
 	} else if qSeg := query.Get("start_seg"); qSeg != "" {
 		if val, err := strconv.Atoi(qSeg); err == nil && val >= 0 && val < len(st.segments) {
 			startSeg = val
@@ -503,22 +574,34 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
+		var reserved int64
+		if gate != nil {
+			var ok bool
+			if reserved, ok = gate.reserve(ctx, gate.manifest.bounds[i+1]); !ok {
+				return
+			}
+		}
+
 		var aacData []byte
-		if i == 0 {
+		if grant.media != nil && i-startSeg < len(grant.media.headADTS) {
+			aacData = grant.media.headADTS[i-startSeg]
+		} else {
 			var stage string
 			var err error
-			aacData, stage, err = s.getOrFetchSegment0(ctx, client, st)
+			limit := 0
+			if grant.media != nil {
+				limit = automixADTSLimit
+			}
+			aacData, stage, err = s.readSegment(ctx, client, st, i, limit)
 			if err != nil {
 				fail(i, stage, err)
 				return
 			}
-		} else {
-			var stage string
-			var err error
-			aacData, stage, err = s.fetchAndDecryptSegment(ctx, client, st, st.segments[i])
-			if err != nil {
-				fail(i, stage, err)
-				return
+			if grant.media != nil {
+				if err := grant.verifyTail(i, aacData); err != nil {
+					fail(i, "remainder", err)
+					return
+				}
 			}
 		}
 
@@ -528,7 +611,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 				if i == startSeg {
 					skip = skipAU
 				}
-				if !gate.writeSegment(ctx, i, skip, frames, aacData, write) {
+				if !gate.writeSegment(ctx, i, skip, reserved, frames, aacData, write) {
 					return
 				}
 				continue
@@ -536,7 +619,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			gate = nil
 		}
 		if i == startSeg && skipAU > 0 {
-			frames, err := parseAutomixADTS(aacData, skipRate)
+			frames, err := grant.media.manifest.segmentFrames(i, aacData, grant.rate)
 			if err != nil || skipAU >= len(frames) {
 				fail(i, "prepared AU skip", fmt.Errorf("AU %d outside segment", skipAU))
 				return
@@ -551,12 +634,42 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *StreamServer) getOrFetchSegment0(ctx context.Context, client *http.Client, st *trackStream) ([]byte, string, error) {
-	st.seg0Mu.Lock()
-	defer st.seg0Mu.Unlock()
-	if len(st.seg0AAC) > 0 {
-		return st.seg0AAC, "", nil
+	return s.readSegment(ctx, client, st, 0, 0)
+}
+
+func (s *StreamServer) readSegment(ctx context.Context, client *http.Client, st *trackStream, i int, limit int) ([]byte, string, error) {
+	if i < 0 || i >= len(st.segments) {
+		return nil, "fetch", errors.New("segment outside manifest")
 	}
-	aacData, stage, err := s.fetchAndDecryptSegment(ctx, client, st, st.segments[0])
+	seg := st.segments[i]
+	if i != 0 {
+		return s.fetchSegmentAudio(ctx, client, st, seg, limit)
+	}
+	st.seg0Once.Do(func() { st.seg0Lock = make(chan struct{}, 1) })
+	select {
+	case st.seg0Lock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, "fetch", ctx.Err()
+	}
+	cached := st.seg0AAC
+	if limit > 0 {
+		<-st.seg0Lock
+		if err := ctx.Err(); err != nil {
+			return nil, "fetch", err
+		}
+		if len(cached) > 0 && seg.length == 0 && seg.offset == 0 {
+			if len(cached) > limit {
+				return nil, "fetch", errAutomixSegmentBound
+			}
+			return cached, "", nil
+		}
+		return s.fetchSegmentAudio(ctx, client, st, seg, limit)
+	}
+	defer func() { <-st.seg0Lock }()
+	if len(cached) > 0 {
+		return cached, "", nil
+	}
+	aacData, stage, err := s.fetchAndDecryptSegment(ctx, client, st, seg)
 	if err != nil {
 		return nil, stage, err
 	}
@@ -565,6 +678,10 @@ func (s *StreamServer) getOrFetchSegment0(ctx context.Context, client *http.Clie
 }
 
 func (s *StreamServer) fetchAndDecryptSegment(ctx context.Context, client *http.Client, st *trackStream, seg segmentRef) ([]byte, string, error) {
+	return s.fetchSegmentAudio(ctx, client, st, seg, 0)
+}
+
+func (s *StreamServer) fetchSegmentAudio(ctx context.Context, client *http.Client, st *trackStream, seg segmentRef, limit int) ([]byte, string, error) {
 	segURL := seg.uri
 	if !strings.HasPrefix(segURL, "http://") && !strings.HasPrefix(segURL, "https://") {
 		segURL = st.baseURI + seg.uri
@@ -573,18 +690,22 @@ func (s *StreamServer) fetchAndDecryptSegment(ctx context.Context, client *http.
 	// Only the encrypted bytes that fetchSegmentWithRetry returns are
 	// cached; decryption always happens in memory.
 	key := segKey(st.kid, seg)
-	segData, fromCache := s.segs.get(key, seg.length)
+	cache := s.segs
+	if limit > 0 {
+		cache = nil
+	}
+	segData, fromCache := cache.get(key, seg.length)
 	if !fromCache {
 		var stage string
 		var err error
-		segData, stage, err = fetchSegmentWithRetry(ctx, client, segURL, seg.offset, seg.length)
+		segData, stage, err = downloadSegment(ctx, client, segURL, seg.offset, seg.length, limit)
 		if err != nil {
 			return nil, stage, err
 		}
-		s.segs.put(key, segData)
+		cache.put(key, segData)
 	}
 
-	aacData, err := s.decryptSeg(segData, st)
+	aacData, err := s.decryptSeg(segData, st, limit)
 	if errors.Is(err, cdm.ErrNoKey) {
 		// The license expires some time after it was acquired, so a track
 		// paused long enough, or prefetched long before it plays, needs a new
@@ -592,31 +713,42 @@ func (s *StreamServer) fetchAndDecryptSegment(ctx context.Context, client *http.
 		if err := s.acquireKey(ctx, st.keyServer, st.keyURI, st.kid, st.trackID); err != nil {
 			return nil, "relicense", err
 		}
-		aacData, err = s.decryptSeg(segData, st)
+		aacData, err = s.decryptSeg(segData, st, limit)
 	}
 	if err != nil && fromCache && !errors.Is(err, cdm.ErrNoKey) {
 		// Cached bytes that fail to decrypt may be corrupt: drop them, fetch
 		// fresh ciphertext once and try again.
-		s.segs.drop(key)
+		cache.drop(key)
 		fresh, stage, ferr := fetchSegmentWithRetry(ctx, client, segURL, seg.offset, seg.length)
 		if ferr != nil {
 			return nil, stage, ferr
 		}
 		segData = fresh
-		s.segs.put(key, segData)
-		aacData, err = s.decryptSeg(segData, st)
+		cache.put(key, segData)
+		aacData, err = s.decryptSeg(segData, st, limit)
 	}
 	if err != nil {
 		if !errors.Is(err, cdm.ErrNoKey) {
-			s.segs.drop(key)
+			cache.drop(key)
 		}
 		return nil, "decrypt", err
+	}
+	if limit > 0 {
+		if len(aacData) > limit {
+			return nil, "decrypt", errAutomixSegmentBound
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, "decrypt", err
+		}
 	}
 	return aacData, "", nil
 }
 
-func (s *StreamServer) decryptSegment(segData []byte, st *trackStream) ([]byte, error) {
-	return mp4.DecryptSegment(segData, st.kid, st.audioCfg, func(kid, iv, input []byte, subs []mp4.Subsample) ([]byte, error) {
+func (s *StreamServer) decryptSeg(segData []byte, st *trackStream, limit int) ([]byte, error) {
+	if s.decrypt != nil {
+		return s.decrypt(segData, st)
+	}
+	return mp4.DecryptSegmentBounded(segData, st.kid, st.audioCfg, limit, func(kid, iv, input []byte, subs []mp4.Subsample) ([]byte, error) {
 		cdmSubs := make([]cdm.Subsample, len(subs))
 		for si, sb := range subs {
 			cdmSubs[si] = cdm.Subsample{
@@ -626,13 +758,6 @@ func (s *StreamServer) decryptSegment(segData []byte, st *trackStream) ([]byte, 
 		}
 		return s.cdmEngine.DecryptSubsamples(kid, iv, input, cdmSubs)
 	})
-}
-
-func (s *StreamServer) decryptSeg(segData []byte, st *trackStream) ([]byte, error) {
-	if s.decrypt != nil {
-		return s.decrypt(segData, st)
-	}
-	return s.decryptSegment(segData, st)
 }
 
 // acquireKey loads a fresh Widevine license for kid into the CDM.
@@ -661,6 +786,15 @@ var segmentRetryBackoffs = []time.Duration{
 // fetchSegmentWithRetry downloads one HLS byte-range or segment URL, retrying
 // transient network/read errors and HTTP 429/5xx responses before giving up.
 func fetchSegmentWithRetry(ctx context.Context, client *http.Client, segURL string, offset, length int64) ([]byte, string, error) {
+	return downloadSegment(ctx, client, segURL, offset, length, 0)
+}
+
+var errAutomixSegmentBound = errors.New("automix: segment outside analysis bound")
+
+func downloadSegment(ctx context.Context, client *http.Client, segURL string, offset, length int64, limit int) ([]byte, string, error) {
+	if limit > 0 && (length < 0 || length > int64(limit) || offset < 0) {
+		return nil, "fetch", errAutomixSegmentBound
+	}
 	var lastStage string
 	var lastErr error
 
@@ -706,8 +840,26 @@ func fetchSegmentWithRetry(ctx context.Context, client *http.Client, segURL stri
 			continue
 		}
 
-		segData, err := io.ReadAll(resp.Body)
+		var reader io.Reader = resp.Body
+		if limit > 0 {
+			if !exactSegmentRange(resp, offset, length) {
+				_ = resp.Body.Close()
+				return nil, "fetch", errAutomixSegmentBound
+			}
+			if length > 0 {
+				limit = int(length)
+			}
+			if resp.ContentLength > int64(limit) {
+				_ = resp.Body.Close()
+				return nil, "fetch", errAutomixSegmentBound
+			}
+			reader = io.LimitReader(reader, int64(limit)+1)
+		}
+		segData, err := io.ReadAll(reader)
 		_ = resp.Body.Close()
+		if limit > 0 && (len(segData) > limit || (length > 0 && int64(len(segData)) != length && err == nil)) {
+			return nil, "read", errAutomixSegmentBound
+		}
 		if err != nil {
 			lastStage = "read"
 			lastErr = err
@@ -725,6 +877,12 @@ func fetchSegmentWithRetry(ctx context.Context, client *http.Client, segURL stri
 // Close terminates the local HTTP stream server.
 func (s *StreamServer) Close() error {
 	s.gates.close()
+	s.remainderMu.Lock()
+	s.closed = true
+	for nonce := range s.remainders {
+		s.dropRemainderLocked(nonce)
+	}
+	s.remainderMu.Unlock()
 	if s.server != nil {
 		return s.server.Close()
 	}

@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/oglenyaboss/aux-player/internal/player/browserless/mp4"
 )
 
 type automixWindowFixture struct {
@@ -36,6 +34,10 @@ type automixWindowFixture struct {
 }
 
 var automixFixtureSeq atomic.Int64
+
+func parseAutomixADTS(data []byte, rate int) ([]adtsFrame, error) {
+	return scanAutomixADTS(data, rate, 0)
+}
 
 func automixFixturePCM(frames, rate int, freq float64) []byte {
 	out := make([]byte, frames*4)
@@ -79,6 +81,22 @@ func automixFixtureDecode(t *testing.T, adts []byte, rate int) []byte {
 		t.Fatalf("decode fixture ADTS: %v", err)
 	}
 	return out
+}
+
+func fixtureAACInit(t *testing.T, rate int) []byte {
+	t.Helper()
+	hz := "44100"
+	if rate == 48000 {
+		hz = "48000"
+	}
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", hz,
+		"-ac", "2", "-i", "pipe:0", "-c:a", "aac", "-movflags", "empty_moov+frag_keyframe", "-f", "mp4", "pipe:1")
+	cmd.Stdin = bytes.NewReader(make([]byte, 4096))
+	init, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return init
 }
 
 func newAutomixWindowFixture(t *testing.T, rate int, groups []int) *automixWindowFixture {
@@ -152,25 +170,22 @@ func newAutomixToneFixture(t *testing.T, server *StreamServer, rate int, groups 
 		server.decrypt = func(segData []byte, _ *trackStream) ([]byte, error) { return segData, nil }
 	}
 
-	cfg := mp4.AudioConfig{ObjectType: 2, FreqIndex: 4, ChanConfig: 2}
-	if rate == 48000 {
-		cfg.FreqIndex = 3
-	}
 	var totalSeconds float64
 	for _, seg := range f.segments {
 		totalSeconds += seg.duration
 	}
 	f.duration = time.Duration(totalSeconds * float64(time.Second))
 	f.streamID = fmt.Sprintf("window-%d-%d", rate, automixFixtureSeq.Add(1))
-	server.mu.Lock()
-	server.streams[f.streamID] = &trackStream{
+	st := &trackStream{
 		trackID:   f.streamID,
 		baseURI:   f.upstream.URL + "/",
 		segments:  append([]segmentRef(nil), f.segments...),
 		totalDur:  f.duration,
 		createdAt: time.Now(),
-		audioCfg:  cfg,
 	}
+	st.setAudioConfig(fixtureAACInit(t, rate), true)
+	server.mu.Lock()
+	server.streams[f.streamID] = st
 	server.mu.Unlock()
 	f.server = server
 	f.url = fmt.Sprintf("http://127.0.0.1:%d/stream/%s/%s.aac", server.port, f.streamID, server.authToken)

@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	automixReadAhead = 2 * time.Second
-	automixChunkAUs  = 16
-	automixMaxGates  = 4
+	automixReadAhead    = 2 * time.Second
+	automixStartupBytes = 16 << 10
+	automixChunkAUs     = 16
+	automixMaxGates     = 4
 )
 
 type AutomixCommit struct {
@@ -42,7 +43,7 @@ type AutomixGate struct {
 	key        string
 	uri        string
 	generation uint64
-	from       Remainder
+	from       remainderGrant
 	manifest   automixManifest
 	rate       int
 	origin     int64
@@ -51,13 +52,15 @@ type AutomixGate struct {
 	ready      chan struct{}
 	done       chan struct{}
 
-	mu       sync.Mutex
-	owner    bool
-	readers  int
-	frontier int64
-	state    automixGateState
-	plan     AutomixCommit
-	wav      []byte
+	mu           sync.Mutex
+	owner        bool
+	readers      int
+	frontier     int64
+	state        automixGateState
+	plan         AutomixCommit
+	target       remainderGrant
+	startupBytes int
+	wav          []byte
 }
 
 type automixGates struct {
@@ -75,15 +78,25 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	if generation == 0 || clock == nil || stage == nil {
 		return nil, errors.New("automix: missing generation or sink")
 	}
-	st, err := s.automixStream(streamID)
+	var input remainderGrant
+	var st *trackStream
+	if from != (Remainder{}) {
+		var ok bool
+		if input, ok = s.validatedRemainder(from); !ok || from.streamID != streamID {
+			return nil, errors.New("automix: invalid source remainder")
+		}
+		st = input.media.track
+	} else {
+		var err error
+		st, err = s.automixStream(streamID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rate, err := st.nativeAutomixRate()
 	if err != nil {
 		return nil, err
 	}
-	cfg := st.audioCfg
-	if cfg.ObjectType != 2 || cfg.ChanConfig != 2 || (cfg.FreqIndex != 3 && cfg.FreqIndex != 4) {
-		return nil, errors.New("automix: unsupported source format")
-	}
-	rate := automixRates[cfg.FreqIndex]
 	manifest, err := automixManifestFor(st.segments, duration, rate)
 	if err != nil {
 		return nil, err
@@ -92,7 +105,7 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	origin := int64(automixEncoderTrim)
 	uri := s.automixURI(streamID, "aac") + "?"
 	if from != (Remainder{}) {
-		if from.streamID != streamID || from.rate != rate || from.totalSamples != manifest.totalSamples || !s.validAutomixRemainder(from) {
+		if from.rate != rate || from.totalSamples != manifest.totalSamples {
 			return nil, errors.New("automix: invalid source remainder")
 		}
 		firstAU = manifest.bounds[from.segment] + int64(from.skipAU)
@@ -104,7 +117,7 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	}
 	key := fmt.Sprintf("%d-%s", generation, rand.Text())
 	g := &AutomixGate{
-		server: s, key: key, uri: uri + "automix_a=" + key, generation: generation, from: from,
+		server: s, key: key, uri: uri + "automix_a=" + key, generation: generation, from: input,
 		manifest: manifest, rate: rate, frontier: firstAU, origin: origin, clock: clock, stage: stage,
 		ready: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -145,9 +158,10 @@ func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe strin
 		return false
 	default:
 	}
+	grant, valid := g.server.validatedRemainder(b)
 	if cutAU <= 0 || cutAU >= g.manifest.totalAU || cutAU*automixFramesPerAU <= g.origin ||
 		len(pcm) == 0 || len(pcm)%4 != 0 || len(pcm) > automixPCMLimit || recipe == "" || len(recipe) > 64 ||
-		b.rate != g.rate || !g.server.validAutomixRemainder(b) {
+		b.rate != g.rate || !valid {
 		return false
 	}
 	wav := automixWAV(pcm, g.rate)
@@ -166,7 +180,8 @@ func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe strin
 		g.finishLocked(false)
 		return false
 	}
-	g.plan, g.wav = plan, wav
+	grant.Remainder = b
+	g.plan, g.wav, g.target = plan, wav, grant
 	close(g.ready)
 	return true
 }
@@ -178,7 +193,7 @@ func (g *AutomixGate) finishLocked(staged bool) {
 	if staged {
 		g.state = automixStaged
 	} else {
-		g.state, g.plan, g.wav = automixOrdinary, AutomixCommit{}, nil
+		g.state, g.plan, g.wav, g.target = automixOrdinary, AutomixCommit{}, nil, remainderGrant{}
 	}
 	close(g.done)
 }
@@ -193,7 +208,7 @@ func (g *AutomixGate) retire() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.finishLocked(false)
-	g.wav = nil
+	g.wav, g.from, g.target = nil, remainderGrant{}, remainderGrant{}
 	return g.readers == 0
 }
 
@@ -225,21 +240,21 @@ func (gs *automixGates) get(key string) *AutomixGate {
 	return gs.byKey[key]
 }
 
-func (gs *automixGates) claim(r *http.Request, key string) (*AutomixGate, bool) {
+func (gs *automixGates) claim(r *http.Request, key string) (*AutomixGate, remainderGrant, bool) {
 	g := gs.get(key)
 	if g == nil || r.Method != http.MethodGet || r.Header.Get("Range") != "" || "http://"+r.Host+r.URL.RequestURI() != g.uri {
-		return nil, false
+		return nil, remainderGrant{}, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.owner {
-		return nil, true
+	if g.owner || g.state == automixStaged {
+		return nil, remainderGrant{}, false
 	}
-	if g.state != automixOpen {
-		return nil, false
+	if g.state == automixOrdinary {
+		return nil, g.from, true
 	}
 	g.owner = true
-	return g, false
+	return g, g.from, true
 }
 
 func (g *AutomixGate) endRequest() {
@@ -256,19 +271,18 @@ func (s *StreamServer) httpAutomixRemainder(nonce, streamID string) (remainderGr
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	b := g.plan.Remainder
-	if g.state != automixStaged || g.wav == nil || b.streamID != streamID {
+	if g.state != automixStaged || g.wav == nil || g.target.streamID != streamID {
 		return remainderGrant{}, false
 	}
-	return remainderGrant{streamID: streamID, segment: b.segment, skipAU: b.skipAU, rate: b.rate}, true
+	return g.target, true
 }
 
-func (s *StreamServer) validAutomixRemainder(r Remainder) bool {
+func (s *StreamServer) validatedRemainder(r Remainder) (remainderGrant, bool) {
 	if r.nonce == "" || r.uri != s.automixURI(r.streamID, "aac")+"?automix_r="+r.nonce {
-		return false
+		return remainderGrant{}, false
 	}
 	grant, ok := s.httpAutomixRemainder(r.nonce, r.streamID)
-	return ok && grant.segment == r.segment && grant.skipAU == r.skipAU && grant.rate == r.rate
+	return grant, ok && grant.Remainder == r
 }
 
 func (s *StreamServer) serveAutomixBridge(w http.ResponseWriter, r *http.Request, key string) {
@@ -307,14 +321,8 @@ func (g *AutomixGate) segmentFrames(segment int, data []byte) []adtsFrame {
 		return nil
 	default:
 	}
-	frames, err := parseAutomixADTS(data, g.rate)
-	if err == nil && int64(len(frames)) == g.manifest.bounds[segment+1]-g.manifest.bounds[segment] {
-		for _, f := range frames {
-			if data[f.start+1]&0x08 != 0 || data[f.start+6]&3 != 0 {
-				g.Disarm()
-				return nil
-			}
-		}
+	frames, err := g.manifest.segmentFrames(segment, data, g.rate)
+	if err == nil {
 		return frames
 	}
 	g.Disarm()
@@ -357,6 +365,10 @@ func (g *AutomixGate) tryReserve(ctx context.Context, segmentEnd int64, pos time
 		g.frontier = end
 		return end, nil, true
 	}
+	if g.startupBytes < automixStartupBytes {
+		g.finishLocked(false)
+		return segmentEnd, nil, true
+	}
 	return 0, published, true
 }
 
@@ -383,18 +395,22 @@ func (g *AutomixGate) reserve(ctx context.Context, segmentEnd int64) (int64, boo
 	return 0, false
 }
 
-func (g *AutomixGate) writeSegment(ctx context.Context, segment, skip int, frames []adtsFrame, data []byte, write func(int, []byte) bool) bool {
+func (g *AutomixGate) writeSegment(ctx context.Context, segment, skip int, end int64, frames []adtsFrame, data []byte, write func(int, []byte) bool) bool {
 	first := g.manifest.bounds[segment]
-	for i := skip; i < len(frames); {
-		end, ok := g.reserve(ctx, first+int64(len(frames)))
-		if !ok {
-			return false
-		}
+	for i := skip; ; {
 		next := int(end - first)
-		if !write(segment, data[frames[i].start:frames[next-1].end]) {
+		chunk := data[frames[i].start:frames[next-1].end]
+		if !write(segment, chunk) {
 			return false
 		}
+		g.startupBytes = min(automixStartupBytes, g.startupBytes+len(chunk))
 		i = next
+		if i == len(frames) {
+			return true
+		}
+		var ok bool
+		if end, ok = g.reserve(ctx, first+int64(len(frames))); !ok {
+			return false
+		}
 	}
-	return true
 }

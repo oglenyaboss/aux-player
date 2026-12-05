@@ -6,14 +6,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os/exec"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -25,6 +28,7 @@ const (
 	automixMaxPrerollAUs     = 8
 	automixADTSLimit         = 40 << 20
 	automixPCMLimit          = 14 << 20
+	automixMaxDecodedAUs     = automixPCMLimit / (automixFramesPerAU * 4)
 	automixRemainderTTL      = 5 * time.Minute
 	automixMaxRemainders     = 8
 )
@@ -35,6 +39,9 @@ var automixRates = [...]int{96000, 88200, 64000, 48000, 44100, 32000, 24000, 220
 // unexported and byte accessors return copies, so a caller cannot mutate audio
 // after the window has been handed to another owner.
 type Window struct {
+	sourceURI    string
+	source       *automixSource
+	headADTS     [][]byte
 	pcm          []byte
 	startSample  int64
 	totalSamples int64
@@ -81,12 +88,34 @@ func (r Remainder) TotalSamples() int64 { return r.totalSamples }
 func (r Remainder) Rate() int           { return r.rate }
 
 type remainderGrant struct {
-	streamID  string
-	segment   int
-	skipAU    int
-	rate      int
+	Remainder
+	media     *remainderMedia
 	createdAt time.Time
 	expiresAt time.Time
+	expiry    *time.Timer
+}
+
+type remainderMedia struct {
+	track    *trackStream
+	headADTS [][]byte
+	manifest automixManifest
+	mu       sync.Mutex
+	served   map[int][sha256.Size]byte
+}
+
+func (g remainderGrant) verifyTail(segment int, data []byte) error {
+	m := g.media
+	if _, err := m.manifest.segmentFrames(segment, data, g.rate); err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if prev, ok := m.served[segment]; ok && prev != sum {
+		return errors.New("automix: remainder segment changed")
+	}
+	m.served[segment] = sum
+	return nil
 }
 
 type adtsFrame struct {
@@ -94,13 +123,23 @@ type adtsFrame struct {
 	end   int
 }
 
-func parseAutomixADTS(data []byte, wantRate int) ([]adtsFrame, error) {
+func (m automixManifest) segmentFrames(segment int, data []byte, rate int) ([]adtsFrame, error) {
+	return scanAutomixADTS(data, rate, m.bounds[segment+1]-m.bounds[segment])
+}
+
+func scanAutomixADTS(data []byte, wantRate int, expected int64) ([]adtsFrame, error) {
 	if wantRate != 44100 && wantRate != 48000 {
 		return nil, errors.New("automix: unsupported rate")
 	}
+	if len(data) > automixADTSLimit {
+		return nil, errAutomixSegmentBound
+	}
 	var frames []adtsFrame
 	for off := 0; off < len(data); {
-		if len(data)-off < 7 || data[off] != 0xff || data[off+1]&0xf6 != 0xf0 {
+		if expected > 0 && int64(len(frames)) >= expected {
+			return nil, errors.New("automix: excess AUs in segment")
+		}
+		if len(data)-off < 7 || data[off] != 0xff || data[off+1]&0xfe != 0xf0 {
 			return nil, errors.New("automix: ADTS sync lost")
 		}
 		profile := int((data[off+2]>>6)&0x03) + 1
@@ -111,7 +150,7 @@ func parseAutomixADTS(data []byte, wantRate int) ([]adtsFrame, error) {
 			headerLen = 7
 		}
 		frameLen := int(data[off+3]&0x03)<<11 | int(data[off+4])<<3 | int(data[off+5]>>5)
-		if profile != 2 || chanCfg != 2 || freqIdx >= len(automixRates) ||
+		if data[off+6]&3 != 0 || profile != 2 || chanCfg != 2 || freqIdx >= len(automixRates) ||
 			automixRates[freqIdx] != wantRate {
 			return nil, errors.New("automix: unsupported ADTS format")
 		}
@@ -121,8 +160,8 @@ func parseAutomixADTS(data []byte, wantRate int) ([]adtsFrame, error) {
 		frames = append(frames, adtsFrame{start: off, end: off + frameLen})
 		off += frameLen
 	}
-	if len(frames) == 0 {
-		return nil, errors.New("automix: no ADTS frames")
+	if len(frames) == 0 || (expected > 0 && int64(len(frames)) != expected) {
+		return nil, errors.New("automix: missing ADTS frames")
 	}
 	return frames, nil
 }
@@ -160,7 +199,7 @@ func (b *boundedWriter) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func decodeAutomixADTS(ctx context.Context, adts []byte, rate int) ([]byte, error) {
+func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int) ([]byte, error) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return nil, errors.New("automix: decoder unavailable")
 	}
@@ -168,7 +207,11 @@ func decodeAutomixADTS(ctx context.Context, adts []byte, rate int) ([]byte, erro
 		"-hide_banner", "-loglevel", "error",
 		"-f", "aac", "-i", "pipe:0", "-acodec", "pcm_s16le",
 		"-ar", strconv.Itoa(rate), "-ac", "2", "-f", "s16le", "pipe:1")
-	cmd.Stdin = bytes.NewReader(adts)
+	inputs := make([]io.Reader, len(segments))
+	for i, data := range segments {
+		inputs[i] = bytes.NewReader(data)
+	}
+	cmd.Stdin = io.MultiReader(inputs...)
 	out := &boundedWriter{max: automixPCMLimit}
 	cmd.Stdout = out
 	stderr := &boundedWriter{max: 4096}
@@ -203,16 +246,16 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 	for i, seg := range segments {
 		exact := seg.duration * float64(rate) / automixFramesPerAU
 		aus := math.Round(exact)
-		if aus < 1 || math.Abs(exact-aus) > 0.001 {
+		if !(aus >= 1 && aus <= automixMaxDecodedAUs && math.Abs(exact-aus) <= 0.001) {
 			return automixManifest{}, errors.New("automix: ambiguous segment AU boundary")
 		}
 		manifest.bounds[i+1] = manifest.bounds[i] + int64(aus) //nolint:gosec // rounded, bounded AU count
 		seconds += seg.duration
 	}
 	catalogAU := duration.Seconds() * float64(rate) / automixFramesPerAU
-	tolerance := 0.4 * automixFramesPerAU / float64(rate)
-	if math.Abs(catalogAU-float64(manifest.bounds[len(segments)])) > tolerance ||
-		math.Abs(duration.Seconds()-seconds) > tolerance ||
+	const toleranceAU = 0.4
+	if math.Abs(catalogAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
+		math.Abs(duration.Seconds()-seconds) > toleranceAU*automixFramesPerAU/float64(rate) ||
 		math.Round(catalogAU) != float64(manifest.bounds[len(segments)]) {
 		return automixManifest{}, errors.New("automix: catalog duration disagrees with manifest AUs")
 	}
@@ -245,7 +288,7 @@ func automixSelectSpan(manifest automixManifest, from, to int64, preroll int) (a
 	}
 	firstNeededAU := (from + automixEncoderTrim) / automixFramesPerAU
 	lastNeededAU := (to + automixEncoderTrim - 1) / automixFramesPerAU
-	startAU := max(int64(0), firstNeededAU-int64(preroll))
+	startAU := max(int64(0), firstNeededAU-int64(max(preroll, automixDefaultPrerollAUs)))
 	first, err := automixSegmentForAU(manifest, startAU)
 	if err != nil {
 		return automixSpan{}, err
@@ -270,41 +313,42 @@ func (s *StreamServer) automixStream(streamID string) (*trackStream, error) {
 	return st, nil
 }
 
-func (s *StreamServer) automixFetch(ctx context.Context, st *trackStream, span automixSpan, rate int) ([]byte, []int, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+type automixSource struct {
+	rate int
+}
+
+func (st *trackStream) nativeAutomixRate() (int, error) {
+	if st.nativeLC == nil || len(st.segments) == 0 {
+		return 0, errors.New("automix: no verified AAC-LC stream")
 	}
-	s.mu.RLock()
-	segments := append([]segmentRef(nil), st.segments...)
-	s.mu.RUnlock()
+	return st.nativeLC.rate, nil
+}
+
+func (s *StreamServer) automixFetch(ctx context.Context, st *trackStream, span automixSpan, rate int, manifest automixManifest) ([][]byte, []int, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
-	var adts []byte
-	aus := make([]int, span.last-span.first+1)
-	for pos, idx := range automixSegmentRange(span) {
-		if idx < 0 || idx >= len(segments) {
-			return nil, nil, errors.New("automix: segment out of range")
-		}
-		var data []byte
-		var err error
-		if idx == 0 {
-			data, _, err = s.getOrFetchSegment0(ctx, client, st)
-		} else {
-			data, _, err = s.fetchAndDecryptSegment(ctx, client, st, segments[idx])
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		frames, err := parseAutomixADTS(data, rate)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(adts)+len(data) > automixADTSLimit {
-			return nil, nil, errors.New("automix: segment window too large")
-		}
-		aus[pos] = len(frames)
-		adts = append(adts, data...)
+	if manifest.bounds[span.last+1]-span.firstAU > automixMaxDecodedAUs {
+		return nil, nil, errAutomixSegmentBound
 	}
-	return adts, aus, nil
+	var segments [][]byte
+	var aus []int
+	remaining := automixADTSLimit
+	for idx := span.first; idx <= span.last; idx++ {
+		if remaining <= 0 {
+			return nil, nil, errAutomixSegmentBound
+		}
+		data, _, err := s.readSegment(ctx, client, st, idx, remaining)
+		if err != nil {
+			return nil, nil, err
+		}
+		frames, err := manifest.segmentFrames(idx, data, rate)
+		if err != nil {
+			return nil, nil, fmt.Errorf("automix: segment %d: %w", idx, err)
+		}
+		segments = append(segments, data)
+		aus = append(aus, len(frames))
+		remaining -= len(data)
+	}
+	return segments, aus, nil
 }
 
 func automixSegmentRange(span automixSpan) []int {
@@ -322,16 +366,18 @@ func (s *StreamServer) AutomixRate(ctx context.Context, streamID string) (int, e
 	if err != nil {
 		return 0, err
 	}
-	data, _, err := s.getOrFetchSegment0(ctx, &http.Client{Timeout: 15 * time.Second}, st)
+	rate, err := st.nativeAutomixRate()
 	if err != nil {
 		return 0, err
 	}
-	for _, rate := range []int{44100, 48000} {
-		if frames, err := parseAutomixADTS(data, rate); err == nil && len(frames) > 0 {
-			return rate, nil
-		}
+	manifest, err := automixManifestFor(st.segments, st.totalDur, rate)
+	if err != nil {
+		return 0, err
 	}
-	return 0, errors.New("automix: unsupported ADTS format")
+	if _, _, err := s.automixFetch(ctx, st, automixSpan{}, rate, manifest); err != nil {
+		return 0, err
+	}
+	return rate, ctx.Err()
 }
 
 // ExtractAutomixWindow fetches and decodes only the manifest segments that
@@ -345,10 +391,10 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 	if err != nil {
 		return Window{}, err
 	}
-	s.mu.RLock()
-	segments := append([]segmentRef(nil), st.segments...)
-	s.mu.RUnlock()
-	manifest, err := automixManifestFor(segments, duration, rate)
+	if native, err := st.nativeAutomixRate(); err != nil || native != rate {
+		return Window{}, errors.New("automix: unverified window format")
+	}
+	manifest, err := automixManifestFor(st.segments, duration, rate)
 	if err != nil {
 		return Window{}, err
 	}
@@ -356,19 +402,12 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 	if err != nil {
 		return Window{}, err
 	}
-	adts, aus, err := s.automixFetch(ctx, st, span, rate)
+	segments, aus, err := s.automixFetch(ctx, st, span, rate, manifest)
 	if err != nil {
 		return Window{}, err
 	}
-	var fetchedAU int64
-	for pos, idx := range automixSegmentRange(span) {
-		if int64(aus[pos]) != manifest.bounds[idx+1]-manifest.bounds[idx] {
-			return Window{}, fmt.Errorf("automix: segment %d AU count %d, want %d",
-				idx, aus[pos], manifest.bounds[idx+1]-manifest.bounds[idx])
-		}
-		fetchedAU += int64(aus[pos])
-	}
-	pcm, err := decodeAutomixADTS(ctx, adts, rate)
+	fetchedAU := manifest.bounds[span.last+1] - span.firstAU
+	pcm, err := decodeAutomixADTS(ctx, segments, rate)
 	if err != nil {
 		return Window{}, err
 	}
@@ -380,7 +419,12 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 	if begin < 0 || end > int64(len(pcm)) || end <= begin {
 		return Window{}, errors.New("automix: window outside decoded preroll")
 	}
+	if from != 0 {
+		segments = nil
+	}
 	return Window{
+		sourceURI: s.automixURI(streamID, "aac"), source: st.nativeLC,
+		headADTS:     segments,
 		pcm:          bytes.Clone(pcm[begin:end]),
 		startSample:  from,
 		totalSamples: manifest.totalSamples,
@@ -404,9 +448,10 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 	if err != nil {
 		return Remainder{}, err
 	}
-	s.mu.RLock()
-	segments := append([]segmentRef(nil), st.segments...)
-	s.mu.RUnlock()
+	if native, err := st.nativeAutomixRate(); err != nil || native != rate || head.source != st.nativeLC || head.sourceURI != s.automixURI(streamID, "aac") {
+		return Remainder{}, errors.New("automix: foreign or unverified B window")
+	}
+	segments := st.segments
 	manifest, err := automixManifestFor(segments, duration, rate)
 	if err != nil {
 		return Remainder{}, err
@@ -414,7 +459,7 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 	aus := head.AUs()
 	headSegments := head.Segments()
 	if head.StartSample() != 0 || head.FirstAU() != 0 || head.TotalSamples() != manifest.totalSamples ||
-		len(aus) == 0 || len(aus) != len(headSegments) {
+		len(aus) == 0 || len(aus) != len(headSegments) || len(aus) != len(head.headADTS) {
 		return Remainder{}, errors.New("automix: head window does not match the B manifest")
 	}
 	for i, n := range aus {
@@ -427,6 +472,7 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 	if resumeSample < 0 || resumeSample >= head.TotalSamples() || prerollAUs < 0 || prerollAUs > automixMaxPrerollAUs {
 		return Remainder{}, errors.New("automix: invalid B resume")
 	}
+	prerollAUs = max(prerollAUs, automixDefaultPrerollAUs)
 	physical := resumeSample + automixEncoderTrim
 	targetAU := physical / automixFramesPerAU
 	var headAU int64
@@ -450,22 +496,34 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 		return Remainder{}, err
 	}
 	nonce := hex.EncodeToString(nonceBytes)
+	r := Remainder{
+		uri:   s.automixURI(streamID, "aac") + "?automix_r=" + nonce,
+		nonce: nonce, streamID: streamID, segment: segment, skipAU: skipAU,
+		trimFrames: trim, prerollAUs: prerollAUs, resumeSample: resumeSample,
+		totalSamples: manifest.totalSamples, rate: rate,
+	}
 	now := time.Now()
 	grant := remainderGrant{
-		streamID:  streamID,
-		segment:   segment,
-		skipAU:    skipAU,
-		rate:      rate,
-		createdAt: now,
-		expiresAt: now.Add(automixRemainderTTL),
+		Remainder: r, createdAt: now, expiresAt: now.Add(automixRemainderTTL),
+		media: &remainderMedia{
+			track: st, headADTS: append([][]byte(nil), head.headADTS[segment:]...),
+			manifest: manifest, served: make(map[int][sha256.Size]byte),
+		},
 	}
-	s.mu.Lock()
+	s.remainderMu.Lock()
+	defer s.remainderMu.Unlock()
+	if s.closed {
+		return Remainder{}, errors.New("automix: stream server closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return Remainder{}, err
+	}
 	if s.remainders == nil {
 		s.remainders = make(map[string]remainderGrant, automixMaxRemainders)
 	}
 	for key, old := range s.remainders {
 		if now.After(old.expiresAt) {
-			delete(s.remainders, key)
+			s.dropRemainderLocked(key)
 		}
 	}
 	if len(s.remainders) >= automixMaxRemainders {
@@ -476,23 +534,11 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 				oldestKey, oldest = key, old.createdAt
 			}
 		}
-		delete(s.remainders, oldestKey)
+		s.dropRemainderLocked(oldestKey)
 	}
+	grant.expiry = time.AfterFunc(automixRemainderTTL, func() { s.RevokeAutomixRemainder(r) })
 	s.remainders[nonce] = grant
-	s.mu.Unlock()
-	return Remainder{
-		uri: fmt.Sprintf("http://127.0.0.1:%d/stream/%s/%s.aac?automix_r=%s",
-			s.port, streamID, s.authToken, nonce),
-		nonce:        nonce,
-		streamID:     streamID,
-		segment:      segment,
-		skipAU:       skipAU,
-		trimFrames:   trim,
-		prerollAUs:   prerollAUs,
-		resumeSample: resumeSample,
-		totalSamples: manifest.totalSamples,
-		rate:         rate,
-	}, nil
+	return r, nil
 }
 
 func automixHeadSegment(segments, aus []int, au int64) (int, int, error) {
@@ -510,19 +556,30 @@ func (s *StreamServer) automixRemainderFor(nonce, streamID string) (remainderGra
 	if nonce == "" {
 		return remainderGrant{}, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.remainderMu.Lock()
+	defer s.remainderMu.Unlock()
 	grant, ok := s.remainders[nonce]
-	if !ok || grant.streamID != streamID || !time.Now().Before(grant.expiresAt) {
-		delete(s.remainders, nonce)
+	if !ok || grant.streamID != streamID {
 		return remainderGrant{}, false
 	}
+	if !time.Now().Before(grant.expiresAt) {
+		s.dropRemainderLocked(nonce)
+		return remainderGrant{}, false
+	}
+	grant.expiry = nil
 	return grant, true
 }
 
 // RevokeAutomixRemainder invalidates a prepared B coordinate before it is used.
 func (s *StreamServer) RevokeAutomixRemainder(r Remainder) {
-	s.mu.Lock()
-	delete(s.remainders, r.nonce)
-	s.mu.Unlock()
+	s.remainderMu.Lock()
+	s.dropRemainderLocked(r.nonce)
+	s.remainderMu.Unlock()
+}
+
+func (s *StreamServer) dropRemainderLocked(nonce string) {
+	if g, ok := s.remainders[nonce]; ok {
+		g.expiry.Stop()
+		delete(s.remainders, nonce)
+	}
 }

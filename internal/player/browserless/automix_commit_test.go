@@ -176,9 +176,12 @@ func TestAutomixCommitLastSafeFrontier(t *testing.T) {
 				uri   string
 				start int
 			}{
-				{a.url, 0}, {g.URI(), 0}, {g.URI() + "&start_seg=0", 0}, {a.url + "?start_seg=1", 48}, {g.URI() + "&t=1.3", 48},
+				{a.url, 0}, {g.URI() + "&start_seg=0", 0}, {a.url + "?start_seg=1", 48}, {g.URI() + "&t=1.3", 48},
 			} {
 				assertCommitBody(t, fixtureGET(t, t.Context(), seek.uri), a.fullADTS[a.fullFrames[seek.start].start:])
+			}
+			if got := fixtureGET(t, t.Context(), g.URI()).StatusCode; got != http.StatusConflict {
+				t.Fatalf("same marked URI reopened with status %d", got)
 			}
 			if calls.Load() != 1 {
 				t.Fatal("reopen/seek staged the cut again")
@@ -467,7 +470,10 @@ func TestAutomixCommitGrantsBounded(t *testing.T) {
 		t.Fatal("accepted unbounded bridge")
 	}
 	gates[0].Release()
-	assertCommitBody(t, fixtureGET(t, t.Context(), gates[0].URI()), a.fullADTS)
+	if got := fixtureGET(t, t.Context(), gates[0].URI()).StatusCode; got != http.StatusConflict {
+		t.Fatalf("retired reader status = %d", got)
+	}
+	assertCommitBody(t, fixtureGET(t, t.Context(), a.url), a.fullADTS)
 	g := fixtureGate(t, a, Remainder{}, runningClock, stage)
 	b.server.RevokeAutomixRemainder(r)
 	if g.Publish(40, []byte{1, 2, 3, 4}, r, "revoked") {
