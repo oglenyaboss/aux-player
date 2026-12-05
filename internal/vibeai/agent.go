@@ -77,7 +77,8 @@ type Agent struct {
 	History       []Track
 	turns         int
 	Warmup        []answerRow
-	found         map[string]Song // catalog hits the agent has seen, by id, for submit by id
+	found         map[string]Song  // catalog hits the agent has seen, by id, for submit by id
+	metaLookup    *trackMetaLookup // scoped to one turn; nil disables cached hints
 }
 
 const askUserErr = "error: 1–2 questions; each with 2–4 options {artist, title, label}; default — the option number"
@@ -320,6 +321,12 @@ func systemPrompt(m *memory.Store, favorites []Song, lang string) string {
 }
 
 func (a *Agent) Turn(ctx context.Context, user string) ([]Entry, error) {
+	return a.turn(ctx, user, nil)
+}
+
+func (a *Agent) turn(ctx context.Context, user string, meta *trackMetaLookup) ([]Entry, error) {
+	a.metaLookup = meta
+	defer func() { a.metaLookup = nil }()
 	a.turns++
 	a.askedThisTurn = false
 	a.Note = ""
@@ -682,7 +689,7 @@ func (a *Agent) askUser(ctx context.Context, qs []askUserArg) string {
 			if a.UI != nil {
 				portion := a.Session.Portion()
 				a.UI.Picked(Pick{
-					Track:    toTrack(portion[len(portion)-1]),
+					Track:    a.withCachedTrackMeta(toTrack(portion[len(portion)-1])),
 					Name:     name,
 					Accepted: true,
 				})
@@ -990,14 +997,14 @@ func (a *Agent) submitCandidates(ctx context.Context, tracks []trackArg) string 
 			if v.Accepted {
 				portion := a.Session.Portion()
 				a.UI.Picked(Pick{
-					Track:    toTrack(portion[len(portion)-1]),
+					Track:    a.withCachedTrackMeta(toTrack(portion[len(portion)-1])),
 					Name:     v.Song.Artist + " — " + v.Song.Title,
 					Accepted: true,
 				})
 			} else if a.Session.Need() > 0 {
 				p := Pick{Name: name, Reason: v.Reason}
 				if v.Song.ID != "" {
-					p.Track = toTrack(Entry{Song: v.Song, Why: subs[i].sug.Why})
+					p.Track = a.withCachedTrackMeta(toTrack(Entry{Song: v.Song, Why: subs[i].sug.Why}))
 				}
 				a.UI.Picked(p)
 			}

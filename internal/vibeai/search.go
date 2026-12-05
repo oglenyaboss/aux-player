@@ -8,11 +8,75 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oglenyaboss/aux-player/internal/automix"
 )
 
 type searchQuery struct {
 	Artist string `json:"artist"`
 	Title  string `json:"title"`
+}
+
+type cachedMetaResult struct {
+	meta automix.TrackMeta
+	hit  bool
+}
+
+type trackMetaLookup struct {
+	dir     string
+	entries map[string]cachedMetaResult
+}
+
+func newTrackMetaLookup(am AutoMixContext) *trackMetaLookup {
+	if !am.Enabled || am.CacheDir == "" {
+		return nil
+	}
+	return &trackMetaLookup{dir: am.CacheDir, entries: make(map[string]cachedMetaResult)}
+}
+
+func (l *trackMetaLookup) get(id string) (automix.TrackMeta, bool) {
+	if l == nil || id == "" {
+		return automix.TrackMeta{}, false
+	}
+	if result, ok := l.entries[id]; ok {
+		return result.meta, result.hit
+	}
+	meta, hit := automix.ReadCachedMeta(l.dir, id)
+	l.entries[id] = cachedMetaResult{meta: meta, hit: hit}
+	return meta, hit
+}
+
+func (l *trackMetaLookup) peek(id string) (automix.TrackMeta, bool) {
+	if l == nil {
+		return automix.TrackMeta{}, false
+	}
+	result, ok := l.entries[id]
+	return result.meta, ok && result.hit
+}
+
+func (a *Agent) cachedTrackMeta(id string) (automix.TrackMeta, bool) {
+	return a.metaLookup.peek(id)
+}
+
+func (a *Agent) withCachedTrackMeta(t Track) Track {
+	if m, ok := a.cachedTrackMeta(t.ID); ok {
+		t.BPM, t.Energy = m.BPM, m.Energy
+	}
+	return t
+}
+
+func trackHint(m automix.TrackMeta) string {
+	var parts []string
+	if m.BPM > 0 {
+		parts = append(parts, "["+formatHintNumber(m.BPM)+" BPM]")
+	}
+	if m.Energy != 0 {
+		parts = append(parts, "["+formatHintNumber(m.Energy)+" dBFS]")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " · " + strings.Join(parts, " · ")
 }
 
 func (a *Agent) searchTracks(ctx context.Context, qs []searchQuery) string {
@@ -43,7 +107,11 @@ func (a *Agent) searchTracks(ctx context.Context, qs []searchQuery) string {
 				hits = hits[:5]
 			}
 			for _, s := range hits {
-				fmt.Fprintf(&b, "- %s · %s — %s · %s · %s · %s\n", s.ID, s.Artist, s.Title, s.Album, s.Year, a.Session.marks(s))
+				hint := ""
+				if meta, ok := a.metaLookup.get(s.ID); ok {
+					hint = trackHint(meta)
+				}
+				fmt.Fprintf(&b, "- %s · %s — %s · %s · %s · %s%s\n", s.ID, s.Artist, s.Title, s.Album, s.Year, a.Session.marks(s), hint)
 			}
 		}
 	}

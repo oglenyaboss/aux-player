@@ -238,6 +238,25 @@ func vibeAIConfig(cfg *config.Config) vibeai.Config {
 	}
 }
 
+func (m *Model) vibeAIAutoMixContext() vibeai.AutoMixContext {
+	if !m.cfg.AutoMixEnabled() || m.autoMixController() == nil {
+		return vibeai.AutoMixContext{}
+	}
+	id := ""
+	if track := m.playerState.Track; track != nil {
+		if track.CatalogID != "" {
+			id = track.CatalogID
+		} else if !strings.HasPrefix(track.ID, "i.") {
+			id = track.ID
+		}
+	}
+	return vibeai.AutoMixContext{
+		Enabled:          true,
+		CurrentCatalogID: id,
+		CacheDir:         m.cfg.ResolvedAutoMixCacheDir(),
+	}
+}
+
 // vibeAITurnCmd runs one agent turn. fresh closes the previous session and
 // starts a new one for a new request (and arms one-shot autoplay of the first
 // accepted candidate); text "" continues the flow; refill marks a stream
@@ -265,6 +284,7 @@ func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
 	r.savedSongs = nil
 	cfg := m.agentConfig()
 	cfg.LoadLibrary = m.vibeAILibrary()
+	autoMix := m.vibeAIAutoMixContext()
 	if fresh {
 		r.tracks, r.portion = nil, 0
 		r.feed.reset()
@@ -320,7 +340,7 @@ func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
 		for _, a := range answers {
 			r.engine.Answer(a.q, a.raw)
 		}
-		p, err := r.engine.Turn(ctx, text)
+		p, err := r.engine.TurnWithAutoMix(ctx, text, autoMix)
 		r.undelivered = err == nil && !fresh
 		return vibeAIDoneMsg{gen: gen, tracks: p.Tracks, note: p.Note, later: p.Later, playlist: p.Playlist, err: err, elapsed: time.Since(start), refill: refill}
 	}

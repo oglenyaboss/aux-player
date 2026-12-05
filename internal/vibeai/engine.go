@@ -38,6 +38,16 @@ type Track struct {
 	Released                                        string
 	DurationMs                                      int
 	Favorite                                        bool
+	BPM                                             float64 // cached tempo; zero means unknown
+	Energy                                          float64 // cached RMS level in dBFS; zero means unknown
+}
+
+// AutoMixContext is the immutable per-turn hint snapshot. The TUI builds it on
+// its owner thread so a reused engine never keeps a previous turn's opt-in.
+type AutoMixContext struct {
+	Enabled          bool
+	CurrentCatalogID string
+	CacheDir         string
 }
 
 type Portion struct {
@@ -198,6 +208,12 @@ func (e *Engine) ReloadSignals() error {
 }
 
 func (e *Engine) Turn(ctx context.Context, text string) (Portion, error) {
+	return e.TurnWithAutoMix(ctx, text, AutoMixContext{})
+}
+
+// TurnWithAutoMix runs one turn with cached transition hints scoped to it.
+func (e *Engine) TurnWithAutoMix(ctx context.Context, text string, am AutoMixContext) (Portion, error) {
+	meta := newTrackMetaLookup(am)
 	message := text
 	if e.query == "" {
 		e.query = text
@@ -236,6 +252,9 @@ func (e *Engine) Turn(ctx context.Context, text string) (Portion, error) {
 			e.replies = append(e.replies, reply{after: len(e.portions), text: text})
 		}
 	}
+	if guidance := automixTurnGuidance(am, meta); guidance != "" {
+		message += "\n\n" + guidance
+	}
 	e.turns++
 	history := make([]Track, 0)
 	for _, p := range e.portions {
@@ -243,7 +262,7 @@ func (e *Engine) Turn(ctx context.Context, text string) (Portion, error) {
 	}
 	e.agent.History = history
 	turnStart := time.Now()
-	entries, err := e.agent.Turn(ctx, message)
+	entries, err := e.agent.turn(ctx, message, meta)
 	turnSecs := time.Since(turnStart).Seconds()
 	e.spent.plus(e.agent.spent)
 	if err != nil {
@@ -270,6 +289,7 @@ func (e *Engine) Turn(ctx context.Context, text string) (Portion, error) {
 		e.log.f("%s — %s", en.Song.Artist, en.Song.Title)
 	}
 	tracks := toTracks(entries)
+	copyCachedTrackMeta(tracks, meta)
 	e.portions = append(e.portions, tracks)
 	if e.agent.Note != "" {
 		e.log.f("note: %s", e.agent.Note)
@@ -603,4 +623,15 @@ func toTracks(entries []Entry) []Track {
 		out = append(out, toTrack(en))
 	}
 	return out
+}
+
+func copyCachedTrackMeta(tracks []Track, meta *trackMetaLookup) {
+	if meta == nil {
+		return
+	}
+	for i := range tracks {
+		if m, ok := meta.peek(tracks[i].ID); ok {
+			tracks[i].BPM, tracks[i].Energy = m.BPM, m.Energy
+		}
+	}
 }
