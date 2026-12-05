@@ -1,6 +1,6 @@
 # AUX AutoMix Engine — Verified Prototype Spec & Implementation Blueprint
 
-Status: **Audio design & transition rules owner-approved** (`v2`–`v14b` listening iterations + two skeptic DSP audits). Ready for Phase 2: windowed CPU optimization and integration into `aux-player`.
+Status: **Audio design & transition rules owner-approved** (`v2`–`v14b` listening iterations + two skeptic DSP audits; handoff epic `#37`–`#42` audited by `sk-epic`). Ready for Phase 2: windowed CPU optimization and Linux `browserless` integration into `aux-player`.
 
 Base commit for all repo citations below: `f8521e3be3e39f066c06472f2886292ed268bb7c`.
 
@@ -54,24 +54,26 @@ Derived from 14 listening iterations on Leonid's real Apple Music hip-hop/trap/R
 
 ---
 
-## 3. Phase 2: Windowed CPU Optimization Target
+## 3. Phase 2: Windowed CPU Optimization, Privacy & Playback Contract
 
 In offline prototypes, full-track `allin1_infer` + `htdemucs` took ~2 min/track on CPU because Demucs separated the entire 3.5–7.5 minute song.
 
 For live `aux-player` playback, we NEVER need stems for the middle of the song:
-- **Windowed extraction:** Slice ONLY the **last 28 seconds of A** (`[dur_A - 28s, dur_A]`) and **first 28 seconds of B** (`[0, 28s]`).
-- **Windowed Demucs (`htdemucs`):** Separating 28s + 28s = 56s of audio on 2–3 CPU threads (`nice -n 19`) takes **~10–14 seconds total** — well inside the 2–4 minutes while track A is playing!
-- **Lightweight beat/downbeat/intro detection on the 28s windows:** Run beat tracking (`beat_this` / `allin1_infer` or lightweight onset/beat tracker) on the 28s windows (takes ~1–2s), plus disk cache in `~/.cache/aux/automix/<track_id>/` so replayed tracks are instant (`< 0.5s` render!).
-- **Hard deadline & graceful fallback:** If the background render isn't ready `20s` before A's end (e.g., user skips rapidly or short track), fall back silently to normal gapless `SetNextURI`.
+- **Windowed extraction:** Slice ONLY the **last 28 seconds of A** (`[dur_A - 28s, dur_A]`) and **first 28 seconds of B** (`[0, 28s]`), using a bounded manifest-driven segment extraction API independent of foreground playback.
+- **Measured arm64 CPU baseline & SLO (`sk-epic`):** On native Linux arm64 (M1 Max, `nice -n 19`, 2 PyTorch threads, local `htdemucs` `955717e8`), separating two 28s stereo 44.1 kHz windows took **38.09s** (`0.85s` init + `18.61s + 18.61s`) before beat tracking and bridge render. Wave 0 (`#38`) starts with a timed feasibility benchmark (comparing 16s vs 24s vs 28s windows and faster CPU paths) targeting a **`<= 45s` cold-cache SLO** (well inside a normal 2–4 min track) and **`< 0.5s` warm-metadata / cached-feature render**.
+- **Privacy & cache retention:** `internal/player/browserless/segcache.go:17` guarantees ciphertext-only disk caching for Apple audio. AutoMix therefore persists **only compact, versioned non-audio metadata** (BPM, beats/downbeats, energy, intro/outro markers JSON) under `~/.cache/aux/automix/` (or configured cache dir). Demucs stems and rendered bridges live strictly in private transient temp directories and are deleted on completion, cancel, and startup cleanup.
+- **Hard commit deadline & graceful fallback:** The playback commit deadline is independent of the benchmark SLO. `StreamServer` (`handleStream`) must enforce an **explicit commit point** before the HTTP sink reader passes `a_bridge_start` (with bounded read-ahead or an early prepared bounded URI, and an immutable plan/generation once committed). If no bridge is committed before that point (or worker fails/is unavailable), play unmodified track A + normal gapless `SetNextURI` for B with zero wait and zero audio glitch.
+- **Wire format, priming & unity joins:** Specify wire codec/profile and compensate the `2112`-frame AAC priming trim (`internal/player/gst/player.go:560–565`) at both joins. Bridge ends must match unprocessed A/B boundary gains (or carry explicit gain ramps) so resuming unscaled B never steps in loudness.
 
 ---
 
 ## 4. Verified `aux-player` Integration Seams (`f8521e3`)
 
-- **Player & prefetch seam:** `internal/player/browserless/player.go:42-49` (`preparedNext`), `:170-187` (`OnEOS` → `Next()`), `:269-288` (`nextCandidateLocked`), `:464-529` (`scheduleNextPrefetch` → `p.sink.SetNextURI`), `:644` (prefetch triggered right after play starts), `:708-776` (`Next()`).
-- **Decrypted loopback stream:** `internal/player/browserless/streamer.go:129-131` (`PrepareTrack`), `:326` (`http://127.0.0.1:%d/stream/%s/%s.aac`), `:360` (`handleStream`), `:501-585` (in-memory CDM segment decryption).
-- **Audio sinks:** Linux uses GStreamer `playbin3` with `about-to-finish` (`internal/player/gst/player.go:616,780-783,1027-1029`); macOS uses Core Audio and Windows uses Media Foundation (`internal/player/browserless/sink_e2e_test.go:24`, `sink_windows.cpp:7`). Implementing the splice in the loopback stream or via a pre-rendered bridge URI keeps Linux/macOS/Windows unified.
-- **TUI queue & `vibeai` bridge:** `internal/tui/model.go:49` (`queueTracks`), `internal/tui/vibeai.go:750-848` (`vibeAIHandoff`, `vibeAIStreamTick`, `vibeAIStreamAhead = 1`), `:912-1047` (`vibeAIPlay`, `vibeAIAppend`, `vibeAIProviderTracks`).
-- **Picker agent:** `internal/vibeai/engine.go:36-40` (`Track` struct — no BPM/key/energy yet, tracked in `#5`), `internal/vibeai/prompt.go:27` (playlist arc ordering), `internal/vibeai/agent.go:917` (`submitCandidates`).
-- **Config & Settings UI:** `internal/config/config.go:13-57,76,108-210` (`*bool` toggle pattern like `DiscordRPC` / `VibeEggs`), `internal/tui/settings.go:99`, `internal/tui/stage.go:349-362`.
+- **First shipped platform scope:** `cmd/root_linux.go:11` dispatches Linux to `browserless`; `cmd/root_chrome.go:14` dispatches macOS and Windows to Chrome/CDP, and `cmd/root.go:121` constructs a separate local-file player. Epic `#37` ships **Linux `browserless`** first and gates Settings, UI indicator, and `vibeai` hints on backend capability (leaving local/CDP/demo untouched).
+- **Player & prefetch seam:** `internal/player/browserless/player.go:42-49` (`preparedNext`), `:170-187` (`OnEOS` — note `:183` ignores EOS >5s early), `:248` (`pollPosition`), `:269-288` (`nextCandidateLocked`), `:289-341` (`handleStreamStart`), `:464-529` (`scheduleNextPrefetch` → `p.sink.SetNextURI`), `:644` (prefetch triggered right after play starts), `:708-776` (`Next()` consuming `nextPrep`), `:825-839` (`Seek`), `:1157-1169` (`Close`).
+- **Decrypted loopback stream:** `internal/player/browserless/streamer.go:129-131` (`PrepareTrack`), `:233-244,285-289` (manifest segment ranges/durations), `:326` (`http://127.0.0.1:%d/stream/%s/%s.aac`), `:353` (`start_seg`/`t` segment-granularity seek), `:360,447-483` (`handleStream` eager segment write loop), `:501-585` (in-memory CDM segment decryption), `mp4/decryptor.go:357-360` (per-AU ADTS emission).
+- **Audio sinks:** Linux uses GStreamer `playbin3` with `about-to-finish` and `start_seg=` URI classification for `2112`-frame AAC priming trim (`internal/player/gst/player.go:217-218,560-565,616,780-783,1027-1029`). Native Darwin/Windows sinks also consume `SetNextURI` and trim `2112` priming frames (`sink_darwin.cpp:601,669-687`, `sink_windows.cpp:42-45,309-332`), though macOS/Windows currently ship via Chrome/CDP (`cmd/root_chrome.go:14`).
+- **TUI queue & `vibeai` bridge:** `internal/tui/model.go:49` (`queueTracks`), `internal/tui/vibeai.go:302-323` (engine lifecycle), `:520,731-742` (`autoplayID` early start), `:750-848` (`vibeAIHandoff`, `vibeAIStreamTick`, `vibeAIStreamAhead = 1`), `:912-1047` (`vibeAIPlay`, `vibeAIAppend`, `vibeAIProviderTracks`).
+- **Picker agent:** `internal/vibeai/engine.go:36-40` (`Track` struct — no BPM/key/energy yet, tracked in `#5`), `internal/vibeai/search.go:46` (pre-selection candidate formatting), `internal/vibeai/prompt.go:27` (playlist arc ordering), `internal/vibeai/agent.go:917,1006` (`submitCandidates` / accepted names).
+- **Config & Settings UI:** `internal/config/config.go:13-57,76,108-210` (`*bool` toggle pattern like `DiscordRPC` / `VibeEggs`), `internal/stage/settings.go:181-200,302-330`, `internal/tui/stage.go:349-362` (`s.host.discord(on)` live toggle pattern), `internal/tui/stage_settings_test.go:428-452`.
 - **Note on CDM discovery:** `internal/player/browserless/cdm_finder.go:15-24` picks the newest `libwidevinecdm.so` by mtime; `AUX_CDM_PATH` overrides it.
