@@ -56,6 +56,7 @@ type StreamServer struct {
 
 	mu         sync.RWMutex
 	streams    map[string]*trackStream
+	remainders map[string]remainderGrant
 	serverCert []byte
 	segs       *segCache
 
@@ -95,12 +96,13 @@ func NewStreamServer(cdmEngine *cdm.CDM, licClient *license.Client) (*StreamServ
 
 	port := ln.Addr().(*net.TCPAddr).Port
 	s := &StreamServer{
-		cdmEngine: cdmEngine,
-		licClient: licClient,
-		listener:  ln,
-		port:      port,
-		authToken: authToken,
-		streams:   make(map[string]*trackStream),
+		cdmEngine:  cdmEngine,
+		licClient:  licClient,
+		listener:   ln,
+		port:       port,
+		authToken:  authToken,
+		streams:    make(map[string]*trackStream),
+		remainders: make(map[string]remainderGrant),
 	}
 
 	mux := http.NewServeMux()
@@ -404,9 +406,19 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Support start_seg parameter for instant seeking
+	// A prepared B remainder is the only query that may skip ADTS AUs.
 	startSeg := 0
-	if qSeg := r.URL.Query().Get("start_seg"); qSeg != "" {
+	skipAU := 0
+	skipRate := 0
+	if nonce := r.URL.Query().Get("automix_r"); nonce != "" {
+		grant, ok := s.automixRemainderFor(nonce, streamID)
+		if !ok || grant.segment < 0 || grant.segment >= len(st.segments) ||
+			grant.skipAU < 0 || (grant.rate != 44100 && grant.rate != 48000) {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		startSeg, skipAU, skipRate = grant.segment, grant.skipAU, grant.rate
+	} else if qSeg := r.URL.Query().Get("start_seg"); qSeg != "" {
 		if val, err := strconv.Atoi(qSeg); err == nil && val >= 0 && val < len(st.segments) {
 			startSeg = val
 		}
@@ -468,6 +480,15 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 				fail(i, stage, err)
 				return
 			}
+		}
+
+		if i == startSeg && skipAU > 0 {
+			frames, err := parseAutomixADTS(aacData, skipRate)
+			if err != nil || skipAU >= len(frames) {
+				fail(i, "prepared AU skip", fmt.Errorf("AU %d outside segment", skipAU))
+				return
+			}
+			aacData = aacData[frames[skipAU].start:]
 		}
 
 		// Write to HTTP client (GStreamer). A failed write means the client
