@@ -369,7 +369,7 @@ func readTrackInit(ctx context.Context, uri string, offset, length int64) ([]byt
 
 func exactSegmentRange(resp *http.Response, offset, length int64) bool {
 	if length == 0 {
-		return offset == 0 && resp.StatusCode == http.StatusOK
+		return offset == 0 && resp.StatusCode == http.StatusOK && len(resp.Header.Values("Content-Range")) == 0
 	}
 	last := offset + length - 1
 	if length < 0 || offset < 0 || last < offset || resp.StatusCode != http.StatusPartialContent {
@@ -655,23 +655,16 @@ func (s *StreamServer) readSegment(ctx context.Context, client *http.Client, st 
 	case <-ctx.Done():
 		return nil, "fetch", ctx.Err()
 	}
-	cached := st.seg0AAC
 	if limit > 0 {
 		<-st.seg0Lock
 		if err := ctx.Err(); err != nil {
 			return nil, "fetch", err
 		}
-		if len(cached) > 0 && seg.length == 0 && seg.offset == 0 {
-			if len(cached) > limit {
-				return nil, "fetch", errAutomixSegmentBound
-			}
-			return cached, "", nil
-		}
 		return s.fetchSegmentAudio(ctx, client, st, seg, limit)
 	}
 	defer func() { <-st.seg0Lock }()
-	if len(cached) > 0 {
-		return cached, "", nil
+	if len(st.seg0AAC) > 0 {
+		return st.seg0AAC, "", nil
 	}
 	aacData, stage, err := s.fetchAndDecryptSegment(ctx, client, st, seg)
 	if err != nil {

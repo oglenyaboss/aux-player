@@ -56,7 +56,7 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	}
 	defer p.streamer.RevokeAutomixRemainder(remainder)
 	child := p.registerTail(ctx, m, whole, remainder)
-	return child != nil && g.publish(cut, pcm, remainder, child.gate, result.Recipe)
+	return child != nil && g.publish(cut, pcm, remainder, child.gate, result.Recipe, tail)
 }
 
 func mixBridgePCM(r automix.TransitionResult) []byte {

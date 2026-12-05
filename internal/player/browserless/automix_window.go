@@ -15,7 +15,6 @@ import (
 	"math"
 	"net/http"
 	"os/exec"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -42,6 +41,7 @@ type Window struct {
 	sourceURI    string
 	source       *automixSource
 	headADTS     [][]byte
+	digests      segmentDigests
 	pcm          []byte
 	startSample  int64
 	totalSamples int64
@@ -100,7 +100,7 @@ type remainderMedia struct {
 	headADTS [][]byte
 	manifest automixManifest
 	mu       sync.Mutex
-	served   map[int][sha256.Size]byte
+	served   segmentDigests
 }
 
 func (g remainderGrant) verifyTail(segment int, data []byte) error {
@@ -111,11 +111,18 @@ func (g remainderGrant) verifyTail(segment int, data []byte) error {
 	sum := sha256.Sum256(data)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if prev, ok := m.served[segment]; ok && prev != sum {
+	if !m.served.matches(segment, sum) {
 		return errors.New("automix: remainder segment changed")
 	}
 	m.served[segment] = sum
 	return nil
+}
+
+type segmentDigests map[int][sha256.Size]byte
+
+func (d segmentDigests) matches(segment int, sum [sha256.Size]byte) bool {
+	expected, ok := d[segment]
+	return !ok || expected == sum
 }
 
 type adtsFrame struct {
@@ -199,20 +206,25 @@ func (b *boundedWriter) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int) ([]byte, error) {
+func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int, aus int64) ([]byte, error) {
+	if aus <= 0 || aus > automixMaxDecodedAUs {
+		return nil, errAutomixSegmentBound
+	}
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return nil, errors.New("automix: decoder unavailable")
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg", //nolint:gosec // fixed arguments and explicit decoder
-		"-hide_banner", "-loglevel", "error",
-		"-f", "aac", "-i", "pipe:0", "-acodec", "pcm_s16le",
-		"-ar", strconv.Itoa(rate), "-ac", "2", "-f", "s16le", "pipe:1")
+		"-hide_banner", "-loglevel", "error", "-xerror", "-reinit_filter", "0",
+		"-f", "aac", "-i", "pipe:0", "-acodec", "pcm_s16le", "-bitexact", "-f", "wav", "pipe:1")
 	inputs := make([]io.Reader, len(segments))
 	for i, data := range segments {
 		inputs[i] = bytes.NewReader(data)
 	}
 	cmd.Stdin = io.MultiReader(inputs...)
-	out := &boundedWriter{max: automixPCMLimit}
+	header := automixWAV(nil, rate)
+	binary.LittleEndian.PutUint32(header[4:], math.MaxUint32)
+	binary.LittleEndian.PutUint32(header[40:], math.MaxUint32)
+	out := &boundedWriter{max: len(header) + int(aus)*automixFramesPerAU*4}
 	cmd.Stdout = out
 	stderr := &boundedWriter{max: 4096}
 	cmd.Stderr = stderr
@@ -225,7 +237,14 @@ func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int) ([]byte
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return out.buf.Bytes(), nil
+	pcm, ok := bytes.CutPrefix(out.buf.Bytes(), header)
+	if !ok {
+		return nil, errors.New("automix: native decoded format mismatch")
+	}
+	if int64(len(pcm)) != aus*automixFramesPerAU*4 {
+		return nil, errors.New("automix: decoded frame count mismatch")
+	}
+	return pcm, nil
 }
 
 type automixManifest struct {
@@ -361,8 +380,6 @@ func automixSegmentRange(span automixSpan) []int {
 	return out
 }
 
-// AutomixRate validates the first segment's AAC profile, channels and rate
-// without decoding or retaining audio.
 func (s *StreamServer) AutomixRate(ctx context.Context, streamID string) (int, error) {
 	st, err := s.automixStream(streamID)
 	if err != nil {
@@ -376,7 +393,11 @@ func (s *StreamServer) AutomixRate(ctx context.Context, streamID string) (int, e
 	if err != nil {
 		return 0, err
 	}
-	if _, _, err := s.automixFetch(ctx, st, automixSpan{}, rate, manifest); err != nil {
+	segments, _, err := s.automixFetch(ctx, st, automixSpan{}, rate, manifest)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := decodeAutomixADTS(ctx, segments, rate, manifest.bounds[1]); err != nil {
 		return 0, err
 	}
 	return rate, ctx.Err()
@@ -409,17 +430,18 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 		return Window{}, err
 	}
 	fetchedAU := manifest.bounds[span.last+1] - span.firstAU
-	pcm, err := decodeAutomixADTS(ctx, segments, rate)
+	pcm, err := decodeAutomixADTS(ctx, segments, rate, fetchedAU)
 	if err != nil {
 		return Window{}, err
-	}
-	if int64(len(pcm)) != fetchedAU*automixFramesPerAU*4 {
-		return Window{}, errors.New("automix: decoded frame count mismatch")
 	}
 	begin := (from + automixEncoderTrim - span.firstAU*automixFramesPerAU) * 4
 	end := (to + automixEncoderTrim - span.firstAU*automixFramesPerAU) * 4
 	if begin < 0 || end > int64(len(pcm)) || end <= begin {
 		return Window{}, errors.New("automix: window outside decoded preroll")
+	}
+	digests := make(segmentDigests, len(segments))
+	for i, data := range segments {
+		digests[span.first+i] = sha256.Sum256(data)
 	}
 	if from != 0 {
 		segments = nil
@@ -427,6 +449,7 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 	return Window{
 		sourceURI: s.automixURI(streamID, "aac"), source: st.nativeLC,
 		headADTS:     segments,
+		digests:      digests,
 		pcm:          bytes.Clone(pcm[begin:end]),
 		startSample:  from,
 		totalSamples: manifest.totalSamples,
@@ -509,7 +532,7 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 		Remainder: r, createdAt: now, expiresAt: now.Add(automixRemainderTTL),
 		media: &remainderMedia{
 			track: st, headADTS: append([][]byte(nil), head.headADTS[segment:]...),
-			manifest: manifest, served: make(map[int][sha256.Size]byte),
+			manifest: manifest, served: make(segmentDigests),
 		},
 	}
 	s.remainderMu.Lock()

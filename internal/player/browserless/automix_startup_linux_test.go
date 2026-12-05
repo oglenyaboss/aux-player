@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,6 +153,137 @@ func TestAutomixClockedHealthyBootstrapCommits(t *testing.T) {
 	if w.Generation != 41 || w.Role != gst.AutoMixBridge || w.SourceFrame != cut*1024-automixEncoderTrim || tail.Generation != 41 || tail.Role != gst.AutoMixB || tail.SourceFrame != 3072 {
 		t.Fatalf("boundaries: %+v then %+v", w, tail)
 	}
+}
+
+func TestAutomixEstablishedLowByteRun(t *testing.T) {
+	const rate, first, until, total = 44100, 110, 340, 400
+	a := newAutomixWindowFixture(t, rate, []int{90, 90, 90, 90, 40})
+	pcm := automixFixturePCM((total-1)*1024, rate, 330)
+	clear(pcm[first*1024*4 : until*1024*4])
+	wire := automixFixtureEncode(t, pcm, rate)
+	frames, err := parseAutomixADTS(wire, rate)
+	if err != nil || len(frames) != total {
+		t.Fatalf("tone/silence/tone: %d AUs, %v", len(frames), err)
+	}
+	for i := range a.adts {
+		a.adts[i] = wire[frames[i*90].start:frames[min(total, (i+1)*90)-1].end]
+	}
+	t.Run("4096-byte reads", func(t *testing.T) {
+		t.Setenv("AUX_NULL_AUDIO", "1")
+		p, err := gst.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		eos := make(chan struct{}, 1)
+		fail := make(chan error, 1)
+		p.OnEOS(func() { eos <- struct{}{} })
+		p.OnError(func(e error) { fail <- e })
+		var lastClock atomic.Int64
+		clock := func(gen uint64) (time.Duration, bool) {
+			pos, live := p.AutoMixReadAhead(gen)
+			lastClock.Store(int64(pos))
+			return pos, live
+		}
+		g := fixtureGate(t, a, Remainder{}, clock, func(AutomixCommit) bool { return false })
+		delivered := make(chan []byte, 1)
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, g.URI(), nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			w.Header().Set("Content-Type", "audio/aac")
+			w.WriteHeader(resp.StatusCode)
+			f := w.(http.Flusher)
+			f.Flush()
+			block := make([]byte, 4096)
+			var body bytes.Buffer
+			for {
+				n, err := io.ReadFull(resp.Body, block)
+				if n != 0 {
+					if _, werr := w.Write(block[:n]); werr != nil {
+						return
+					}
+					f.Flush()
+					body.Write(block[:n])
+				}
+				if err != nil {
+					delivered <- body.Bytes()
+					return
+				}
+			}
+		}))
+		defer relay.Close()
+		defer p.Destroy()
+		defer g.Disarm()
+		if !p.PlayAutoMixA(relay.URL+"/blocks.aac", 41) {
+			t.Fatal("could not open block-reading relay")
+		}
+		want := time.Second * (total*1024 - automixEncoderTrim) / rate
+		select {
+		case err := <-fail:
+			t.Fatal(err)
+		case <-time.After(want + 3*time.Second):
+			t.Fatalf("4096-byte reader stuck at %s", p.Position())
+		case <-eos:
+		}
+		if pos := time.Duration(lastClock.Load()); pos < 500*time.Millisecond {
+			t.Fatalf("reader already disarmed at bootstrap: clock %s", pos)
+		}
+		if pos := p.Position(); pos < want-time.Second/rate || pos > want+time.Second/rate || !bytes.Equal(awaitCommit(t, delivered), wire) {
+			t.Fatalf("block reader did not deliver the full original A through EOS at %s: %s", want, pos)
+		}
+	})
+	t.Run("paused in the quiet passage", func(t *testing.T) {
+		b := newAutomixFixtureOn(t, a.server, rate, []int{61})
+		r := fixtureRemainder(t, b, 3072)
+		var paused, received atomic.Bool
+		var pos atomic.Int64
+		var polls atomic.Int32
+		held := make(chan struct{})
+		clock := func(uint64) (time.Duration, bool) {
+			if received.Load() && polls.Add(1) == 4 {
+				close(held)
+			}
+			return time.Duration(pos.Load()), true
+		}
+		g, err := a.server.ArmAutomix(a.streamID, 42, a.duration, Remainder{}, clock, func(AutomixCommit) bool { return true }, paused.Load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.Release()
+		resp := fixtureGET(t, t.Context(), g.URI())
+		read := func(lo, hi int) {
+			t.Helper()
+			want := wire[frames[lo].start:frames[hi].start]
+			got := make([]byte, len(want))
+			if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("paused AUs [%d,%d): %v", lo, hi, err)
+			}
+		}
+		const initialEnd = (2*rate + automixEncoderTrim) / 1024
+		read(0, initialEnd)
+		paused.Store(true)
+		const pauseAt = 2500 * time.Millisecond
+		pos.Store(int64(pauseAt))
+		cut := (int((pauseAt+automixReadAhead)*rate/time.Second) + automixEncoderTrim) / 1024
+		read(initialEnd, cut)
+		received.Store(true)
+		awaitCommit(t, held)
+		if !g.Publish(int64(cut), make([]byte, 4), r, "paused") {
+			t.Fatal("pause advanced the last safe frontier through the quiet passage")
+		}
+		assertCommitBody(t, resp, nil)
+		if _, ok := g.Committed(); !ok {
+			t.Fatal("lost the paused edge")
+		}
+	})
 }
 
 type startupWriter struct {

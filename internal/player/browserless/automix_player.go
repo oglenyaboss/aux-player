@@ -246,7 +246,11 @@ func (p *Player) canArmMixLocked() bool {
 func (p *Player) armMixLocked(prep *preparedNext, from Remainder) *mixInput {
 	m := &p.mix
 	m.generation++
-	g, err := p.streamer.ArmAutomix(streamIDFromURL(prep.streamURL), m.generation, prep.duration, from, m.sink.AutoMixReadAhead, m.sink.stageMix)
+	g, err := p.streamer.ArmAutomix(streamIDFromURL(prep.streamURL), m.generation, prep.duration, from, m.sink.AutoMixReadAhead, m.sink.stageMix, func() bool {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		return !p.state.Playing
+	})
 	if err != nil {
 		return nil
 	}
