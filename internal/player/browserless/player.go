@@ -139,6 +139,7 @@ func New(cfg *config.Config, prov *apple.AppleProvider, debug io.Writer, progres
 	if err != nil {
 		return nil, fmt.Errorf("browserless init cdm: %w", err)
 	}
+	logCDMInterface(debug, cdmEngine.InterfaceVersion())
 
 	licClient := license.NewClient(cfg)
 	streamer, err := NewStreamServer(cdmEngine, licClient)
@@ -274,6 +275,13 @@ func (p *Player) startPlayback(engine mixEngine) {
 }
 
 var loopbackPath = regexp.MustCompile(`(?:http://(?:127\.0\.0\.1|localhost):[0-9]+)?/stream/[^\s"\x27]+`)
+
+func logCDMInterface(w io.Writer, version int) {
+	if w == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s  [cdm] interface=%d\n", time.Now().Format("2006-01-02 15:04:05.000"), version)
+}
 
 func (p *Player) safeStreamLog(line string) string {
 	line = loopbackPath.ReplaceAllString(line, "[loopback stream]")

@@ -37,6 +37,17 @@ func New(libraryPath string) (*CDM, error) {
 	return &CDM{ctx: ctx}, nil
 }
 
+// InterfaceVersion reports the CDM interface selected at creation.
+func (c *CDM) InterfaceVersion() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.ctx == nil {
+		return 0
+	}
+	return int(C.cdm_context_interface_version(c.ctx))
+}
+
 // SetServerCertificate sets the Widevine server certificate obtained from Apple.
 func (c *CDM) SetServerCertificate(cert []byte) error {
 	c.mu.Lock()
