@@ -385,16 +385,24 @@ func TestAutoMixExact(t *testing.T) {
 			r.SetNextURI("")
 			r.SetNextURI(url + "/c")
 			if rate == 44100 {
-				releasePCM := r.holdRecordedPCM()
+				lastA := r.holdRecordedStream(3, prefixFrames-primingFrames)
 				gate.release()
+				deadline := time.Now().Add(2 * time.Second)
+				for !lastA.blocked() && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !lastA.blocked() {
+					lastA.release()
+					t.Fatal("last A buffer never entered the filter output gate")
+				}
 				select {
 				case <-fetchedB:
-					releasePCM()
-				case <-time.After(2 * time.Second):
-					releasePCM()
+					r.Pause()
+				case <-time.After(time.Until(deadline)):
+					lastA.release()
 					t.Fatal("B was not fetched with A still in the filter")
 				}
-				r.Pause()
+				lastA.release()
 			}
 			gate.release()
 			if rate == 44100 {
