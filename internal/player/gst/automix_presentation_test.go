@@ -211,7 +211,7 @@ func TestAutoMixInFlightMarker(t *testing.T) {
 				r := newRun(t)
 				b := encodedTone(t, 48000, 18, 770)
 				mux.HandleFunc("/b", body("audio/aac", b.wire[b.offsets[1]:]))
-				barrier := r.holdRecordedStream(3)
+				barrier := r.holdRecordedStream(3, 0)
 				release := sync.OnceFunc(barrier.release)
 				defer release()
 				marks := make(chan AutoMixBoundary, 3)

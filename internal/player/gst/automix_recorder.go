@@ -119,20 +119,23 @@ static void close_recording(gpointer data) {
     g_free(r);
 }
 
-typedef struct { SinkRecorder *recorder; guint stream; } HoldPCM;
+typedef struct { SinkRecorder *recorder; guint stream; guint64 end_frame; } HoldPCM;
 
 static GstPadProbeReturn hold_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     HoldPCM *g = data;
-    return !g->stream || g->recorder->filter_stream == g->stream ? GST_PAD_PROBE_OK : GST_PAD_PROBE_PASS;
+    return g->recorder->filter_stream == g->stream &&
+        (!g->end_frame || GST_BUFFER_OFFSET_END(GST_PAD_PROBE_INFO_BUFFER(info)) == g->end_frame) ?
+        GST_PAD_PROBE_OK : GST_PAD_PROBE_PASS;
 }
 
-static GstPad *gate_filter(GstElement *p, guint stream, gulong *id) {
+static GstPad *gate_filter(GstElement *p, guint stream, guint64 end_frame, gulong *id) {
     GstElement *filter = NULL;
     g_object_get(p, "audio-filter", &filter, NULL);
     GstPad *pad = gst_element_get_static_pad(filter, "src");
     HoldPCM *g = g_new(HoldPCM, 1);
     g->recorder = g_object_get_data(G_OBJECT(p), "aux-test-recorder");
     g->stream = stream;
+    g->end_frame = end_frame;
     *id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER, hold_pcm, g, g_free);
     gst_object_unref(filter);
     return pad;
@@ -257,9 +260,9 @@ type pcmGate struct {
 	id  C.gulong
 }
 
-func (p *Player) holdRecordedStream(stream C.guint) pcmGate {
+func (p *Player) holdRecordedStream(stream C.guint, endFrame C.guint64) pcmGate {
 	var id C.gulong
-	pad := C.gate_filter(p.pipeline, stream, &id)
+	pad := C.gate_filter(p.pipeline, stream, endFrame, &id)
 	return pcmGate{pad, id}
 }
 
@@ -269,8 +272,6 @@ func (g pcmGate) release() {
 	C.gst_pad_remove_probe(g.pad, g.id)
 	C.gst_object_unref(C.gpointer(g.pad))
 }
-
-func (p *Player) holdRecordedPCM() func() { return p.holdRecordedStream(0).release }
 
 func (p *Player) RecordTestHandoffs(events, pcm string) bool {
 	p.mu.Lock()
