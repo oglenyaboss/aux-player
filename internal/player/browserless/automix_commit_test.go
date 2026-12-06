@@ -405,7 +405,11 @@ func TestAutomixCommitCancelDisarm(t *testing.T) {
 			r := fixtureRemainder(t, b, 3072)
 			var calls atomic.Int32
 			g := fixtureGate(t, a, Remainder{}, pausedClock, func(AutomixCommit) bool { calls.Add(1); return true })
-			if !g.Publish(140, []byte{1, 2, 3, 4}, r, "airgap") {
+			tail, err := a.server.ExtractAutomixWindow(t.Context(), a.streamID, a.duration, 0, a.totalSamples, a.rate, 0)
+			if err != nil {
+				t.Fatalf("extract A tail: %v", err)
+			}
+			if !g.Publish(140, []byte{1, 2, 3, 4}, r, "airgap", tail) {
 				t.Fatal("could not publish ahead of paused reader")
 			}
 			ctx, cancel := context.WithCancel(t.Context())
