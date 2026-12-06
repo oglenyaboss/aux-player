@@ -522,7 +522,9 @@ func TestAutoMixPlayerNetworkError(t *testing.T) {
 func TestAutoMixPlayerRepeatAllWraps(t *testing.T) {
 	f := newMixFixture(t, 48000)
 	f.tracks = f.tracks[:2]
-	f.p.SetRepeat(player.RepeatModeAll)
+	if err := f.p.SetRepeat(player.RepeatModeAll); err != nil {
+		t.Fatal(err)
+	}
 	f.play(t, true)
 
 	prefixFrames := int64(playerCutAU*1024 - 2112)
