@@ -569,6 +569,28 @@ static GstPadProbeReturn first_payload(GstPad *pad, GstPadProbeInfo *info, gpoin
     return accept ? GST_PAD_PROBE_REMOVE : GST_PAD_PROBE_DROP;
 }
 
+static gint compare_factory(gconstpointer item, gconstpointer name) {
+    return strcmp(factory_name(g_value_get_object(item)), name);
+}
+
+static void sync_initial_decoder(GstObject *source_bin) {
+    GstObject *parent = gst_object_get_parent(source_bin);
+    if (!parent) return;
+    if (GST_IS_BIN(parent)) {
+        GstIterator *children = gst_bin_iterate_elements(GST_BIN(parent));
+        GValue child = G_VALUE_INIT;
+        if (gst_iterator_find_custom(children, compare_factory, &child, "decodebin3")) {
+            GstElement *decoder = g_value_get_object(&child);
+            GstState state;
+            gst_element_get_state(decoder, &state, NULL, 0);
+            if (state < GST_STATE_PAUSED) gst_element_sync_state_with_parent(decoder);
+            g_value_unset(&child);
+        }
+        gst_iterator_free(children);
+    }
+    gst_object_unref(parent);
+}
+
 static void mix_source_setup(GstElement *playbin, GstElement *src, gpointer data) {
     AuxMix *m = data;
     GstObject *bin = input_bin(src);
@@ -580,6 +602,7 @@ static void mix_source_setup(GstElement *playbin, GstElement *src, gpointer data
     g_mutex_unlock(&m->mu);
     g_free(uri);
     if (i) {
+        if (i->role == MIX_A && i->order == 1) sync_initial_decoder(bin);
         g_object_set_data_full(G_OBJECT(bin), "aux-mix-input", i, input_unref);
         watch_input(GST_ELEMENT(bin), "pad-added", G_CALLBACK(observe_pad), m);
         GstPad *out = gst_element_get_static_pad(src, "src");
