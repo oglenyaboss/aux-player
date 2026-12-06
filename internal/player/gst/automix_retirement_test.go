@@ -9,6 +9,15 @@ import (
 )
 
 func TestAutoMixReplacementImmediateDestroy(t *testing.T) {
+	testReplacementImmediateDestroy(t, false)
+}
+
+func TestAutoMixStopRestartImmediateDestroy(t *testing.T) {
+	testReplacementImmediateDestroy(t, true)
+}
+
+func testReplacementImmediateDestroy(t *testing.T, stop bool) {
+	t.Helper()
 	for _, cfg := range []struct{ name, ranks string }{{"system", ""}, {"embedded", "souphttpsrc:0,curlhttpsrc:0,neonhttpsrc:0"}} {
 		t.Run(cfg.name, func(t *testing.T) {
 			if !inPluginEnvironment(t, cfg.ranks) {
@@ -35,7 +44,15 @@ func TestAutoMixReplacementImmediateDestroy(t *testing.T) {
 					if _, ok := r.AutoMixReadAhead(1); !ok || marks.Load() != 0 {
 						t.Fatal("manual replacement did not start in A")
 					}
-					destroyAtOrdinaryFinish(t, r, mux, url, b.aac, stage == "admitted")
+					full := b
+					if stop {
+						r.Stop()
+						if _, ok := r.AutoMixReadAhead(1); ok {
+							t.Fatal("exact session remained active after Stop")
+						}
+						full = a
+					}
+					destroyAtOrdinaryFinish(t, r, mux, url, full.aac, stage == "admitted")
 					if marks.Load() != 0 || b.requests.Load() != 1 {
 						t.Fatal("retired mix started again")
 					}
@@ -45,9 +62,9 @@ func TestAutoMixReplacementImmediateDestroy(t *testing.T) {
 	}
 }
 
-func destroyAtOrdinaryFinish(t *testing.T, r *sinkRun, mux *http.ServeMux, url string, b aacFixture, admitted bool) {
+func destroyAtOrdinaryFinish(t *testing.T, r *sinkRun, mux *http.ServeMux, url string, track aacFixture, admitted bool) {
 	t.Helper()
-	full := gateAAC(b.wire, b.offsets[38])
+	full := gateAAC(track.wire, track.offsets[38])
 	defer full.release()
 	var opens, successors atomic.Int32
 	fetched := make(chan struct{}, 4)
@@ -57,7 +74,7 @@ func destroyAtOrdinaryFinish(t *testing.T, r *sinkRun, mux *http.ServeMux, url s
 	})
 	mux.HandleFunc("/next", func(w http.ResponseWriter, req *http.Request) {
 		successors.Add(1)
-		body("audio/aac", b.wire)(w, req)
+		body("audio/aac", track.wire)(w, req)
 		fetched <- struct{}{}
 	})
 	r.PlayURI(url + "/full")
@@ -67,7 +84,7 @@ func destroyAtOrdinaryFinish(t *testing.T, r *sinkRun, mux *http.ServeMux, url s
 		takeRolling(t, fetched)
 		r.Destroy()
 		if opens.Load() != 1 || successors.Load() != 1 {
-			t.Fatalf("ordinary GETs: full B=%d, successor=%d", opens.Load(), successors.Load())
+			t.Fatalf("ordinary GETs: full=%d, successor=%d", opens.Load(), successors.Load())
 		}
 		return
 	}
@@ -78,10 +95,10 @@ func destroyAtOrdinaryFinish(t *testing.T, r *sinkRun, mux *http.ServeMux, url s
 	defer func() { r.Destroy(); gate.close() }()
 	full.release()
 	if !gate.waitForFinish() {
-		t.Fatal("full B did not reach about-to-finish")
+		t.Fatal("full track did not reach about-to-finish")
 	}
 	r.Destroy()
 	if !gate.overlappedReset() || opens.Load() != 1 || successors.Load() != 0 || len(r.starts) != 0 {
-		t.Fatalf("ordinary finish crossed shutdown: B GETs=%d, successors=%d, starts=%d", opens.Load(), successors.Load(), len(r.starts))
+		t.Fatalf("ordinary finish crossed shutdown: full GETs=%d, successors=%d, starts=%d", opens.Load(), successors.Load(), len(r.starts))
 	}
 }

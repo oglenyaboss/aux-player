@@ -73,6 +73,7 @@ extern void aux_mix_disconnect(AuxMix *, GstElement *);
 typedef struct {
     GMutex mu;
     AuxMix *mix;
+    gboolean stopped_exact;
     GstPad *filter_pad;
     gulong mode_probe;
     gchar* next_uri;
@@ -916,11 +917,11 @@ static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, Aux
     // would tear down the audio sink and create a new OS-level player entry
     // on every track change, causing dozens of stale entries in notification
     // centres that track MPRIS/PipeWire streams.
-    gboolean change = st->mix || next;
-    if (!next && st->mix && aux_mix_exact(st->mix)) next = aux_mix_new(0, uri);
+    if (!next && (st->stopped_exact || (st->mix && aux_mix_exact(st->mix)))) next = aux_mix_new(0, uri);
+    st->stopped_exact = FALSE;
     if (st->mix) aux_mix_reset(st->mix, p, GST_STATE_READY);
     else gst_element_set_state(p, GST_STATE_READY);
-    if (change) {
+    if (st->mix || next) {
         aux_gst_clear_bus(p);
         aux_gst_mix_mode(p, st, next);
     }
@@ -1214,6 +1215,9 @@ func (p *Player) StopAutoMix(generation uint64) bool {
 
 func (p *Player) stopLocked() {
 	p.staging.Lock()
+	if p.mix.Load() != nil {
+		p.st.stopped_exact = 1
+	}
 	p.retireMixLocked()
 	p.staging.Unlock()
 	C.aux_gst_state_set_next_uri(p.st, nil)
