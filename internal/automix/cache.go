@@ -95,7 +95,7 @@ func parseFeature(raw []byte) (featureData, error) {
 		return f, errors.New("metadata duration invalid")
 	}
 	if f.Window == "head" {
-		if f.StartSample != 0 || f.TotalSamples < int64(f.Frames) || f.TotalSamples > int64(maxWindowFrames28k) {
+		if f.StartSample != 0 || f.TotalSamples < int64(f.Frames) {
 			return f, errors.New("metadata head coordinates invalid")
 		}
 	} else if f.StartSample < 0 || f.TotalSamples <= f.StartSample || f.TotalSamples-f.StartSample != int64(f.Frames) {
