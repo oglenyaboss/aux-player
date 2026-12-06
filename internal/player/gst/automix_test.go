@@ -59,7 +59,7 @@ type aacFixture struct {
 
 func encodedTone(t *testing.T, rate, aus int, freq float64) aacFixture {
 	t.Helper()
-	encode := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "s16le", "-ar", strconv.Itoa(rate), "-ac", "2", "-i", "pipe:0", "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k", "-f", "adts", "pipe:1") //nolint:gosec
+	encode := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "s16le", "-ar", strconv.Itoa(rate), "-ac", "2", "-i", "pipe:0", "-c:a", "aac", "-profile:a", "aac_low", "-aac_pns", "0", "-b:a", "128k", "-f", "adts", "pipe:1") //nolint:gosec
 	wire := ffmpeg(t, tone(rate, aus*1024, freq), encode)
 	var offsets []int
 	for i := 0; i < len(wire); {

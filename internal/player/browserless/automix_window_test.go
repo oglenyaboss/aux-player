@@ -256,17 +256,13 @@ func TestAutomixRemainderHTTPSkipPhysicalMapping(t *testing.T) {
 			if len(servedPCM) != len(wantPCM) {
 				t.Fatalf("decoded remainder = %d bytes, want %d", len(servedPCM), len(wantPCM))
 			}
-			first := (startAU*automixFramesPerAU + int64(r.TrimFrames())) * 4
-			// Decoding an ADTS suffix makes ffmpeg discard its first AU as
-			// decoder priming; GStreamer receives that AU as preroll instead.
-			const fixtureSuffixDecodeLeadFrames = automixFramesPerAU
-			retained := first - int64(fixtureSuffixDecodeLeadFrames*4)
-			if !bytes.Equal(servedPCM[int64(r.TrimFrames())*4:int64(r.TrimFrames())*4+4096],
-				wantPCM[retained:retained+4096]) {
+			trim := r.TrimFrames() * 4
+			if !bytes.Equal(servedPCM[trim:trim+4096], wantPCM[trim:trim+4096]) {
 				t.Fatal("decoded remainder at the explicit trim does not match physical B source samples")
 			}
-			if first != (resume+automixEncoderTrim)*4 {
-				t.Fatalf("first physical B sample = %d, want %d", first/4, resume+automixEncoderTrim)
+			first := startAU*automixFramesPerAU + int64(r.TrimFrames())
+			if first != resume+automixEncoderTrim {
+				t.Fatalf("first physical B sample = %d, want %d", first, resume+automixEncoderTrim)
 			}
 
 			if plain := f.get(t, f.url); !bytes.Equal(plain, f.fullADTS) {

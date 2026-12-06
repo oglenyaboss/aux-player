@@ -57,7 +57,7 @@ func automixFixtureEncode(t *testing.T, pcm []byte, rate int) []byte {
 	cmd := exec.Command("ffmpeg", //nolint:gosec // fixed arguments and explicit fixture encoder
 		"-hide_banner", "-loglevel", "error",
 		"-f", "s16le", "-ar", fmt.Sprint(rate), "-ac", "2", "-i", "pipe:0",
-		"-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k", "-f", "adts", "pipe:1")
+		"-c:a", "aac", "-profile:a", "aac_low", "-aac_pns", "0", "-b:a", "128k", "-f", "adts", "pipe:1")
 	cmd.Stdin = bytes.NewReader(pcm)
 	out, err := cmd.Output()
 	if err != nil {
