@@ -266,7 +266,7 @@ func (p *Player) armMixLocked(prep *preparedNext, from Remainder) *mixInput {
 		return !p.state.Playing
 	})
 	if err != nil {
-		p.debug.emitf(m.generation, "fallback", "reason=arm_failed role=%s", role)
+		p.debug.emitf(m.generation, "fallback", "reason=arm_failed role=%s class=%s", role, automixArmClass(err))
 		return nil
 	}
 	p.debug.emitf(m.generation, "arm", "role=%s rate=%d", role, g.rate)

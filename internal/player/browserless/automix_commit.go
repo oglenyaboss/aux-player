@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -117,17 +116,17 @@ func (s *StreamServer) automixURI(id, ext string) string {
 func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration time.Duration, from Remainder,
 	clock func(uint64) (time.Duration, bool), stage func(AutomixCommit) bool, paused ...func() bool) (*AutomixGate, error) {
 	if len(paused) > 1 {
-		return nil, errors.New("automix: ambiguous pause state")
+		return nil, errAutomixBadPause
 	}
 	if generation == 0 || clock == nil || stage == nil {
-		return nil, errors.New("automix: missing generation or sink")
+		return nil, errAutomixMissingArmInput
 	}
 	var input remainderGrant
 	var st *trackStream
 	if from != (Remainder{}) {
 		var ok bool
 		if input, ok = s.validatedRemainder(from); !ok || from.streamID != streamID {
-			return nil, errors.New("automix: invalid source remainder")
+			return nil, errAutomixInvalidRemainder
 		}
 		st = input.media.track
 	} else {
@@ -150,12 +149,12 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	uri := s.automixURI(streamID, "aac") + "?"
 	if from != (Remainder{}) {
 		if from.rate != rate || from.totalSamples != manifest.totalSamples {
-			return nil, errors.New("automix: invalid source remainder")
+			return nil, errAutomixInvalidRemainder
 		}
 		firstAU = manifest.bounds[from.segment] + int64(from.skipAU)
 		origin += from.resumeSample
 		if firstAU*automixFramesPerAU+int64(from.trimFrames) != origin {
-			return nil, errors.New("automix: ambiguous source origin")
+			return nil, errAutomixAmbiguousOrigin
 		}
 		uri = from.uri + "&"
 	}
@@ -172,11 +171,11 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	s.gates.mu.Lock()
 	defer s.gates.mu.Unlock()
 	if s.gates.closed || len(s.gates.byKey) >= automixMaxGates {
-		return nil, errors.New("automix: reader unavailable")
+		return nil, errAutomixReaderUnavailable
 	}
 	for _, other := range s.gates.byKey {
 		if other.generation == generation {
-			return nil, errors.New("automix: generation already armed")
+			return nil, errAutomixDuplicateGeneration
 		}
 	}
 	if s.gates.byKey == nil {

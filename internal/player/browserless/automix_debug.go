@@ -3,6 +3,7 @@
 package browserless
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -12,6 +13,22 @@ import (
 )
 
 const automixDebugQueue = 64
+
+var (
+	errAutomixBadPause            = errors.New("automix: ambiguous pause state")
+	errAutomixMissingArmInput     = errors.New("automix: missing generation or sink")
+	errAutomixUnknownStream       = errors.New("automix: unknown stream")
+	errAutomixNoVerifiedAACLC     = errors.New("automix: no verified AAC-LC stream")
+	errAutomixUnsupportedRate     = errors.New("automix: unsupported rate")
+	errAutomixNoManifest          = errors.New("automix: no manifest or track duration")
+	errAutomixAmbiguousSegment    = errors.New("automix: ambiguous segment AU boundary")
+	errAutomixCatalogDuration     = errors.New("automix: catalog duration disagrees with manifest AUs")
+	errAutomixShortTrack          = errors.New("automix: track shorter than encoder trim")
+	errAutomixInvalidRemainder    = errors.New("automix: invalid source remainder")
+	errAutomixAmbiguousOrigin     = errors.New("automix: ambiguous source origin")
+	errAutomixReaderUnavailable   = errors.New("automix: reader unavailable")
+	errAutomixDuplicateGeneration = errors.New("automix: generation already armed")
+)
 
 type automixDebug struct {
 	w       io.Writer
@@ -103,6 +120,33 @@ func safeAutomixFinish(reason automixFinish) string {
 		return string(reason)
 	default:
 		return "unspecified"
+	}
+}
+
+func automixArmClass(err error) string {
+	switch {
+	case errors.Is(err, errAutomixBadPause), errors.Is(err, errAutomixMissingArmInput):
+		return "invalid_request"
+	case errors.Is(err, errAutomixUnknownStream):
+		return "unknown_stream"
+	case errors.Is(err, errAutomixNoVerifiedAACLC):
+		return "no_verified_aac_lc"
+	case errors.Is(err, errAutomixUnsupportedRate), errors.Is(err, errAutomixNoManifest), errors.Is(err, errAutomixShortTrack):
+		return "invalid_manifest"
+	case errors.Is(err, errAutomixAmbiguousSegment):
+		return "ambiguous_segment_boundary"
+	case errors.Is(err, errAutomixCatalogDuration):
+		return "catalog_duration_mismatch"
+	case errors.Is(err, errAutomixInvalidRemainder):
+		return "invalid_remainder"
+	case errors.Is(err, errAutomixAmbiguousOrigin):
+		return "ambiguous_source_origin"
+	case errors.Is(err, errAutomixReaderUnavailable):
+		return "reader_unavailable"
+	case errors.Is(err, errAutomixDuplicateGeneration):
+		return "duplicate_generation"
+	default:
+		return "other"
 	}
 }
 
