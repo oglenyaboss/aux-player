@@ -22,7 +22,7 @@ var (
 	errAutomixUnsupportedRate     = errors.New("automix: unsupported rate")
 	errAutomixNoManifest          = errors.New("automix: no manifest or track duration")
 	errAutomixAmbiguousSegment    = errors.New("automix: ambiguous segment AU boundary")
-	errAutomixCatalogDuration     = errors.New("automix: catalog duration disagrees with manifest AUs")
+	errAutomixManifestDuration    = errors.New("automix: track duration disagrees with manifest AUs")
 	errAutomixShortTrack          = errors.New("automix: track shorter than encoder trim")
 	errAutomixInvalidRemainder    = errors.New("automix: invalid source remainder")
 	errAutomixAmbiguousOrigin     = errors.New("automix: ambiguous source origin")
@@ -135,8 +135,8 @@ func automixArmClass(err error) string {
 		return "invalid_manifest"
 	case errors.Is(err, errAutomixAmbiguousSegment):
 		return "ambiguous_segment_boundary"
-	case errors.Is(err, errAutomixCatalogDuration):
-		return "catalog_duration_mismatch"
+	case errors.Is(err, errAutomixManifestDuration):
+		return "manifest_duration_mismatch"
 	case errors.Is(err, errAutomixInvalidRemainder):
 		return "invalid_remainder"
 	case errors.Is(err, errAutomixAmbiguousOrigin):

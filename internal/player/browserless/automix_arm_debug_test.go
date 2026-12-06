@@ -5,6 +5,7 @@ package browserless
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,20 @@ func armFailureLine(t *testing.T, buf *syncDebugBuffer, class string) string {
 	return line
 }
 
+func syntheticManifestDurationDrift(f *automixWindowFixture) time.Duration {
+	const perSegmentAU = 25.0009
+	const segmentCount = 501
+	perSegment := time.Duration(math.Round(perSegmentAU * float64(automixFramesPerAU) * float64(time.Second) / float64(f.rate)))
+	segments := make([]segmentRef, segmentCount)
+	for i := range segments {
+		segments[i] = segmentRef{duration: perSegment.Seconds()}
+	}
+	f.server.mu.Lock()
+	f.server.streams[f.streamID].segments = segments
+	f.server.mu.Unlock()
+	return time.Duration(segmentCount) * perSegment
+}
+
 func TestAutomixDebugArmRootCauses(t *testing.T) {
 	t.Run("no verified AAC-LC", func(t *testing.T) {
 		f, buf, p, sink := armDebugPlayer(t)
@@ -80,10 +95,32 @@ func TestAutomixDebugArmRootCauses(t *testing.T) {
 		}
 	})
 
-	t.Run("catalog duration disagrees with manifest", func(t *testing.T) {
+	t.Run("empty segment list", func(t *testing.T) {
+		f, buf, p, sink := armDebugPlayer(t)
+		f.server.mu.Lock()
+		f.server.streams[f.streamID].segments = nil
+		f.server.mu.Unlock()
+		p.openPrepared(preparedNext{streamURL: f.url, duration: f.duration})
+		armFailureLine(t, buf, "invalid_manifest")
+		if len(sink.played) != 1 || sink.played[0] != f.url {
+			t.Fatalf("arm failure changed ordinary playback: %v", sink.played)
+		}
+	})
+
+	t.Run("duration disagrees with manifest", func(t *testing.T) {
 		f, buf, p, sink := armDebugPlayer(t)
 		p.openPrepared(preparedNext{streamURL: f.url, duration: f.duration + time.Second})
-		armFailureLine(t, buf, "catalog_duration_mismatch")
+		armFailureLine(t, buf, "manifest_duration_mismatch")
+		if len(sink.played) != 1 || sink.played[0] != f.url {
+			t.Fatalf("arm failure changed ordinary playback: %v", sink.played)
+		}
+	})
+
+	t.Run("accumulated segment rounding", func(t *testing.T) {
+		f, buf, p, sink := armDebugPlayer(t)
+		duration := syntheticManifestDurationDrift(f)
+		p.openPrepared(preparedNext{streamURL: f.url, duration: duration})
+		armFailureLine(t, buf, "manifest_duration_mismatch")
 		if len(sink.played) != 1 || sink.played[0] != f.url {
 			t.Fatalf("arm failure changed ordinary playback: %v", sink.played)
 		}
@@ -133,12 +170,12 @@ func TestAutoMixArmDebugClassMapping(t *testing.T) {
 		{"no manifest", errAutomixNoManifest, "invalid_manifest"},
 		{"short track", errAutomixShortTrack, "invalid_manifest"},
 		{"ambiguous segment", errAutomixAmbiguousSegment, "ambiguous_segment_boundary"},
-		{"catalog duration", errAutomixCatalogDuration, "catalog_duration_mismatch"},
+		{"manifest duration", errAutomixManifestDuration, "manifest_duration_mismatch"},
 		{"invalid remainder", errAutomixInvalidRemainder, "invalid_remainder"},
 		{"ambiguous origin", errAutomixAmbiguousOrigin, "ambiguous_source_origin"},
 		{"reader unavailable", errAutomixReaderUnavailable, "reader_unavailable"},
 		{"duplicate generation", errAutomixDuplicateGeneration, "duplicate_generation"},
-		{"wrapped cause", fmt.Errorf("automix: prepare: %w", errAutomixCatalogDuration), "catalog_duration_mismatch"},
+		{"wrapped cause", fmt.Errorf("automix: prepare: %w", errAutomixManifestDuration), "manifest_duration_mismatch"},
 		{"unknown error", errors.New(secret), "other"},
 		{"wrapped unknown error", fmt.Errorf("automix: prepare: %w", errors.New(secret)), "other"},
 		{"nil error", nil, "other"},
@@ -208,10 +245,10 @@ func TestAutomixDebugArmErrorPaths(t *testing.T) {
 		_, err := f.server.ArmAutomix(f.streamID, 42, f.duration, Remainder{}, runningClock, stage)
 		armClass(t, err, "ambiguous_segment_boundary")
 	})
-	t.Run("catalog duration mismatch", func(t *testing.T) {
+	t.Run("manifest duration mismatch", func(t *testing.T) {
 		f := newAutomixWindowFixture(t, 44100, []int{50, 55})
 		_, err := f.server.ArmAutomix(f.streamID, 42, f.duration+time.Second, Remainder{}, runningClock, stage)
-		armClass(t, err, "catalog_duration_mismatch")
+		armClass(t, err, "manifest_duration_mismatch")
 	})
 	t.Run("invalid remainder", func(t *testing.T) {
 		f := newAutomixWindowFixture(t, 44100, []int{50, 55})

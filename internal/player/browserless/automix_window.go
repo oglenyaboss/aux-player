@@ -271,12 +271,12 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 		manifest.bounds[i+1] = manifest.bounds[i] + int64(aus) //nolint:gosec // rounded, bounded AU count
 		seconds += seg.duration
 	}
-	catalogAU := duration.Seconds() * float64(rate) / automixFramesPerAU
+	durationAU := duration.Seconds() * float64(rate) / automixFramesPerAU
 	const toleranceAU = 0.4
-	if math.Abs(catalogAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
+	if math.Abs(durationAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
 		math.Abs(duration.Seconds()-seconds) > toleranceAU*automixFramesPerAU/float64(rate) ||
-		math.Round(catalogAU) != float64(manifest.bounds[len(segments)]) {
-		return automixManifest{}, errAutomixCatalogDuration
+		math.Round(durationAU) != float64(manifest.bounds[len(segments)]) {
+		return automixManifest{}, errAutomixManifestDuration
 	}
 	manifest.totalAU = manifest.bounds[len(segments)]
 	manifest.totalSamples = manifest.totalAU*automixFramesPerAU - automixEncoderTrim
@@ -338,7 +338,7 @@ type automixSource struct {
 
 func (st *trackStream) nativeAutomixRate() (int, error) {
 	cfg := st.audioCfg
-	if st.nativeLC == nil || len(st.segments) == 0 || cfg.ObjectType != 2 || cfg.ChanConfig != 2 ||
+	if st.nativeLC == nil || cfg.ObjectType != 2 || cfg.ChanConfig != 2 ||
 		cfg.FreqIndex != 3 && cfg.FreqIndex != 4 || automixRates[cfg.FreqIndex] != st.nativeLC.rate {
 		return 0, errAutomixNoVerifiedAACLC
 	}
