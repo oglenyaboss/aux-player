@@ -84,6 +84,43 @@ func TestParseAudioConfig_Ignores0x05ByteInBitrateFields(t *testing.T) {
 	}
 }
 
+func TestMatchesNativeAACLCProtectedSampleEntry(t *testing.T) {
+	dc := append([]byte{0x40, 0x15}, make([]byte, 11)...)
+	dc = append(dc, 5, 2, 0x11, 0x90)
+	es := append([]byte{0, 1, 0, 4, 17}, dc...)
+	es = append(es, 6, 1, 2)
+	esds := makeBox("esds", append([]byte{0, 0, 0, 0, 3, 25}, es...))
+	for _, original := range []string{"mp4a", "ac-3"} {
+		entry := make([]byte, 28)
+		binary.BigEndian.PutUint16(entry[6:], 1)
+		binary.BigEndian.PutUint16(entry[16:], 2)
+		binary.BigEndian.PutUint32(entry[24:], 48000<<16)
+		entry = append(entry, esds...)
+		entry = append(entry, makeBox("sinf", makeBox("frma", []byte(original)))...)
+		init := makeBox("stsd", append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, makeBox("enca", entry)...))
+		for _, kind := range []string{"stbl", "minf", "mdia", "trak", "moov"} {
+			init = makeBox(kind, init)
+		}
+		cfg, err := ParseAudioConfig(init)
+		if err != nil || cfg.FreqIndex != 3 || MatchesNativeAACLC(init, cfg) != (original == "mp4a") {
+			t.Fatalf("original format %s: legacy cfg=%+v err=%v native=%t", original, cfg, err, MatchesNativeAACLC(init, cfg))
+		}
+	}
+}
+
+func TestBoundedADTSOutputBeforeDecrypt(t *testing.T) {
+	payload := []byte("fixture sample")
+	seg := buildSegment(t, payload, false)
+	calls := 0
+	decrypt := func(_, _, sample []byte, _ []Subsample) ([]byte, error) { calls++; return sample, nil }
+	if _, err := DecryptSegmentBounded(seg, nil, DefaultAudioConfig(), len(payload)+6, decrypt); err == nil || calls != 0 {
+		t.Fatal("excess ADTS output entered decrypt")
+	}
+	if data, err := DecryptSegmentBounded(seg, nil, DefaultAudioConfig(), len(payload)+7, decrypt); err != nil || !bytes.Equal(data[7:], payload) || calls != 1 {
+		t.Fatalf("exact ADTS bound: %v", err)
+	}
+}
+
 func TestDecryptSegmentTruncated(t *testing.T) {
 	dummyDecrypt := func(kid, iv, input []byte, subs []Subsample) ([]byte, error) {
 		return input, nil

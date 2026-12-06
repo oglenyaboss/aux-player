@@ -39,7 +39,12 @@ func extractWorker(dir string) (string, error) {
 }
 
 // Preflight checks the explicit offline worker provisioning without downloading anything.
-func Preflight() Availability {
+func Preflight() Availability { return PreflightContext(context.Background()) }
+
+func PreflightContext(parent context.Context) Availability {
+	if err := parent.Err(); err != nil {
+		return Availability{Reason: err.Error()}
+	}
 	if !workerSupported {
 		return Availability{Reason: "automix worker requires Linux"}
 	}
@@ -56,7 +61,7 @@ func Preflight() Availability {
 	if err != nil {
 		return Availability{Reason: "cannot extract worker: " + err.Error()}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	probe, err := runSimple(ctx, py, []string{script, "--probe"}, tmp)
 	if err != nil || !strings.Contains(probe, `"ok":true`) {
@@ -237,6 +242,9 @@ func runWorker(ctx context.Context, script, work string, req workerRequest, out 
 
 func runSimple(ctx context.Context, py string, args []string, dir string) (string, error) {
 	stdout, stderr, err := runOwned(ctx, py, args, dir, nil)
+	if stdout == nil {
+		return "", err
+	}
 	if err != nil {
 		return stdout.String(), fmt.Errorf("probe: %w: %s", err, firstLine("", stderr.String()))
 	}

@@ -56,8 +56,26 @@ static inline double aux_biquad_run(AuxBiquad* bq, double x, int ch) {
     return y;
 }
 
+typedef struct AuxMix AuxMix;
+extern AuxMix *aux_mix_new(guint64, const gchar *);
+extern void aux_mix_unref(gpointer);
+extern gboolean aux_mix_cancel(AuxMix *, guint64);
+extern gboolean aux_mix_live(AuxMix *);
+extern gboolean aux_mix_exact(AuxMix *);
+extern void aux_mix_set_next(AuxMix *, const gchar *);
+extern gchar *aux_mix_next(AuxMix *, gboolean *);
+extern void aux_mix_assigned(AuxMix *);
+extern void aux_mix_quiesce(AuxMix *);
+extern void aux_mix_reset(AuxMix *, GstElement *, GstState);
+extern gulong aux_mix_install(AuxMix *, GstElement *, GstPad *);
+extern void aux_mix_disconnect(AuxMix *, GstElement *);
+
 typedef struct {
     GMutex mu;
+    AuxMix *mix;
+    gboolean stopped_exact;
+    GstPad *filter_pad;
+    gulong mode_probe;
     gchar* next_uri;
     gboolean trim_next; // the next stream to start is a whole track
     gboolean trim_cur;  // the current stream's first segment still needs trimming
@@ -283,6 +301,7 @@ static gboolean aux_aac_parse_sink_event(GstPad* pad, GstObject* parent, GstEven
 
 static GstStateChangeReturn aux_aac_parse_change_state(GstElement* element, GstStateChange transition) {
     AuxAacParse* self = (AuxAacParse*)element;
+    GstStateChangeReturn ret = GST_ELEMENT_CLASS(aux_aac_parse_parent_class)->change_state(element, transition);
     if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
         g_byte_array_set_size(self->adapter, 0);
         if (self->pending_segment) {
@@ -293,7 +312,7 @@ static GstStateChangeReturn aux_aac_parse_change_state(GstElement* element, GstS
         self->synced = FALSE;
         self->frames_pushed = 0;
     }
-    return GST_ELEMENT_CLASS(aux_aac_parse_parent_class)->change_state(element, transition);
+    return ret;
 }
 
 static void aux_aac_parse_finalize(GObject* object) {
@@ -561,7 +580,7 @@ static void aux_http_src_init(AuxHttpSrc* self) {
 
 // Only the loopback AAC stream carries iTunes priming; local files and
 // start_seg (seek) streams are not trimmed.
-static gboolean aux_uri_is_whole_track(const gchar* uri) {
+gboolean aux_uri_is_whole_track(const gchar* uri) {
     return uri && g_str_has_prefix(uri, "http://127.0.0.1:") && !strstr(uri, "start_seg=");
 }
 
@@ -618,18 +637,22 @@ static void on_about_to_finish(GstElement* playbin, gpointer user_data) {
     if (!st) return;
     gchar* uri = NULL;
     g_mutex_lock(&st->mu);
-    if (st->next_uri && st->next_uri[0] != '\0') {
-        uri = st->next_uri;
-        st->next_uri = NULL;
-    }
-    if (uri) st->trim_next = aux_uri_is_whole_track(uri);
+    AuxMix *mix = st->mix;
+    gboolean claimed = FALSE;
+    if (mix) uri = aux_mix_next(mix, &claimed);
+    if (!claimed) uri = g_steal_pointer(&st->next_uri);
+    gboolean ordinary = !claimed || !aux_mix_exact(mix);
+    if (ordinary && uri) st->trim_next = aux_uri_is_whole_track(uri);
     g_mutex_unlock(&st->mu);
     if (!uri) return;
 
     g_object_set(G_OBJECT(playbin), "uri", uri, NULL);
-    GstStructure* s = gst_structure_new("aux-about-to-finish",
-        "uri", G_TYPE_STRING, uri, NULL);
-    gst_element_post_message(playbin, gst_message_new_application(GST_OBJECT(playbin), s));
+    if (ordinary) {
+        GstStructure* s = gst_structure_new("aux-about-to-finish",
+            "uri", G_TYPE_STRING, uri, NULL);
+        gst_element_post_message(playbin, gst_message_new_application(GST_OBJECT(playbin), s));
+    }
+    if (claimed) aux_mix_assigned(mix);
     g_free(uri);
 }
 
@@ -642,8 +665,11 @@ static AuxGstState* aux_gst_state_new(void) {
 static void aux_gst_state_set_next_uri(AuxGstState* st, const char* uri) {
     if (!st) return;
     g_mutex_lock(&st->mu);
-    g_free(st->next_uri);
-    st->next_uri = (uri && uri[0] != '\0') ? g_strdup(uri) : NULL;
+    if (st->mix && aux_mix_live(st->mix)) aux_mix_set_next(st->mix, uri);
+    else {
+        g_free(st->next_uri);
+        st->next_uri = g_strdup(uri);
+    }
     g_mutex_unlock(&st->mu);
 }
 
@@ -653,6 +679,7 @@ static void aux_gst_state_free(AuxGstState* st) {
     g_free(st->next_uri);
     st->next_uri = NULL;
     g_mutex_unlock(&st->mu);
+    if (st->filter_pad) gst_object_unref(st->filter_pad);
     g_mutex_clear(&st->mu);
     g_free(st);
 }
@@ -814,7 +841,8 @@ static GstElement* aux_gst_new(GstElement** eqOut, AuxGstState* st) {
             g_object_set(G_OBJECT(p), "audio-filter", filter, NULL);
             GstPad* sp = gst_element_get_static_pad(filter, "sink");
             if (sp) {
-                gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
+                st->filter_pad = gst_object_ref(sp);
+                st->mode_probe = gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
                 if (use_embedded_eq) {
                     gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_BUFFER, on_filter_buffer, st, NULL);
                 }
@@ -842,13 +870,61 @@ static void aux_gst_set_eq_band(GstElement* eq, AuxGstState* st, gint idx, gdoub
     }
 }
 
-static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri) {
+static gboolean aux_gst_autoplugs(const gchar *name) {
+    GstElementFactory *f = gst_element_factory_find(name);
+    if (!f) return FALSE;
+    gboolean ok = gst_plugin_feature_get_rank(GST_PLUGIN_FEATURE(f)) >= GST_RANK_MARGINAL;
+    gst_object_unref(f);
+    return ok;
+}
+
+static gboolean aux_gst_mix_capable(GstElement *p, AuxGstState *st) {
+    return st->filter_pad && !strcmp(gst_plugin_feature_get_name(gst_element_get_factory(p)), "playbin3") &&
+        aux_gst_has_element("urisourcebin") && aux_gst_has_element("parsebin") &&
+        aux_gst_autoplugs("auxaacparse") && aux_gst_autoplugs("wavparse") && aux_gst_has_element("audioconvert") &&
+        (aux_gst_autoplugs("avdec_aac") || aux_gst_autoplugs("faad") || aux_gst_autoplugs("fdkaacdec"));
+}
+
+static void aux_gst_mix_mode(GstElement *p, AuxGstState *st, AuxMix *next) {
+    g_mutex_lock(&st->mu);
+    AuxMix *old = st->mix;
+    st->mix = next;
+    g_mutex_unlock(&st->mu);
+    if (!old && !next) return;
+    gst_pad_remove_probe(st->filter_pad, st->mode_probe);
+    if (old) { aux_mix_disconnect(old, p); aux_mix_unref(old); }
+    st->mode_probe = next ? aux_mix_install(next, p, st->filter_pad) : 0;
+    if (!st->mode_probe)
+        st->mode_probe = gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
+}
+
+static void aux_gst_seek_mode(AuxGstState *st) {
+    aux_mix_quiesce(st->mix);
+    gst_pad_remove_probe(st->filter_pad, st->mode_probe);
+    st->mode_probe = gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
+}
+
+static void aux_gst_clear_bus(GstElement *p) {
+    GstBus *bus = gst_element_get_bus(p);
+    gst_bus_set_flushing(bus, TRUE);
+    gst_bus_set_flushing(bus, FALSE);
+    gst_object_unref(bus);
+}
+
+static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, AuxMix *next) {
     // Use READY (not NULL) to release the current media while keeping the
     // pipeline and its PipeWire/PulseAudio connection alive. Going to NULL
     // would tear down the audio sink and create a new OS-level player entry
     // on every track change, causing dozens of stale entries in notification
     // centres that track MPRIS/PipeWire streams.
-    gst_element_set_state(p, GST_STATE_READY);
+    if (!next && (st->stopped_exact || (st->mix && aux_mix_exact(st->mix)))) next = aux_mix_new(0, uri);
+    st->stopped_exact = FALSE;
+    if (st->mix) aux_mix_reset(st->mix, p, GST_STATE_READY);
+    else gst_element_set_state(p, GST_STATE_READY);
+    if (st->mix || next) {
+        aux_gst_clear_bus(p);
+        aux_gst_mix_mode(p, st, next);
+    }
     g_mutex_lock(&st->mu);
     st->trim_next = aux_uri_is_whole_track(uri);
     g_mutex_unlock(&st->mu);
@@ -883,7 +959,8 @@ static gint64 aux_gst_duration(GstElement* p) {
 // aux_gst_pop_bus pops one message from the pipeline bus.
 // Returns the GstMessageType (0 = no message).
 // For ERROR or APPLICATION messages, *strOut is set to a g_strdup'd string (caller frees).
-static gint aux_gst_pop_bus(GstElement* p, gchar** strOut) {
+typedef struct { guint64 epoch, generation, child, serial, source, running; guint role; } MixBoundary;
+static gint aux_gst_pop_bus(GstElement* p, gchar** strOut, MixBoundary *boundary) {
     GstBus* bus = gst_element_get_bus(p);
     if (!bus) return 0;
     GstMessage* msg = gst_bus_pop(bus);
@@ -896,7 +973,16 @@ static gint aux_gst_pop_bus(GstElement* p, gchar** strOut) {
         }
     } else if (t == (gint)GST_MESSAGE_APPLICATION && strOut) {
         const GstStructure* s = gst_message_get_structure(msg);
-        if (s && gst_structure_has_name(s, "aux-about-to-finish")) {
+        if (s && gst_structure_has_name(s, "aux-mix-boundary")) {
+            gst_structure_get_uint64(s, "epoch", &boundary->epoch);
+            gst_structure_get_uint64(s, "child", &boundary->child);
+            gst_structure_get_uint64(s, "serial", &boundary->serial);
+            gst_structure_get_uint64(s, "generation", &boundary->generation);
+            gst_structure_get_uint64(s, "source", &boundary->source);
+            gst_structure_get_uint64(s, "running", &boundary->running);
+            gst_structure_get_uint(s, "role", &boundary->role);
+            *strOut = g_strdup(gst_structure_get_string(s, "uri"));
+        } else if (s && gst_structure_has_name(s, "aux-about-to-finish")) {
             const gchar* u = gst_structure_get_string(s, "uri");
             if (u) *strOut = g_strdup(u);
         } else {
@@ -933,6 +1019,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -943,16 +1030,22 @@ var once sync.Once
 
 // Player wraps a GStreamer playbin3 pipeline for URI-based audio playback.
 type Player struct {
-	mu            sync.Mutex
-	pipeline      *C.GstElement
-	eq            *C.GstElement
-	st            *C.AuxGstState
-	committedURI  string
-	onEOS         func()
-	onError       func(error)
-	onStreamStart func(string)
-	stop          chan struct{}
-	wg            sync.WaitGroup
+	mu             sync.Mutex
+	pipeline       *C.GstElement
+	eq             *C.GstElement
+	st             *C.AuxGstState
+	staging        sync.RWMutex
+	mix            atomic.Pointer[mixSession]
+	mixCapable     bool
+	lastGeneration uint64
+	onBoundary     func(AutoMixBoundary)
+	committedURI   string
+	onEOS          func()
+	onError        func(error)
+	onStreamStart  func(string)
+	stop           chan struct{}
+	destroy        sync.Once
+	wg             sync.WaitGroup
 }
 
 // New initialises GStreamer once and returns a ready Player.
@@ -972,6 +1065,7 @@ func New() (*Player, error) {
 	}
 	p.pipeline = pl
 	p.eq = eq
+	p.mixCapable = C.aux_gst_mix_capable(pl, st) != 0
 	p.wg.Add(1)
 	go p.busLoop()
 	return p, nil
@@ -1041,16 +1135,49 @@ func (p *Player) SetNextURI(uri string) {
 
 // PlayURI loads the given URI (https:// or file://) and starts playback.
 func (p *Player) PlayURI(uri string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.st != nil {
+		p.openLocked(uri, 0)
+	}
+}
+
+func (p *Player) PlayAutoMixA(uri string, generation uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mixCapable && p.st != nil && generation != 0 && wholeMixURI(uri) && p.openLocked(uri, generation)
+}
+
+func (p *Player) retireMixLocked() {
+	p.mix.Store(nil)
+	if p.st.mix != nil {
+		C.aux_mix_cancel(p.st.mix, 0)
+	}
+}
+
+func (p *Player) openLocked(uri string, generation uint64) bool {
 	cs := C.CString(uri)
 	defer C.free(unsafe.Pointer(cs))
-	p.mu.Lock()
-	if p.st != nil {
-		C.aux_gst_state_set_next_uri(p.st, nil)
+	p.staging.Lock()
+	if generation != 0 && generation <= p.lastGeneration {
+		p.staging.Unlock()
+		return false
 	}
+	p.retireMixLocked()
+	var native *C.AuxMix
+	if generation != 0 {
+		p.lastGeneration = generation
+		native = C.aux_mix_new(C.guint64(generation), cs)
+	}
+	p.staging.Unlock()
+	C.aux_gst_state_set_next_uri(p.st, nil)
 	p.committedURI = ""
-	C.aux_gst_set_uri(p.pipeline, p.st, cs)
+	C.aux_gst_set_uri(p.pipeline, p.st, cs, native)
+	if native != nil {
+		p.mix.Store(&mixSession{epoch: generation, owner: generation, native: native})
+	}
 	C.aux_gst_play(p.pipeline)
-	p.mu.Unlock()
+	return true
 }
 
 // Play resumes a paused pipeline.
@@ -1070,17 +1197,50 @@ func (p *Player) Pause() {
 // Stop resets the pipeline to NULL state, releasing network connections.
 func (p *Player) Stop() {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.st != nil {
-		C.aux_gst_state_set_next_uri(p.st, nil)
+		p.stopLocked()
 	}
+}
+
+func (p *Player) StopAutoMix(generation uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s := p.mix.Load(); s == nil || generation == 0 || C.aux_mix_cancel(s.native, C.guint64(generation)) == 0 {
+		return false
+	}
+	p.stopLocked()
+	return true
+}
+
+func (p *Player) stopLocked() {
+	p.staging.Lock()
+	if p.mix.Load() != nil {
+		p.st.stopped_exact = 1
+	}
+	p.retireMixLocked()
+	p.staging.Unlock()
+	C.aux_gst_state_set_next_uri(p.st, nil)
 	p.committedURI = ""
-	C.aux_gst_stop(p.pipeline)
-	p.mu.Unlock()
+	if p.st.mix != nil {
+		C.aux_mix_reset(p.st.mix, p.pipeline, C.GST_STATE_NULL)
+	} else {
+		C.aux_gst_stop(p.pipeline)
+	}
+	C.aux_gst_mix_mode(p.pipeline, p.st, nil)
 }
 
 // Seek seeks to the given position within the current stream.
 func (p *Player) Seek(pos time.Duration) {
 	p.mu.Lock()
+	if p.mix.Load() != nil {
+		p.staging.Lock()
+		p.retireMixLocked()
+		p.staging.Unlock()
+		C.aux_gst_state_set_next_uri(p.st, nil)
+		C.aux_gst_seek_mode(p.st)
+		C.aux_gst_clear_bus(p.pipeline)
+	}
 	C.aux_gst_seek(p.pipeline, C.gint64(pos.Nanoseconds()))
 	p.mu.Unlock()
 }
@@ -1130,14 +1290,21 @@ func (p *Player) Duration() time.Duration {
 
 // Destroy shuts down the bus poller and frees the GStreamer pipeline.
 func (p *Player) Destroy() {
-	close(p.stop)
-	p.wg.Wait()
-	p.mu.Lock()
-	C.aux_gst_destroy(p.pipeline)
-	p.pipeline = nil
-	C.aux_gst_state_free(p.st)
-	p.st = nil
-	p.mu.Unlock()
+	p.destroy.Do(func() {
+		close(p.stop)
+		p.wg.Wait()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.st.mix != nil {
+			p.stopLocked()
+		}
+		C.aux_gst_destroy(p.pipeline)
+		p.pipeline = nil
+		p.staging.Lock()
+		C.aux_gst_state_free(p.st)
+		p.st = nil
+		p.staging.Unlock()
+	})
 }
 
 func (p *Player) busLoop() {
@@ -1156,66 +1323,85 @@ func (p *Player) busLoop() {
 
 func (p *Player) drainBus() {
 	for {
-		var strOut *C.gchar
 		p.mu.Lock()
-		t := C.aux_gst_pop_bus(p.pipeline, &strOut) //nolint:gocritic // false positive: CGO AST confuses dupSubExpr
+		s := p.mix.Load()
+		more, callback := p.popLocked(s)
 		p.mu.Unlock()
-
-		if t == 0 {
+		if !more {
 			return
 		}
-		if t < 0 {
-			if strOut != nil {
-				C.aux_gst_free(strOut)
-			}
+		if callback == nil {
 			continue
 		}
-		switch C.GstMessageType(t) {
-		case C.GST_MESSAGE_APPLICATION:
-			var uri string
-			if strOut != nil {
-				uri = C.GoString((*C.char)(unsafe.Pointer(strOut)))
-				C.aux_gst_free(strOut)
+		if s == nil {
+			go callback()
+			continue
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if p.mix.Load() == s {
+				callback()
 			}
-			if uri != "" {
-				p.mu.Lock()
-				p.committedURI = uri
-				p.mu.Unlock()
-			}
-		case C.GST_MESSAGE_STREAM_START:
-			p.mu.Lock()
-			var cb func(string)
-			uri := p.committedURI
-			if uri != "" {
-				p.committedURI = ""
-				cb = p.onStreamStart
-			}
-			p.mu.Unlock()
-			if cb != nil {
-				go cb(uri)
-			}
-		case C.GST_MESSAGE_EOS:
-			p.mu.Lock()
-			cb := p.onEOS
-			p.mu.Unlock()
-			if cb != nil {
-				go cb()
-			}
-		case C.GST_MESSAGE_ERROR:
-			var msg string
-			if strOut != nil {
-				msg = C.GoString((*C.char)(unsafe.Pointer(strOut)))
-				C.aux_gst_free(strOut)
-			}
-			if strings.Contains(msg, "No suitable plugins found") || strings.Contains(msg, "missing a plug-in") {
-				msg = fmt.Sprintf("%s (%s)", msg, aacDecoderHelp)
-			}
-			p.mu.Lock()
-			cb := p.onError
-			p.mu.Unlock()
-			if cb != nil {
-				go cb(fmt.Errorf("gst: %s", msg))
-			}
+		}()
+		select {
+		case <-done:
+		case <-p.stop:
+			return
 		}
 	}
+}
+
+func (p *Player) popLocked(session *mixSession) (bool, func()) {
+	var str *C.gchar
+	var event C.MixBoundary
+	t := C.aux_gst_pop_bus(p.pipeline, &str, &event) //nolint:gocritic
+	var value string
+	if str != nil {
+		value = C.GoString((*C.char)(unsafe.Pointer(str)))
+		C.aux_gst_free(str)
+	}
+	switch C.GstMessageType(t) {
+	case C.GST_MESSAGE_APPLICATION:
+		if event.epoch != 0 {
+			if session == nil || session.epoch != uint64(event.epoch) || C.aux_mix_live(session.native) == 0 ||
+				!session.advance(uint64(event.serial), uint64(event.generation), uint64(event.child), AutoMixRole(event.role)) {
+				break
+			}
+			if value != "" {
+				if cb := p.onStreamStart; cb != nil {
+					return true, func() { cb(value) }
+				}
+			} else if cb := p.onBoundary; cb != nil {
+				b := AutoMixBoundary{uint64(event.generation), AutoMixRole(event.role), int64(event.source), time.Duration(event.running)}
+				return true, func() { cb(b) }
+			}
+		} else if session == nil {
+			p.committedURI = value
+		}
+	case C.GST_MESSAGE_STREAM_START:
+		if session == nil && p.committedURI != "" {
+			uri := p.committedURI
+			p.committedURI = ""
+			if cb := p.onStreamStart; cb != nil {
+				return true, func() { cb(uri) }
+			}
+		}
+	case C.GST_MESSAGE_EOS:
+		if session != nil {
+			C.aux_mix_cancel(session.native, 0)
+		}
+		return true, p.onEOS
+	case C.GST_MESSAGE_ERROR:
+		if session != nil {
+			C.aux_mix_cancel(session.native, 0)
+		}
+		if strings.Contains(value, "No suitable plugins found") || strings.Contains(value, "missing a plug-in") {
+			value = fmt.Sprintf("%s (%s)", value, aacDecoderHelp)
+		}
+		if cb := p.onError; cb != nil {
+			return true, func() { cb(fmt.Errorf("gst: %s", value)) }
+		}
+	}
+	return t != 0, nil
 }
