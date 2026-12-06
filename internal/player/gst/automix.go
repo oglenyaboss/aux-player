@@ -28,7 +28,8 @@ typedef struct AuxMix {
     guint switching;
     guint64 issued, drained;
     guint64 epoch, owner, selected, audible, audible_base, presented;
-    gboolean cancelled, resetting, terminal;
+    gboolean cancelled, resetting;
+    GstMessageType terminal;
     MixInput *dispatch, *whole, *tail, *bridge;
     gchar *ordinary;
     GHashTable *starts;
@@ -42,7 +43,6 @@ typedef struct AuxMix {
     gint timeline_rate;
     guint64 left, frames, origin, rate_base, end_ns, base, start;
     gboolean exact_segment, notify, invalid;
-    GstEvent *after;
 } AuxMix;
 
 typedef struct { GWeakRef target; gulong id; } MixWatch;
@@ -127,7 +127,6 @@ void aux_mix_unref(gpointer data) {
     g_free(m->ordinary);
     g_clear_pointer(&m->starts, g_hash_table_unref);
     g_clear_pointer(&m->current, input_unref);
-    g_clear_pointer(&m->after, gst_event_unref);
     g_free(m->key);
     g_mutex_clear(&m->mu);
     g_cond_clear(&m->switched);
@@ -140,7 +139,7 @@ static void mix_closure_unref(gpointer data, GClosure *closure) { aux_mix_unref(
 
 gboolean aux_mix_cancel(AuxMix *m, guint64 owner) {
     g_mutex_lock(&m->mu);
-    gboolean ok = !owner || (!m->cancelled && m->owner == owner);
+    gboolean ok = !owner || (m->owner == owner && (!m->cancelled || m->terminal == GST_MESSAGE_ERROR));
     if (ok) {
         m->cancelled = TRUE;
         g_clear_pointer(&m->whole, input_unref);
@@ -679,7 +678,40 @@ static void mix_segment(AuxMix *m, GstPad *pad, GstPadProbeInfo *info) {
     GST_PAD_PROBE_INFO_DATA(info) = next;
 }
 
-static GstPadProbeReturn mix_buffer(AuxMix *m, GstPadProbeInfo *info) {
+typedef struct {
+    AuxMix *mix;
+    GstPad *sink;
+    GstEvent *event;
+} MixMarker;
+
+static void mix_marker_free(gpointer data) {
+    MixMarker *marker = data;
+    g_clear_pointer(&marker->event, gst_event_unref);
+    gst_object_unref(marker->sink);
+    aux_mix_unref(marker->mix);
+    g_free(marker);
+}
+
+static GstPadProbeReturn mix_send_after_push(GstPad *src, GstPadProbeInfo *info, gpointer data) {
+    MixMarker *marker = data;
+    if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_PUSH) &&
+        gst_pad_get_last_flow_return(src) == GST_FLOW_OK && aux_mix_live(marker->mix))
+        gst_pad_send_event(marker->sink, g_steal_pointer(&marker->event));
+    return GST_PAD_PROBE_REMOVE;
+}
+
+static void mix_mark_push(AuxMix *m, GstPad *sink, GstEvent *event) {
+    GstPad *src = gst_pad_get_peer(sink);
+    if (!src) { gst_event_unref(event); return; }
+    MixMarker *marker = g_new(MixMarker, 1);
+    marker->mix = mix_ref(m);
+    marker->sink = gst_object_ref(sink);
+    marker->event = event;
+    gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_PUSH | GST_PAD_PROBE_TYPE_IDLE, mix_send_after_push, marker, mix_marker_free);
+    gst_object_unref(src);
+}
+
+static GstPadProbeReturn mix_buffer(AuxMix *m, GstPad *pad, GstPadProbeInfo *info) {
     GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
     if (!m->current) return GST_PAD_PROBE_OK;
     if (m->exact_segment) {
@@ -716,9 +748,10 @@ static GstPadProbeReturn mix_buffer(AuxMix *m, GstPadProbeInfo *info) {
             "source", G_TYPE_UINT64, i->source, "running", G_TYPE_UINT64, m->base, NULL);
         if (i->role == MIX_WHOLE || i->role == MIX_ORDINARY) gst_structure_set(s, "uri", G_TYPE_STRING, i->uri, NULL);
         GstMessage *msg = gst_message_new_application(NULL, s);
-        m->after = gst_event_new_sink_message("aux-mix-boundary", msg);
+        GstEvent *marker = gst_event_new_sink_message("aux-mix-boundary", msg);
         gst_message_unref(msg);
-        GST_EVENT_TIMESTAMP(m->after) = MAX(m->start, GST_BUFFER_PTS(buf));
+        GST_EVENT_TIMESTAMP(marker) = MAX(m->start, GST_BUFFER_PTS(buf));
+        mix_mark_push(m, pad, marker);
     }
     return GST_PAD_PROBE_OK;
 }
@@ -730,8 +763,7 @@ static GstPadProbeReturn mix_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer da
     if (buffer && m->invalid) return GST_PAD_PROBE_DROP;
     if (ev && GST_EVENT_TYPE(ev) == GST_EVENT_FLUSH_START) aux_mix_cancel(m, 0);
     if ((ev && !GST_EVENT_IS_SERIALIZED(ev)) || !aux_mix_live(m)) return GST_PAD_PROBE_OK;
-    if (m->after) gst_pad_send_event(pad, g_steal_pointer(&m->after));
-    if (buffer) return mix_buffer(m, info);
+    if (buffer) return mix_buffer(m, pad, info);
     switch (GST_EVENT_TYPE(ev)) {
     case GST_EVENT_STREAM_START: if (!mix_stream_start(m, ev)) return GST_PAD_PROBE_DROP; break;
     case GST_EVENT_SEGMENT: mix_segment(m, pad, info); break;
@@ -744,7 +776,7 @@ static void mix_message(GstBus *bus, GstMessage *msg, gpointer data) {
     AuxMix *m = data;
     if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR || GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS) {
         g_mutex_lock(&m->mu);
-        m->terminal = TRUE;
+        if (m->terminal != GST_MESSAGE_ERROR) m->terminal = GST_MESSAGE_TYPE(msg);
         g_cond_broadcast(&m->switched);
         g_mutex_unlock(&m->mu);
         return;

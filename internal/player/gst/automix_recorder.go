@@ -119,19 +119,23 @@ static void close_recording(gpointer data) {
     g_free(r);
 }
 
+typedef struct { SinkRecorder *recorder; guint stream; } HoldPCM;
+
 static GstPadProbeReturn hold_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
-    return GST_PAD_PROBE_OK;
+    HoldPCM *g = data;
+    return !g->stream || g->recorder->filter_stream == g->stream ? GST_PAD_PROBE_OK : GST_PAD_PROBE_PASS;
 }
 
-static gulong gate_filter(GstElement *p, gulong id) {
+static GstPad *gate_filter(GstElement *p, guint stream, gulong *id) {
     GstElement *filter = NULL;
     g_object_get(p, "audio-filter", &filter, NULL);
     GstPad *pad = gst_element_get_static_pad(filter, "src");
-    if (id) gst_pad_remove_probe(pad, id);
-    else id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER, hold_pcm, NULL, NULL);
-    gst_object_unref(pad);
+    HoldPCM *g = g_new(HoldPCM, 1);
+    g->recorder = g_object_get_data(G_OBJECT(p), "aux-test-recorder");
+    g->stream = stream;
+    *id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER, hold_pcm, g, g_free);
     gst_object_unref(filter);
-    return id;
+    return pad;
 }
 
 typedef struct {
@@ -247,10 +251,25 @@ func (g *finishGate) close()                  { C.finish_gate_remove((*C.FinishG
 
 func (p *Player) replayFirstGroup() bool { return C.replay_first_group(p.pipeline) != 0 }
 
-func (p *Player) holdRecordedPCM() func() {
-	id := C.gate_filter(p.pipeline, 0)
-	return func() { C.gate_filter(p.pipeline, id) }
+type pcmGate struct {
+	pad *C.GstPad
+	id  C.gulong
 }
+
+func (p *Player) holdRecordedStream(stream C.guint) pcmGate {
+	var id C.gulong
+	pad := C.gate_filter(p.pipeline, stream, &id)
+	return pcmGate{pad, id}
+}
+
+func (g pcmGate) blocked() bool { return C.gst_pad_is_blocking(g.pad) != 0 }
+
+func (g pcmGate) release() {
+	C.gst_pad_remove_probe(g.pad, g.id)
+	C.gst_object_unref(C.gpointer(g.pad))
+}
+
+func (p *Player) holdRecordedPCM() func() { return p.holdRecordedStream(0).release }
 
 func (p *Player) recordHandoffs(events, pcm string) bool {
 	e, b := C.CString(events), C.CString(pcm)
