@@ -86,3 +86,10 @@ For live `aux-player` playback, we NEVER need stems for the middle of the song:
 - **Picker agent:** `internal/vibeai/engine.go:36-40` (`Track` struct — no BPM/key/energy yet, tracked in `#5`), `internal/vibeai/search.go:46` (pre-selection candidate formatting), `internal/vibeai/prompt.go:27` (playlist arc ordering), `internal/vibeai/agent.go:917,1006` (`submitCandidates` / accepted names).
 - **Config & Settings UI:** `internal/config/config.go:13-57,76,108-210` (`*bool` toggle pattern like `DiscordRPC` / `VibeEggs`), `internal/stage/settings.go:181-200,302-330`, `internal/tui/stage.go:349-362` (`s.host.discord(on)` live toggle pattern), `internal/tui/stage_settings_test.go:428-452`.
 - **Note on CDM discovery:** `internal/player/browserless/cdm_finder.go:15-24` picks the newest `libwidevinecdm.so` by mtime; `AUX_CDM_PATH` overrides it.
+
+## 5. Live listening gate (`#42`)
+
+1. On Linux, run the browserless build with an already authorized Apple Music account and the local worker/checkpoints described in [`internal/automix/README.md`](../../internal/automix/README.md). Use the normal audio output, not `AUX_NULL_AUDIO`. Confirm Settings shows AutoMix as ready and that it starts off on a fresh config.
+2. With AutoMix on, let a three-track queue advance naturally. Listen for chopped vocals, a click or level step at either join, a swallowed intro, or a pause while a bridge renders. Compare a tempo-matched pair and an intentional tempo reset against the `v14b` recipe behavior above.
+3. With the mode on, try Next and Seek during ordinary playback and during a bridge. Turn AutoMix off in Settings and confirm the next uncommitted pair plays ordinary gapless. A transition that already selected its input may finish; disabling must not cut or replay it.
+4. Record architecture, revisions, track pairs, audible failures (if any), and the background-render and cached-plan timings on `#37`. The limits are `<= 45s` and `< 0.5s` respectively; a cache hit is not a render. Do not include tokens, media URLs, or audio files. A null-sink run or an offline synthetic benchmark is not owner listening sign-off.

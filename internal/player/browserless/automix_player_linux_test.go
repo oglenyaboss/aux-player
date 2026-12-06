@@ -137,18 +137,32 @@ func newMixFixture(t *testing.T, rate int) *mixFixture {
 
 func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
-	a := newAutomixWindowFixture(t, rate, []int{50, 55, 59})
-	b := newAutomixToneFixture(t, a.server, rate, []int{33, 47}, 770)
+	f := newConfiguredMixFixture(t, rate, false, []int{50, 55, 59}, []int{33, 47})
+	f.bridge = automixFixturePCM(rate/3, rate, 550)
+	path := filepath.Join(t.TempDir(), "bridge.wav")
+	if err := os.WriteFile(path, automixWAV(f.bridge, rate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.render = func(_ context.Context, req automix.Req) (automix.TransitionResult, error) {
+		return automix.TransitionResult{SampleRate: rate, AStartSample: playerCutAU*1024 - 2112 + playerResidual, AEndSample: req.A.TotalSamples, BResumeSample: playerResume, Recipe: "echo_out_djm", BridgePath: path, BridgeFrames: len(f.bridge) / 4}, nil
+	}
+	return f
+}
+
+func newConfiguredMixFixture(t *testing.T, rate int, enabled bool, groupsA, groupsB []int) *mixFixture {
+	t.Helper()
+	a := newAutomixWindowFixture(t, rate, groupsA)
+	b := newAutomixToneFixture(t, a.server, rate, groupsB, 770)
 	c := newAutomixToneFixture(t, a.server, rate, []int{45}, 900)
 	sink, err := newAudioSink()
 	if err != nil {
 		t.Fatal(err)
 	}
 	observed := &observedSink{linuxSink: sink.(linuxSink), starts: make(chan string, 32), positions: make(chan time.Duration, 128), marks: make(chan mixBoundary, 12)}
-	f := &mixFixture{sink: observed, a: a, b: b, c: c, gets: make(chan playerGET, 50), requests: make(chan automix.Req, 12), bridge: automixFixturePCM(rate/3, rate, 550)}
+	f := &mixFixture{sink: observed, a: a, b: b, c: c, gets: make(chan playerGET, 50), requests: make(chan automix.Req, 12)}
 	byID := map[string]*automixWindowFixture{"A": a, "B": b, "C": c}
 	f.sources = byID
-	p := &Player{cfg: &config.Config{AutoMixCacheDir: t.TempDir()}, streamer: a.server, sink: observed, doneCh: make(chan struct{}), state: player.State{Volume: 1, Bitrate: 256}}
+	p := &Player{cfg: &config.Config{AutoMix: enabled, AutoMixCacheDir: t.TempDir()}, streamer: a.server, sink: observed, doneCh: make(chan struct{}), state: player.State{Volume: 1, Bitrate: 256}}
 	f.p = p
 	for _, id := range []string{"A", "B", "C"} {
 		f.tracks = append(f.tracks, provider.Track{ID: id, CatalogID: id, Title: id, Duration: byID[id].duration + time.Second})
@@ -164,13 +178,6 @@ func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 			return "", 0, errors.New("unknown fixture source")
 		}
 		return s.url, s.duration, nil
-	}
-	path := filepath.Join(t.TempDir(), "bridge.wav")
-	if err := os.WriteFile(path, automixWAV(f.bridge, rate), 0600); err != nil {
-		t.Fatal(err)
-	}
-	f.render = func(_ context.Context, req automix.Req) (automix.TransitionResult, error) {
-		return automix.TransitionResult{SampleRate: rate, AStartSample: playerCutAU*1024 - 2112 + playerResidual, AEndSample: req.A.TotalSamples, BResumeSample: playerResume, Recipe: "echo_out_djm", BridgePath: path, BridgeFrames: len(f.bridge) / 4}, nil
 	}
 	p.startPlayback(mixEngine{
 		preflight: func(ctx context.Context) automix.Availability {
@@ -216,14 +223,19 @@ func (f *mixFixture) captureGET(w http.ResponseWriter, r *http.Request) {
 
 func (f *mixFixture) play(t *testing.T, on bool) {
 	t.Helper()
-	mux := f.a.server.server.Handler.(*http.ServeMux)
-	mux.HandleFunc("GET /stream/{id}/{file}", f.captureGET)
 	if on {
 		if !f.p.AutoMixSupported() {
 			t.Fatal("clocked Gst AutoMix sink unavailable before first opt-in")
 		}
 		f.p.SetAutoMixEnabled(true)
 	}
+	f.playQueue(t)
+}
+
+func (f *mixFixture) playQueue(t *testing.T) {
+	t.Helper()
+	mux := f.a.server.server.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /stream/{id}/{file}", f.captureGET)
 	if err := f.p.SetQueueTracks(f.tracks); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +329,11 @@ func TestAutoMixPlayerOrdinary(t *testing.T) {
 		t.Fatal("off changed ordinary A/B")
 	}
 	f.waitTrack(t, "B")
-	if f.probes.Load() != 0 || len(f.requests) != 0 {
+	if !bytes.Equal(f.waitGET(t, "whole", f.c.streamID), f.c.fullADTS) {
+		t.Fatal("off changed ordinary C")
+	}
+	f.waitTrack(t, "C")
+	if f.probes.Load() != 0 || len(f.requests) != 0 || f.sink.exactOpens.Load() != 0 || len(f.sink.marks) != 0 {
 		t.Fatal("off started worker")
 	}
 }

@@ -63,6 +63,14 @@ type Req struct {
 	fixtureB json.RawMessage
 }
 
+func PlanAndRenderFixture(ctx context.Context, req Req, a, b json.RawMessage) (TransitionResult, error) {
+	if len(a) == 0 || len(b) == 0 {
+		return TransitionResult{}, errors.New("automix: both fixture features required")
+	}
+	req.fixtureA, req.fixtureB = a, b
+	return PlanAndRender(ctx, req)
+}
+
 // Plan carries the selector's recipe and informational metrics. It deliberately
 // carries no sample geometry: only TransitionResult's source intervals are binding.
 type Plan struct {
