@@ -131,7 +131,7 @@ func TestAutomixDebugArmRootCauses(t *testing.T) {
 		f.server.mu.Lock()
 		st := f.server.streams[f.streamID]
 		st.segments = append([]segmentRef(nil), st.segments...)
-		st.segments[1].duration += 0.01
+		st.segments[0].duration += 0.01
 		f.server.mu.Unlock()
 		p.openPrepared(preparedNext{streamURL: f.url, duration: f.duration})
 		armFailureLine(t, buf, "ambiguous_segment_boundary")
@@ -240,7 +240,7 @@ func TestAutomixDebugArmErrorPaths(t *testing.T) {
 		f.server.mu.Lock()
 		st := f.server.streams[f.streamID]
 		st.segments = append([]segmentRef(nil), st.segments...)
-		st.segments[1].duration += 0.01
+		st.segments[0].duration += 0.01
 		f.server.mu.Unlock()
 		_, err := f.server.ArmAutomix(f.streamID, 42, f.duration, Remainder{}, runningClock, stage)
 		armClass(t, err, "ambiguous_segment_boundary")

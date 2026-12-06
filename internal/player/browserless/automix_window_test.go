@@ -352,6 +352,106 @@ func TestAutomixRemainderGrantsAreBounded(t *testing.T) {
 	f.server.RevokeAutomixRemainder(first)
 }
 
+func automixPartialTerminalFixture(t *testing.T) *automixWindowFixture {
+	t.Helper()
+	f := newAutomixWindowFixture(t, 44100, []int{30, 57})
+	const terminalEXTINF = 1.305030
+	f.segments[1].duration = terminalEXTINF
+	st := f.server.streams[f.streamID]
+	st.segments[1].duration = terminalEXTINF
+	var seconds float64
+	for _, seg := range st.segments {
+		seconds += seg.duration
+	}
+	f.duration = time.Duration(seconds * float64(time.Second))
+	st.totalDur = f.duration
+	return f
+}
+
+func automixPartialTerminalHead(t *testing.T, f *automixWindowFixture) Window {
+	t.Helper()
+	const headEnd = 18 * automixFramesPerAU
+	head, err := f.server.ExtractAutomixWindow(context.Background(), f.streamID, f.duration,
+		0, headEnd, f.rate, 0)
+	if err != nil {
+		t.Fatalf("head extraction before terminal segment: %v", err)
+	}
+	if got := head.Segments(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("head segments = %v, want [0]", got)
+	}
+	return head
+}
+
+func TestAutomixPartialTerminalWindowMatchesPhysicalFrames(t *testing.T) {
+	f := automixPartialTerminalFixture(t)
+	if f.totalSamples != 86976 {
+		t.Fatalf("fixture total samples = %d, want 86976", f.totalSamples)
+	}
+	tail, err := f.server.ExtractAutomixWindow(context.Background(), f.streamID, f.duration,
+		0, f.totalSamples, f.rate, 0)
+	if err != nil {
+		t.Fatalf("full window with fractional terminal EXTINF: %v", err)
+	}
+	if tail.TotalSamples() != f.totalSamples {
+		t.Errorf("window total samples = %d, want %d", tail.TotalSamples(), f.totalSamples)
+	}
+	if want := f.pcmRange(t, 0, f.totalSamples); !bytes.Equal(tail.PCM(), want) {
+		t.Error("window PCM is not the full fixture decode minus the 2112-frame encoder trim")
+	}
+	if got, want := tail.AUs(), []int{30, 57}; !equalInts(got, want) {
+		t.Errorf("window AUs = %v, want %v", got, want)
+	}
+}
+
+func TestAutomixPartialTerminalRemainderRejectsShortFinalSegment(t *testing.T) {
+	f := automixPartialTerminalFixture(t)
+	head := automixPartialTerminalHead(t, f)
+	frames, err := parseAutomixADTS(f.adts[1], f.rate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 57 {
+		t.Fatalf("terminal fixture has %d AUs, want 57", len(frames))
+	}
+	f.adts[1] = bytes.Clone(f.adts[1][:frames[len(frames)-1].start])
+	r, err := f.server.PrepareAutomixRemainder(context.Background(), f.streamID, f.duration,
+		0, head, automixDefaultPrerollAUs)
+	if err == nil {
+		t.Fatal("granted a remainder with a 56-AU terminal segment requiring 57 AUs")
+	}
+	if r.URI() != "" {
+		t.Errorf("rejected remainder returned URI %q", r.URI())
+	}
+	resp, err := http.Get(f.url) //nolint:gosec // loopback fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("ordinary route status after rejected remainder = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestAutomixPartialTerminalRemainderVerifiesFinalFetch(t *testing.T) {
+	f := automixPartialTerminalFixture(t)
+	head := automixPartialTerminalHead(t, f)
+	before := f.hits[1].Load()
+	r, err := f.server.PrepareAutomixRemainder(context.Background(), f.streamID, f.duration,
+		0, head, automixDefaultPrerollAUs)
+	if err != nil {
+		t.Fatalf("remainder with complete terminal segment: %v", err)
+	}
+	if r.URI() == "" {
+		t.Fatal("accepted remainder has no URI")
+	}
+	if got := f.hits[1].Load(); got != before+1 {
+		t.Errorf("terminal segment fetched %d times, want %d", got, before+1)
+	}
+	if got := f.get(t, f.url); !bytes.Equal(got, f.fullADTS) {
+		t.Error("ordinary playback bytes changed after the bounded terminal check")
+	}
+}
+
 func equalInts(a, b []int) bool {
 	if len(a) != len(b) {
 		return false
