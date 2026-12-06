@@ -255,10 +255,10 @@ type automixManifest struct {
 
 func automixManifestFor(segments []segmentRef, duration time.Duration, rate int) (automixManifest, error) {
 	if rate != 44100 && rate != 48000 {
-		return automixManifest{}, errors.New("automix: unsupported rate")
+		return automixManifest{}, errAutomixUnsupportedRate
 	}
 	if len(segments) == 0 || duration <= 0 {
-		return automixManifest{}, errors.New("automix: no manifest or track duration")
+		return automixManifest{}, errAutomixNoManifest
 	}
 	manifest := automixManifest{bounds: make([]int64, len(segments)+1)}
 	var seconds float64
@@ -266,22 +266,22 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 		exact := seg.duration * float64(rate) / automixFramesPerAU
 		aus := math.Round(exact)
 		if !(aus >= 1 && aus <= automixMaxDecodedAUs && math.Abs(exact-aus) <= 0.001) {
-			return automixManifest{}, errors.New("automix: ambiguous segment AU boundary")
+			return automixManifest{}, errAutomixAmbiguousSegment
 		}
 		manifest.bounds[i+1] = manifest.bounds[i] + int64(aus) //nolint:gosec // rounded, bounded AU count
 		seconds += seg.duration
 	}
-	catalogAU := duration.Seconds() * float64(rate) / automixFramesPerAU
+	durationAU := duration.Seconds() * float64(rate) / automixFramesPerAU
 	const toleranceAU = 0.4
-	if math.Abs(catalogAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
+	if math.Abs(durationAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
 		math.Abs(duration.Seconds()-seconds) > toleranceAU*automixFramesPerAU/float64(rate) ||
-		math.Round(catalogAU) != float64(manifest.bounds[len(segments)]) {
-		return automixManifest{}, errors.New("automix: catalog duration disagrees with manifest AUs")
+		math.Round(durationAU) != float64(manifest.bounds[len(segments)]) {
+		return automixManifest{}, errAutomixManifestDuration
 	}
 	manifest.totalAU = manifest.bounds[len(segments)]
 	manifest.totalSamples = manifest.totalAU*automixFramesPerAU - automixEncoderTrim
 	if manifest.totalSamples <= 0 {
-		return automixManifest{}, errors.New("automix: track shorter than encoder trim")
+		return automixManifest{}, errAutomixShortTrack
 	}
 	return manifest, nil
 }
@@ -327,7 +327,7 @@ func (s *StreamServer) automixStream(streamID string) (*trackStream, error) {
 	st := s.streams[streamID]
 	s.mu.RUnlock()
 	if st == nil {
-		return nil, errors.New("automix: unknown stream")
+		return nil, errAutomixUnknownStream
 	}
 	return st, nil
 }
@@ -338,9 +338,9 @@ type automixSource struct {
 
 func (st *trackStream) nativeAutomixRate() (int, error) {
 	cfg := st.audioCfg
-	if st.nativeLC == nil || len(st.segments) == 0 || cfg.ObjectType != 2 || cfg.ChanConfig != 2 ||
+	if st.nativeLC == nil || cfg.ObjectType != 2 || cfg.ChanConfig != 2 ||
 		cfg.FreqIndex != 3 && cfg.FreqIndex != 4 || automixRates[cfg.FreqIndex] != st.nativeLC.rate {
-		return 0, errors.New("automix: no verified AAC-LC stream")
+		return 0, errAutomixNoVerifiedAACLC
 	}
 	return st.nativeLC.rate, nil
 }
