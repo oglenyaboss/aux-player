@@ -248,9 +248,10 @@ func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int, aus int
 }
 
 type automixManifest struct {
-	bounds       []int64
-	totalAU      int64
-	totalSamples int64
+	bounds         []int64
+	totalAU        int64
+	totalSamples   int64
+	verifyTerminal bool
 }
 
 func automixManifestFor(segments []segmentRef, duration time.Duration, rate int) (automixManifest, error) {
@@ -261,17 +262,29 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 		return automixManifest{}, errAutomixNoManifest
 	}
 	manifest := automixManifest{bounds: make([]int64, len(segments)+1)}
-	var seconds float64
+	var padding, seconds float64
 	for i, seg := range segments {
 		exact := seg.duration * float64(rate) / automixFramesPerAU
-		aus := math.Round(exact)
-		if !(aus >= 1 && aus <= automixMaxDecodedAUs && math.Abs(exact-aus) <= 0.001) {
+		rounded := math.Round(exact)
+		aus := rounded
+		precise := math.Abs(exact-rounded) <= 0.001
+		if i == len(segments)-1 {
+			if !precise {
+				aus = math.Ceil(exact)
+				padding = aus - exact
+				precise = true
+				manifest.verifyTerminal = true
+			} else if exact > rounded {
+				manifest.verifyTerminal = true
+			}
+		}
+		if !(aus >= 1 && aus <= automixMaxDecodedAUs && precise) {
 			return automixManifest{}, errAutomixAmbiguousSegment
 		}
 		manifest.bounds[i+1] = manifest.bounds[i] + int64(aus) //nolint:gosec // rounded, bounded AU count
 		seconds += seg.duration
 	}
-	durationAU := duration.Seconds() * float64(rate) / automixFramesPerAU
+	durationAU := duration.Seconds()*float64(rate)/automixFramesPerAU + padding
 	const toleranceAU = 0.4
 	if math.Abs(durationAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
 		math.Abs(duration.Seconds()-seconds) > toleranceAU*automixFramesPerAU/float64(rate) ||
@@ -461,8 +474,8 @@ func (s *StreamServer) ExtractAutomixWindow(ctx context.Context, streamID string
 }
 
 // PrepareAutomixRemainder maps a playable B resume to exact head AU counts and
-// registers a bounded, single-purpose query for the HTTP AU skip. It fetches
-// nothing and does not opt the stream into analysis.
+// registers a bounded, single-purpose query for the HTTP AU skip. It verifies
+// a partial terminal AU if the head window did not already cover it.
 func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID string, duration time.Duration,
 	resumeSample int64, head Window, prerollAUs int) (Remainder, error) {
 	if err := ctx.Err(); err != nil {
@@ -516,6 +529,27 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 	if trim <= 0 || trim > (prerollAUs+1)*automixFramesPerAU {
 		return Remainder{}, errors.New("automix: invalid B trim")
 	}
+	served := make(segmentDigests)
+	if manifest.verifyTerminal {
+		last := len(segments) - 1
+		if len(headSegments) == len(segments) {
+			sum, ok := head.digests[last]
+			if !ok {
+				return Remainder{}, errAutomixAmbiguousSegment
+			}
+			served[last] = sum
+		} else {
+			span := automixSpan{first: last, last: last, firstAU: manifest.bounds[last]}
+			terminal, _, err := s.automixFetch(ctx, st, span, rate, manifest)
+			if err != nil {
+				return Remainder{}, err
+			}
+			if len(terminal) != 1 {
+				return Remainder{}, errAutomixAmbiguousSegment
+			}
+			served[last] = sha256.Sum256(terminal[0])
+		}
+	}
 	nonceBytes := make([]byte, 16)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return Remainder{}, err
@@ -532,7 +566,7 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 		Remainder: r, createdAt: now, expiresAt: now.Add(automixRemainderTTL),
 		media: &remainderMedia{
 			track: st, headADTS: append([][]byte(nil), head.headADTS[segment:]...),
-			manifest: manifest, served: make(segmentDigests),
+			manifest: manifest, served: served,
 		},
 	}
 	s.remainderMu.Lock()

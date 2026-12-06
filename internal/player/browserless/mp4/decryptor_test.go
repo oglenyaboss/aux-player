@@ -85,26 +85,45 @@ func TestParseAudioConfig_Ignores0x05ByteInBitrateFields(t *testing.T) {
 }
 
 func TestMatchesNativeAACLCProtectedSampleEntry(t *testing.T) {
-	dc := append([]byte{0x40, 0x15}, make([]byte, 11)...)
-	dc = append(dc, 5, 2, 0x11, 0x90)
-	es := append([]byte{0, 1, 0, 4, 17}, dc...)
-	es = append(es, 6, 1, 2)
-	esds := makeBox("esds", append([]byte{0, 0, 0, 0, 3, 25}, es...))
-	for _, original := range []string{"mp4a", "ac-3"} {
-		entry := make([]byte, 28)
-		binary.BigEndian.PutUint16(entry[6:], 1)
-		binary.BigEndian.PutUint16(entry[16:], 2)
-		binary.BigEndian.PutUint32(entry[24:], 48000<<16)
-		entry = append(entry, esds...)
-		entry = append(entry, makeBox("sinf", makeBox("frma", []byte(original)))...)
-		init := makeBox("stsd", append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, makeBox("enca", entry)...))
-		for _, kind := range []string{"stbl", "minf", "mdia", "trak", "moov"} {
-			init = makeBox(kind, init)
-		}
-		cfg, err := ParseAudioConfig(init)
-		if err != nil || cfg.FreqIndex != 3 || MatchesNativeAACLC(init, cfg) != (original == "mp4a") {
-			t.Fatalf("original format %s: legacy cfg=%+v err=%v native=%t", original, cfg, err, MatchesNativeAACLC(init, cfg))
-		}
+	for _, tc := range []struct {
+		name       string
+		original   string
+		streamByte byte
+		asc        []byte
+		rate       uint32
+		freqIndex  int
+		want       bool
+	}{
+		{"mp4a_stream_0x15_48000", "mp4a", 0x15, []byte{0x11, 0x90}, 48000, 3, true},
+		{"ac3_stream_0x15_48000", "ac-3", 0x15, []byte{0x11, 0x90}, 48000, 3, false},
+		{"mp4a_stream_0x14_44100", "mp4a", 0x14, []byte{0x12, 0x10}, 44100, 4, true},
+		{"mp4a_stream_0x19_44100", "mp4a", 0x19, []byte{0x12, 0x10}, 44100, 4, false},
+		{"mp4a_stream_0x16_44100", "mp4a", 0x16, []byte{0x12, 0x10}, 44100, 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dc := append([]byte{0x40, tc.streamByte}, make([]byte, 11)...)
+			dc = append(dc, 5, 2, tc.asc[0], tc.asc[1])
+			es := append([]byte{0, 1, 0, 4, 17}, dc...)
+			es = append(es, 6, 1, 2)
+			esds := makeBox("esds", append([]byte{0, 0, 0, 0, 3, 25}, es...))
+			entry := make([]byte, 28)
+			binary.BigEndian.PutUint16(entry[6:], 1)
+			binary.BigEndian.PutUint16(entry[16:], 2)
+			binary.BigEndian.PutUint32(entry[24:], tc.rate<<16)
+			entry = append(entry, esds...)
+			entry = append(entry, makeBox("sinf", makeBox("frma", []byte(tc.original)))...)
+			init := makeBox("stsd", append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, makeBox("enca", entry)...))
+			for _, kind := range []string{"stbl", "minf", "mdia", "trak", "moov"} {
+				init = makeBox(kind, init)
+			}
+			cfg, err := ParseAudioConfig(init)
+			if err != nil || cfg.FreqIndex != tc.freqIndex {
+				t.Fatalf("legacy cfg=%+v err=%v, want FreqIndex=%d", cfg, err, tc.freqIndex)
+			}
+			if native := MatchesNativeAACLC(init, cfg); native != tc.want {
+				t.Fatalf("native=%t, want %t", native, tc.want)
+			}
+		})
 	}
 }
 

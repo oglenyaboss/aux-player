@@ -87,6 +87,96 @@ func fixtureGate(t *testing.T, f *automixWindowFixture, from Remainder, clock fu
 func pausedClock(uint64) (time.Duration, bool)  { return 0, true }
 func runningClock(uint64) (time.Duration, bool) { return time.Hour, true }
 
+func TestAutomixTerminalProofPublishRequiresFinalDigest(t *testing.T) {
+	t.Run("unmeasured truncated A", func(t *testing.T) {
+		a := automixPartialTerminalFixture(t)
+		frames, err := parseAutomixADTS(a.adts[1], a.rate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.adts[1] = bytes.Clone(a.adts[1][:frames[56].start])
+		b := newAutomixFixtureOn(t, a.server, a.rate, []int{30, 31})
+		r := fixtureRemainder(t, b, 3072)
+		g := fixtureGate(t, a, Remainder{}, runningClock, func(AutomixCommit) bool { return true })
+		if g.Publish(20, make([]byte, 4), r, "verify") {
+			t.Fatal("published a fractional A without proving its terminal segment")
+		}
+		if _, committed := g.Committed(); committed {
+			t.Error("fractional A without terminal proof was committed")
+		}
+	})
+	t.Run("measured cut without terminal", func(t *testing.T) {
+		a := automixPartialTerminalFixture(t)
+		b := newAutomixFixtureOn(t, a.server, a.rate, []int{30, 31})
+		r := fixtureRemainder(t, b, 3072)
+		g := fixtureGate(t, a, Remainder{}, runningClock, func(AutomixCommit) bool { return true })
+		partial := automixPartialTerminalHead(t, a)
+		if g.Publish(20, make([]byte, 4), r, "verify", partial) {
+			t.Fatal("published a measured cut whose window omitted the terminal segment")
+		}
+		if _, committed := g.Committed(); committed {
+			t.Error("measured cut without terminal proof was committed")
+		}
+	})
+	t.Run("measured whole tail", func(t *testing.T) {
+		a := automixPartialTerminalFixture(t)
+		b := newAutomixFixtureOn(t, a.server, a.rate, []int{30, 31})
+		r := fixtureRemainder(t, b, 3072)
+		g := fixtureGate(t, a, Remainder{}, runningClock, func(AutomixCommit) bool { return true })
+		whole, err := a.server.ExtractAutomixWindow(t.Context(), a.streamID, a.duration, 0, a.totalSamples, a.rate, 0)
+		if err != nil {
+			t.Fatalf("whole tail extraction: %v", err)
+		}
+		if !g.Publish(20, make([]byte, 4), r, "verify", whole) {
+			t.Fatal("refused a fractional A with a source-matched whole-tail proof")
+		}
+	})
+	t.Run("near-integral unmeasured A", func(t *testing.T) {
+		a := automixNearIntegralFixture(t, []int{30, 57}, 1.300340)
+		b := newAutomixFixtureOn(t, a.server, a.rate, []int{30, 31})
+		r := fixtureRemainder(t, b, 3072)
+		g := fixtureGate(t, a, Remainder{}, runningClock, func(AutomixCommit) bool { return true })
+		if g.Publish(20, make([]byte, 4), r, "verify") {
+			t.Fatal("published a near-integral A whose final AU needs proof")
+		}
+	})
+}
+
+func TestAutomixTerminalProofChainedTailMustMatchGrant(t *testing.T) {
+	for _, fullHead := range []bool{false, true} {
+		for _, changed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("full_head=%t/changed=%t", fullHead, changed), func(t *testing.T) {
+				a := automixPartialTerminalFixture(t)
+				var from Remainder
+				if fullHead {
+					from = fixtureRemainder(t, a, 0)
+				} else {
+					head := automixPartialTerminalHead(t, a)
+					var err error
+					from, err = a.server.PrepareAutomixRemainder(t.Context(), a.streamID, a.duration, 0, head, automixDefaultPrerollAUs)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				g := fixtureGate(t, a, from, runningClock, func(AutomixCommit) bool { return true })
+				if changed {
+					alt := newAutomixToneFixture(t, a.server, a.rate, []int{30, 57}, 880)
+					a.adts[1] = alt.adts[1]
+				}
+				whole, err := a.server.ExtractAutomixWindow(t.Context(), a.streamID, a.duration, 0, a.totalSamples, a.rate, 0)
+				if err != nil {
+					t.Fatalf("whole tail extraction: %v", err)
+				}
+				b := newAutomixFixtureOn(t, a.server, a.rate, []int{30, 31})
+				r := fixtureRemainder(t, b, 3072)
+				if got := g.Publish(20, make([]byte, 4), r, "verify", whole); got != !changed {
+					t.Fatalf("publish = %t, want %t", got, !changed)
+				}
+			})
+		}
+	}
+}
+
 func TestAutomixCommitLastSafeFrontier(t *testing.T) {
 	for _, rate := range []int{44100, 48000} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
@@ -315,7 +405,11 @@ func TestAutomixCommitCancelDisarm(t *testing.T) {
 			r := fixtureRemainder(t, b, 3072)
 			var calls atomic.Int32
 			g := fixtureGate(t, a, Remainder{}, pausedClock, func(AutomixCommit) bool { calls.Add(1); return true })
-			if !g.Publish(140, []byte{1, 2, 3, 4}, r, "airgap") {
+			tail, err := a.server.ExtractAutomixWindow(t.Context(), a.streamID, a.duration, 0, a.totalSamples, a.rate, 0)
+			if err != nil {
+				t.Fatalf("extract A tail: %v", err)
+			}
+			if !g.Publish(140, []byte{1, 2, 3, 4}, r, "airgap", tail) {
 				t.Fatal("could not publish ahead of paused reader")
 			}
 			ctx, cancel := context.WithCancel(t.Context())

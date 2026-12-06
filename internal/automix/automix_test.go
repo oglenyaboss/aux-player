@@ -176,6 +176,7 @@ func TestCachedPlanningMatchesFreshAndIsFast(t *testing.T) {
 	lvA, lvB := levelsFor("clean"), levelsFor("clean")
 	req, _, _ := fixtureReq(t, rate, frames, frames, start, lvA, lvB, 120, 120, 27,
 		grid(28, 2), grid(28, 3), nil)
+	req.B.TotalSamples = int64(240 * rate)
 	res := runFixture(t, req)
 	if res.AStartSample < start || res.AEndSample > start+int64(frames) || res.AEndSample <= res.AStartSample {
 		t.Fatalf("A source coordinates outside tail: %+v", res)

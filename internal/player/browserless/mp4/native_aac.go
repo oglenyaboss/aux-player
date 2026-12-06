@@ -75,7 +75,7 @@ func MatchesNativeAACLC(init []byte, cfg AudioConfig) bool {
 		return false
 	}
 	decoder, rest, ok := splitDescriptor(es[3:], 4)
-	if !ok || len(decoder) < 13 || decoder[0] != 0x40 || decoder[1] != 0x15 {
+	if !ok || len(decoder) < 13 || decoder[0] != 0x40 || decoder[1]&0xfe != 0x14 {
 		return false
 	}
 	sl, rest, ok := splitDescriptor(rest, 6)
