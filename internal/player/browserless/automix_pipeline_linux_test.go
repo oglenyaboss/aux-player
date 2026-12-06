@@ -146,10 +146,10 @@ func pipelineVibeOrder(t *testing.T, enabled bool, cacheDir string) []string {
 	}))
 	defer llmServer.Close()
 
-	engine, err := vibeai.Start(context.Background(), vibeai.Config{
-		AppleDeveloperToken: "fake-developer-token",
-		AppleUserToken:      "fake-user-token",
-		LLM:                 llm.Config{BaseURL: llmServer.URL, APIKey: "fake-model-key", Model: "pipeline"},
+	engine, err := vibeai.Start(t.Context(), vibeai.Config{
+		AppleDeveloperToken: t.Name(),
+		AppleUserToken:      t.Name(),
+		LLM:                 llm.Config{BaseURL: llmServer.URL, APIKey: t.Name(), Model: "pipeline"},
 		PortionSize:         2,
 		Lang:                "en",
 		LoadLibrary: func(context.Context) ([]vibeai.Song, []vibeai.Song, error) {
@@ -160,7 +160,7 @@ func pipelineVibeOrder(t *testing.T, enabled bool, cacheDir string) []string {
 	if err != nil {
 		t.Fatalf("vibeai.Start: %v", err)
 	}
-	portion, err := engine.TurnWithAutoMix(context.Background(), "keep the flow", vibeai.AutoMixContext{
+	portion, err := engine.TurnWithAutoMix(t.Context(), "keep the flow", vibeai.AutoMixContext{
 		Enabled: enabled, CurrentCatalogID: "A", CacheDir: cacheDir,
 	})
 	if err != nil {
