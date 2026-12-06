@@ -320,6 +320,8 @@ type Model struct {
 	trackT   float64
 	pos      float64
 	playing  bool
+	mixing   bool
+	mixAt    float64
 	pause    float64 // 0 playing … 1 paused: the play screen fades to black
 	idleT    float64 // seconds the player has not been playing; a gap between tracks stays lit
 	nowKey   string
@@ -1155,6 +1157,7 @@ func (m *Model) startTrack(i int) {
 	m.prev = m.cur
 	m.cur = i % len(m.queue)
 	m.trackT, m.pos, m.eggDone = 0, 0, false
+	m.mixing = false
 	m.to = m.themeFor(*m.curTrack())
 }
 
@@ -1248,6 +1251,14 @@ func (m *Model) Now(key string, pos float64, playing bool) bool {
 		}
 	}
 	return changed
+}
+
+func (m *Model) SetAutoMixing(on bool) bool {
+	if m.mixing == on {
+		return false
+	}
+	m.mixing, m.mixAt = on, m.t
+	return true
 }
 
 // Fail reports a host-side failure: in the player it becomes a toast, anywhere else

@@ -467,11 +467,15 @@ func (m *Model) stageStill() bool {
 
 // syncStageNow moves the scene to the player's current track and position;
 // focus gain calls it so the first frame after blur is not stale.
-func (m *Model) syncStageNow() {
-	if m.playerState.Track == nil {
-		return
+func (m *Model) syncStageNow() bool {
+	st, s := m.vibeAIP.m.st, m.playerState
+	if s.Track == nil {
+		return st.SetAutoMixing(false)
 	}
-	m.vibeAIP.m.st.Now(PlaybackID(*m.playerState.Track), m.playerState.Position.Seconds(), m.playerState.Playing)
+	key := PlaybackID(*s.Track)
+	changed := st.Now(key, s.Position.Seconds(), s.Playing)
+	mixChanged := st.SetAutoMixing(s.AutoMixing && s.Playing && !s.Loading && st.OnTrack(key))
+	return changed || mixChanged
 }
 
 // appendLog adds a timestamped entry to the debug log, capped at 500 lines.

@@ -594,6 +594,19 @@ func (m *Model) baseGeom() playGeom {
 	return playGeom{cx: 3, cy: 3, cw: ch * 2, ch: ch, px: 3, py: 3 + ch + 1, pw: w - 6}
 }
 
+func (m *Model) drawMixCue(f *fb, x, y int, label string) {
+	frames := [...]string{"▂▄▆", "▄▆▃", "▆▃▂", "▃▂▄"}
+	age := max(0, m.t-m.mixAt)
+	alpha := 0.7 + 0.3*easeOut(prog(age, 0, 0.18))
+	for i, glyph := range []rune(frames[int(age/0.16)%len(frames)]) {
+		tint := m.th.a1.lerp(m.th.a2, float64(i)/2)
+		if c := f.at(x+i, y); c != nil {
+			f.put(x+i, y, glyph, c.bg.lerp(tint, alpha))
+		}
+	}
+	f.fade(x+4, y, label, m.th.text.lerp(m.th.a2, 0.3), alpha, true)
+}
+
 func (m *Model) drawPlay(f *fb) {
 	tk := m.curTrack()
 	g := m.geom()
@@ -628,8 +641,19 @@ func (m *Model) drawPlay(f *fb) {
 		gap = 0
 	}
 	y += rows + gap
-	an := f.fade(x, y, trunc(tk.Artist, pw), m.th.text, easeOut(prog(m.trackT, 0.35, 0.5)), true)
-	if e != nil && e.credit != "" {
+	artistWidth := pw
+	mixLabel := ""
+	if m.mixing {
+		label := tr("Микс", "Mix")
+		if cueWidth := 6 + len([]rune(label)); pw > cueWidth {
+			artistWidth -= cueWidth
+			mixLabel = label
+		}
+	}
+	an := f.fade(x, y, trunc(tk.Artist, artistWidth), m.th.text, easeOut(prog(m.trackT, 0.35, 0.5)), true)
+	if mixLabel != "" {
+		m.drawMixCue(f, x+an+2, y, mixLabel)
+	} else if e != nil && e.credit != "" {
 		m.drawTag(f, x+an+3, y, pw-an-3, e)
 	}
 	y += 1 + gap

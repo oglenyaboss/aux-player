@@ -66,6 +66,44 @@ func frozenPlayer(t *testing.T) (*Model, time.Time) {
 	return m, at
 }
 
+func TestRenderAutoMixCue(t *testing.T) {
+	m := playModel(t)
+	m.width, m.height = 44, 26
+	at := m.vibeAIP.m.cache.now
+	frame := func() string {
+		for range 6 {
+			at = at.Add(stageFrameStep)
+			m.Update(stageTickMsg(at))
+		}
+		return ansi.Strip(m.View().Content)
+	}
+	label := stage.Tr("Микс", "Mix")
+	if got := frame(); strings.Contains(got, label) {
+		t.Fatal("ordinary playback showed the mix cue")
+	}
+	m.playerState.AutoMixing = true
+	m.Update(playerStateMsg(m.playerState))
+	first, next := frame(), frame()
+	if !strings.Contains(first, "▄▆▃ "+label) || !strings.Contains(next, "▆▃▂ "+label) {
+		t.Fatalf("expected two moving mix frames:\n%s\n%s", first, next)
+	}
+	m.playerState.Playing = false
+	m.Update(playerStateMsg(m.playerState))
+	if got := frame(); strings.Contains(got, label) {
+		t.Fatal("pause did not hide the mix cue")
+	}
+	m.playerState.Playing = true
+	m.Update(playerStateMsg(m.playerState))
+	if got := frame(); !strings.Contains(got, label) {
+		t.Fatal("resuming the transition did not restore the mix cue")
+	}
+	m.playerState.AutoMixing = false
+	m.Update(playerStateMsg(m.playerState))
+	if got := frame(); strings.Contains(got, label) {
+		t.Fatal("ending the transition did not hide the mix cue")
+	}
+}
+
 func TestRenderFocusedPlaysAtStageRate(t *testing.T) {
 	m := playModel(t)
 	base := m.vibeAIP.m.cache.now

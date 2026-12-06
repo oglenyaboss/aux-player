@@ -374,8 +374,8 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 					id = "B"
 					idx = 1
 				}
-				if s, _ := f.p.GetState(); s.Track.ID != id || f.p.QueueIndex() != idx {
-					t.Fatal("transport started from wrong logical source")
+				if s, _ := f.p.GetState(); s.Track.ID != id || f.p.QueueIndex() != idx || s.AutoMixing != (phase == mixBridge) {
+					t.Fatal("transport started from wrong logical source or mix phase")
 				}
 				var expected []byte
 				var role string
@@ -427,6 +427,9 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 					if err := f.p.Close(); err != nil {
 						t.Fatal(err)
 					}
+					if s, _ := f.p.GetState(); s.AutoMixing {
+						t.Fatal("Close left the bridge active")
+					}
 					return
 				case "stop":
 					_ = f.p.Stop()
@@ -440,6 +443,9 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 				}
 				if !bytes.Equal(f.waitGET(t, role, base.streamID), expected) {
 					t.Fatal("transport did not reopen full-source coordinates")
+				}
+				if s, _ := f.p.GetState(); s.AutoMixing {
+					t.Fatalf("%s left the bridge active", op)
 				}
 				if got := len(f.history()); (phase == mixA && got != 0) || (phase != mixA && got != 1) {
 					t.Fatalf("history on transport: %v", f.history())

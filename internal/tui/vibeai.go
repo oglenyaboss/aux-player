@@ -466,8 +466,7 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 				v.st.Toast(m.errMsg)
 			}
 		}
-		changed := m.playerState.Track != nil &&
-			v.st.Now(PlaybackID(*m.playerState.Track), m.playerState.Position.Seconds(), m.playerState.Playing)
+		changed := m.syncStageNow()
 		moving := v.st.Animating()
 		v.st.Step(dt.Seconds())
 		if changed || moving || v.st.Animating() || !m.stageSettledPaused() {

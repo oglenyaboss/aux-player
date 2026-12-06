@@ -278,6 +278,12 @@ func TestAutoMixPlayerScheduler(t *testing.T) {
 	for _, rate := range []int{44100, 48000} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			f := newMixFixture(t, rate)
+			holdB, releaseB := commitBarrier(t)
+			f.sink.beforeBoundary = func(m mixBoundary) {
+				if m.phase == mixB {
+					<-holdB
+				}
+			}
 			f.play(t, true)
 			r := awaitCommit(t, f.requests)
 			if r.A.CatalogID != "A" || r.B.CatalogID != "B" || len(r.History) != 0 || r.A.TotalSamples != f.a.totalSamples || r.B.TotalSamples != f.b.totalSamples || r.CacheDir != f.p.cfg.AutoMixCacheDir {
@@ -294,8 +300,8 @@ func TestAutoMixPlayerScheduler(t *testing.T) {
 			if !bytes.Equal(f.waitGET(t, "remainder", f.b.streamID), f.b.fullADTS[f.b.fullFrames[1].start:]) {
 				t.Fatal("wrong B preroll")
 			}
-			if s, _ := f.p.GetState(); s.Track.ID != "A" || len(f.history()) != 0 || f.p.QueueIndex() != 0 {
-				t.Fatal("GET advanced metadata/history before presentation")
+			if s, _ := f.p.GetState(); s.AutoMixing || s.Track.ID != "A" || len(f.history()) != 0 || f.p.QueueIndex() != 0 {
+				t.Fatal("GET advanced player state before presentation")
 			}
 			for i, want := range []int64{prefixFrames, playerResume} {
 				m := awaitCommit(t, f.sink.marks)
@@ -304,8 +310,18 @@ func TestAutoMixPlayerScheduler(t *testing.T) {
 					t.Fatalf("real sink boundary: %+v, want source %d at frame %d", m, want, frames)
 				}
 				t.Logf("phase %d: running %v; Gst position %v", m.phase, m.running, f.sink.Position())
+				if i == 0 {
+					bridge := waitState(t, f.states, func(s player.State) bool { return s.AutoMixing })
+					if bridge.Track == nil || bridge.Track.ID != "A" || !bridge.Playing {
+						t.Fatalf("wrong presented bridge state: %+v", bridge)
+					}
+					releaseB()
+				}
 			}
 			s := f.waitTrack(t, "B")
+			if s.AutoMixing {
+				t.Fatal("B started with the bridge still active")
+			}
 			if s.Position != time.Duration(playerResume)*time.Second/time.Duration(rate) || s.Track.Duration != time.Duration(f.b.totalSamples)*time.Second/time.Duration(rate) || f.p.QueueIndex() != 1 || !slices.Equal(f.history(), []string{"echo_out_djm"}) {
 				t.Fatalf("wrong audible B state: pos %s duration %s index %d history %v", s.Position, s.Track.Duration, f.p.QueueIndex(), f.history())
 			}

@@ -39,6 +39,7 @@ func DefaultEQBands() []EQBand {
 type State struct {
 	Track       *provider.Track
 	Playing     bool
+	AutoMixing  bool
 	Loading     bool // true when MusicKit playbackState is loading/buffering
 	Position    time.Duration
 	Volume      float64  // 0.0–1.0

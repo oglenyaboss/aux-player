@@ -157,6 +157,7 @@ func (p *Player) probeMixLocked() {
 func (p *Player) detachMixLocked() *mixPlayback {
 	m := p.mix.active
 	p.mix.active = nil
+	p.state.AutoMixing = false
 	if m != nil {
 		m.gate.Disarm()
 		if m.cancel != nil {
@@ -434,6 +435,7 @@ func (p *Player) handleMixBoundary(e mixBoundary) {
 	m.boundary = e
 	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, e.source, e.running.Milliseconds())
 	if e.phase == mixBridge {
+		p.state.AutoMixing = true
 		h := p.mix.history
 		p.mix.history = append([]string{c.Recipe}, h[:min(len(h), 4)]...)
 		p.state.Position = samplesDuration(e.source, m.gate.rate)
