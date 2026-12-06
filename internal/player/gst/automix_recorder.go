@@ -134,6 +134,67 @@ static gulong gate_filter(GstElement *p, gulong id) {
     return id;
 }
 
+typedef struct {
+    GstElement *playbin, *decoder, *source;
+    GAsyncQueue *entered;
+    gboolean overlapped;
+    guint signal;
+    gulong hook;
+} FinishGate;
+
+static gboolean lowering_input(GstElement *e) {
+    GST_OBJECT_LOCK(e);
+    gboolean retiring = GST_STATE_TARGET(e) < GST_STATE_PAUSED;
+    GST_OBJECT_UNLOCK(e);
+    return retiring;
+}
+
+static gboolean finish_during_reset(GSignalInvocationHint *hint, guint n, const GValue *args, gpointer data) {
+    FinishGate *g = data;
+    if (g_value_get_object(args) != g->playbin) return TRUE;
+    g_async_queue_push(g->entered, g);
+    gint64 deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+    while (!lowering_input(g->decoder) && !lowering_input(g->source)) {
+        if (g_get_monotonic_time() >= deadline) return TRUE;
+        g_thread_yield();
+    }
+    g_atomic_int_set(&g->overlapped, TRUE);
+    return TRUE;
+}
+
+static void finish_gate_free(gpointer data) {
+    FinishGate *g = data;
+    gst_object_unref(g->decoder);
+    gst_object_unref(g->source);
+    g_async_queue_unref(g->entered);
+    g_free(g);
+}
+
+static FinishGate *gate_next_finish(GstElement *p) {
+    FinishGate *g = g_new0(FinishGate, 1);
+    g->playbin = p;
+    g->decoder = gst_bin_get_by_name(GST_BIN(p), "uridecodebin3");
+    g->source = gst_bin_get_by_interface(GST_BIN(p), GST_TYPE_URI_HANDLER);
+    if (!g->decoder || !g->source) {
+        gst_clear_object(&g->decoder);
+        gst_clear_object(&g->source);
+        g_free(g);
+        return NULL;
+    }
+    g->entered = g_async_queue_new();
+    g->signal = g_signal_lookup("about-to-finish", G_OBJECT_TYPE(p));
+    g->hook = g_signal_add_emission_hook(g->signal, 0, finish_during_reset, g, finish_gate_free);
+    return g;
+}
+
+static gboolean finish_gate_entered(FinishGate *g) {
+    return g_async_queue_timeout_pop(g->entered, 4 * G_TIME_SPAN_SECOND) != NULL;
+}
+
+static gboolean finish_gate_overlapped(FinishGate *g) { return g_atomic_int_get(&g->overlapped); }
+
+static void finish_gate_remove(FinishGate *g) { g_signal_remove_emission_hook(g->signal, g->hook); }
+
 static gboolean record_handoffs(GstElement *p, const char *events, const char *pcm) {
     GstElement *sink = NULL, *filter = NULL;
     g_object_get(p, "audio-sink", &sink, "audio-filter", &filter, NULL);
@@ -176,6 +237,13 @@ func recordingURI(uri string) uint32 {
 	defer C.free(unsafe.Pointer(s))
 	return uint32(C.g_str_hash(C.gconstpointer(s)))
 }
+
+type finishGate C.FinishGate
+
+func (p *Player) gateNextFinish() *finishGate { return (*finishGate)(C.gate_next_finish(p.pipeline)) }
+func (g *finishGate) waitForFinish() bool     { return C.finish_gate_entered((*C.FinishGate)(g)) != 0 }
+func (g *finishGate) overlappedReset() bool   { return C.finish_gate_overlapped((*C.FinishGate)(g)) != 0 }
+func (g *finishGate) close()                  { C.finish_gate_remove((*C.FinishGate)(g)) }
 
 func (p *Player) replayFirstGroup() bool { return C.replay_first_group(p.pipeline) != 0 }
 

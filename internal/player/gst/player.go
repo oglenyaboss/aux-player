@@ -61,6 +61,7 @@ extern AuxMix *aux_mix_new(guint64, const gchar *);
 extern void aux_mix_unref(gpointer);
 extern gboolean aux_mix_cancel(AuxMix *, guint64);
 extern gboolean aux_mix_live(AuxMix *);
+extern gboolean aux_mix_exact(AuxMix *);
 extern void aux_mix_set_next(AuxMix *, const gchar *);
 extern gchar *aux_mix_next(AuxMix *, gboolean *);
 extern void aux_mix_assigned(AuxMix *);
@@ -636,20 +637,21 @@ static void on_about_to_finish(GstElement* playbin, gpointer user_data) {
     gchar* uri = NULL;
     g_mutex_lock(&st->mu);
     AuxMix *mix = st->mix;
-    gboolean mixed = FALSE;
-    if (mix) uri = aux_mix_next(mix, &mixed);
-    if (!mixed) {
-        uri = g_steal_pointer(&st->next_uri);
-        if (uri) st->trim_next = aux_uri_is_whole_track(uri);
-    }
+    gboolean claimed = FALSE;
+    if (mix) uri = aux_mix_next(mix, &claimed);
+    if (!claimed) uri = g_steal_pointer(&st->next_uri);
+    gboolean ordinary = !claimed || !aux_mix_exact(mix);
+    if (ordinary && uri) st->trim_next = aux_uri_is_whole_track(uri);
     g_mutex_unlock(&st->mu);
     if (!uri) return;
 
     g_object_set(G_OBJECT(playbin), "uri", uri, NULL);
-    if (mixed) { aux_mix_assigned(mix); g_free(uri); return; }
-    GstStructure* s = gst_structure_new("aux-about-to-finish",
-        "uri", G_TYPE_STRING, uri, NULL);
-    gst_element_post_message(playbin, gst_message_new_application(GST_OBJECT(playbin), s));
+    if (ordinary) {
+        GstStructure* s = gst_structure_new("aux-about-to-finish",
+            "uri", G_TYPE_STRING, uri, NULL);
+        gst_element_post_message(playbin, gst_message_new_application(GST_OBJECT(playbin), s));
+    }
+    if (claimed) aux_mix_assigned(mix);
     g_free(uri);
 }
 
@@ -890,8 +892,9 @@ static void aux_gst_mix_mode(GstElement *p, AuxGstState *st, AuxMix *next) {
     if (!old && !next) return;
     gst_pad_remove_probe(st->filter_pad, st->mode_probe);
     if (old) { aux_mix_disconnect(old, p); aux_mix_unref(old); }
-    st->mode_probe = next ? aux_mix_install(next, p, st->filter_pad) :
-        gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
+    st->mode_probe = next ? aux_mix_install(next, p, st->filter_pad) : 0;
+    if (!st->mode_probe)
+        st->mode_probe = gst_pad_add_probe(st->filter_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
 }
 
 static void aux_gst_seek_mode(AuxGstState *st) {
@@ -914,6 +917,7 @@ static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, Aux
     // on every track change, causing dozens of stale entries in notification
     // centres that track MPRIS/PipeWire streams.
     gboolean change = st->mix || next;
+    if (!next && st->mix && aux_mix_exact(st->mix)) next = aux_mix_new(0, uri);
     if (st->mix) aux_mix_reset(st->mix, p, GST_STATE_READY);
     else gst_element_set_state(p, GST_STATE_READY);
     if (change) {
@@ -1144,8 +1148,9 @@ func (p *Player) PlayAutoMixA(uri string, generation uint64) bool {
 }
 
 func (p *Player) retireMixLocked() {
-	if s := p.mix.Swap(nil); s != nil {
-		C.aux_mix_cancel(s.native, 0)
+	p.mix.Store(nil)
+	if p.st.mix != nil {
+		C.aux_mix_cancel(p.st.mix, 0)
 	}
 }
 

@@ -452,7 +452,10 @@ func TestAutoMixExact(t *testing.T) {
 			if names := r.parsers(t, url+"/c"); !slices.Equal(names, ordinaryParsers) {
 				t.Fatalf("ordinary C parsers %v, cold %v", names, ordinaryParsers)
 			}
-			restart, _ := ordinaryPair(t, r, rate)
+			restart, restartParsers := ordinaryPair(t, r, rate)
+			if !slices.Equal(restartParsers, ordinaryParsers) {
+				t.Fatalf("ordinary restart parsers %v, cold %v", restartParsers, ordinaryParsers)
+			}
 			if _, active := r.AutoMixReadAhead(gen); active {
 				t.Error("ordinary restart retained exact generation")
 			}

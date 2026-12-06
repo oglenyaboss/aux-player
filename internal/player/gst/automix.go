@@ -103,10 +103,14 @@ AuxMix *aux_mix_new(guint64 generation, const gchar *uri) {
     g_mutex_init(&m->watch_mu);
     m->watches = g_ptr_array_new_with_free_func(mix_watch_free);
     m->epoch = m->owner = generation;
-    mix_dispatch(m, mix_input(MIX_A, generation, generation, uri, 0, 2112, 0));
-    m->starts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, input_unref);
+    if (generation) {
+        mix_dispatch(m, mix_input(MIX_A, generation, generation, uri, 0, 2112, 0));
+        m->starts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, input_unref);
+    } else mix_dispatch(m, mix_input(MIX_ORDINARY, 0, 0, uri, 0, 0, 0));
     return m;
 }
+
+gboolean aux_mix_exact(AuxMix *m) { return m->epoch != 0; }
 
 static AuxMix *mix_ref(AuxMix *m) {
     g_atomic_ref_count_inc(&m->refs);
@@ -121,7 +125,7 @@ void aux_mix_unref(gpointer data) {
     g_clear_pointer(&m->tail, input_unref);
     g_clear_pointer(&m->bridge, input_unref);
     g_free(m->ordinary);
-    g_hash_table_unref(m->starts);
+    g_clear_pointer(&m->starts, g_hash_table_unref);
     g_clear_pointer(&m->current, input_unref);
     g_clear_pointer(&m->after, gst_event_unref);
     g_free(m->key);
@@ -519,9 +523,11 @@ static void observe_pad(GstElement *src, GstPad *pad, gpointer data) {
     MixPad *p = mix_pad_new(m, i);
     GstProxyPad *internal = gst_proxy_pad_get_internal(GST_PROXY_PAD(pad));
     g_mutex_lock(&m->watch_mu);
-    MixWatch *w = new_watch_locked(m, G_OBJECT(pad));
-    if (w) w->id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, bind_input, mix_pad_ref(p), mix_pad_free);
-    w = new_watch_locked(m, G_OBJECT(internal));
+    if (aux_mix_exact(m)) {
+        MixWatch *w = new_watch_locked(m, G_OBJECT(pad));
+        if (w) w->id = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, bind_input, mix_pad_ref(p), mix_pad_free);
+    }
+    MixWatch *w = new_watch_locked(m, G_OBJECT(internal));
     if (w) w->id = gst_pad_add_probe(GST_PAD(internal), MIX_PACKETS, guard_switch, mix_pad_ref(p), mix_pad_free);
     g_mutex_unlock(&m->watch_mu);
     gst_object_unref(internal);
@@ -795,6 +801,7 @@ gulong aux_mix_install(AuxMix *m, GstElement *p, GstPad *pad) {
     gst_object_unref(bus);
     m->source_setup = g_signal_connect_data(p, "source-setup", G_CALLBACK(mix_source_setup),
         mix_ref(m), mix_closure_unref, 0);
+    if (!aux_mix_exact(m)) return 0;
     m->setup = g_signal_connect_data(p, "element-setup", G_CALLBACK(mix_element_setup),
         mix_ref(m), mix_closure_unref, 0);
     return gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH |
@@ -806,7 +813,7 @@ void aux_mix_disconnect(AuxMix *m, GstElement *p) {
     g_signal_handler_disconnect(bus, m->messages);
     gst_bus_disable_sync_message_emission(bus);
     gst_object_unref(bus);
-    g_signal_handler_disconnect(p, m->setup);
+    if (m->setup) g_signal_handler_disconnect(p, m->setup);
     g_signal_handler_disconnect(p, m->source_setup);
     g_mutex_lock(&m->watch_mu);
     GPtrArray *watches = g_steal_pointer(&m->watches);
