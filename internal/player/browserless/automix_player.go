@@ -369,7 +369,6 @@ func (p *Player) startMixRenderLocked() {
 	p.jobs.Go(func() {
 		defer cancel()
 		if !p.renderMix(ctx, m, w, history) {
-			p.debug.emitf(gen, "fallback", "reason=render_failed")
 			m.gate.Disarm()
 		}
 	})
