@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"os"
@@ -77,6 +78,7 @@ type Player struct {
 	jobs               sync.WaitGroup
 	closed             bool
 	mix                mixState
+	debug              *automixDebug
 	prepare            func(context.Context, string, bool) (string, time.Duration, error)
 	mu                 sync.RWMutex
 	state              player.State
@@ -127,7 +129,7 @@ func newSegCacheFromConfig(cfg *config.Config) *segCache {
 }
 
 // New creates a ready browserless Player.
-func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)) (*Player, error) {
+func New(cfg *config.Config, prov *apple.AppleProvider, debug io.Writer, progress ...func(string)) (*Player, error) {
 	cdmPath, err := EnsureCDM(progress...)
 	if err != nil {
 		return nil, fmt.Errorf("browserless cdm: %w", err)
@@ -145,6 +147,8 @@ func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)
 		return nil, fmt.Errorf("browserless stream server: %w", err)
 	}
 
+	d := newAutomixDebug(debug)
+	streamer.debug = d
 	if segs := newSegCacheFromConfig(cfg); segs != nil {
 		streamer.SetSegmentCache(segs)
 		// ponytail: pruned once per launch; a long session can overshoot the cap by its own downloads
@@ -155,6 +159,7 @@ func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)
 	if err != nil {
 		_ = streamer.Close()
 		_ = cdmEngine.Close()
+		d.close()
 		return nil, fmt.Errorf("browserless audio sink: %w", err)
 	}
 
@@ -165,6 +170,7 @@ func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)
 		streamer:  streamer,
 		sink:      sink,
 		doneCh:    make(chan struct{}),
+		debug:     d,
 		state: player.State{
 			Volume:  1.0,
 			Bitrate: 256,
@@ -227,7 +233,7 @@ func (p *Player) startPlayback(engine mixEngine) {
 			p.mu.Unlock()
 			return
 		}
-		p.disarmFailedMixLocked()
+		p.disarmFailedMixLocked("stream_error")
 		p.streamErr = p.safeStreamLog(err.Error())
 		p.setStreamLocked("", nil)
 		p.state.Playing = false
@@ -250,7 +256,7 @@ func (p *Player) startPlayback(engine mixEngine) {
 			p.mu.Unlock()
 			return
 		}
-		p.disarmFailedMixLocked()
+		p.disarmFailedMixLocked("sink_error")
 		p.setStreamLocked("", nil)
 		p.state.Playing = false
 		p.state.Loading = false
@@ -277,11 +283,12 @@ func (p *Player) safeStreamLog(line string) string {
 	return line
 }
 
-func (p *Player) disarmFailedMixLocked() {
+func (p *Player) disarmFailedMixLocked(reason string) {
 	m := p.detachMixLocked()
 	if m == nil {
 		return
 	}
+	p.debug.emitf(m.gate.generation, "cancel", "reason=%s", reason)
 	p.cancelPrefetchLocked()
 	p.stagedPreps = nil
 	p.jobs.Go(func() {
@@ -415,6 +422,7 @@ func (p *Player) handleStreamStart(uri string) {
 		return
 	}
 	if m != nil && m.whole != nil && uri == m.whole.gate.URI() {
+		p.debug.emitf(m.gate.generation, "present", "phase=whole child_gen=%d", m.whole.gate.generation)
 		p.promoteMixLocked(m.whole)
 	} else {
 		prep := p.stagedPreps[uri]
@@ -428,6 +436,9 @@ func (p *Player) handleStreamStart(uri string) {
 		p.cancelPrefetchLocked()
 		p.stagedPreps = nil
 		playing := p.state.Playing
+		if m != nil {
+			p.debug.emitf(m.gate.generation, "present", "phase=ordinary")
+		}
 		p.detachMixLocked().release()
 		p.advancePreparedLocked(prep, nil)
 		if m != nil {
@@ -1538,6 +1549,7 @@ func (p *Player) Close() error {
 		close(p.doneCh)
 		p.mu.Unlock()
 		p.jobs.Wait()
+		defer p.debug.close()
 		p.transport.Lock()
 		defer p.transport.Unlock()
 		p.bcast.Close()

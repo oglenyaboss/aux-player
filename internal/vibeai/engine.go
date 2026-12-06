@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -23,7 +24,8 @@ type Config struct {
 	MemoryPath          string           // memory file
 	CacheDir            string           // library and Favorites cache
 	RunsDir             string           // session logs; "" — do not write
-	SignalsPath         string           // signals log; "" — in memory only
+	AutoMixDebug        io.Writer
+	SignalsPath         string // signals log; "" — in memory only
 	CacheMaxAge         time.Duration
 	PortionSize         int
 	ContextLimit        int
@@ -214,6 +216,9 @@ func (e *Engine) Turn(ctx context.Context, text string) (Portion, error) {
 // TurnWithAutoMix runs one turn with cached transition hints scoped to it.
 func (e *Engine) TurnWithAutoMix(ctx context.Context, text string, am AutoMixContext) (Portion, error) {
 	meta := newTrackMetaLookup(am)
+	if meta != nil {
+		meta.measure = e.cfg.AutoMixDebug != nil
+	}
 	message := text
 	if e.query == "" {
 		e.query = text
@@ -252,7 +257,8 @@ func (e *Engine) TurnWithAutoMix(ctx context.Context, text string, am AutoMixCon
 			e.replies = append(e.replies, reply{after: len(e.portions), text: text})
 		}
 	}
-	if guidance := automixTurnGuidance(am, meta); guidance != "" {
+	guidance := automixTurnGuidance(am, meta)
+	if guidance != "" {
 		message += "\n\n" + guidance
 	}
 	e.turns++
@@ -263,7 +269,21 @@ func (e *Engine) TurnWithAutoMix(ctx context.Context, text string, am AutoMixCon
 	e.agent.History = history
 	turnStart := time.Now()
 	entries, err := e.agent.turn(ctx, message, meta)
-	turnSecs := time.Since(turnStart).Seconds()
+	turnDuration := time.Since(turnStart)
+	if e.cfg.AutoMixDebug != nil && am.Enabled {
+		var lookups, hits int
+		var lookupTime time.Duration
+		if meta != nil {
+			lookups, lookupTime = len(meta.entries), meta.lookupTime
+			for _, entry := range meta.entries {
+				if entry.hit {
+					hits++
+				}
+			}
+		}
+		_, _ = fmt.Fprintf(e.cfg.AutoMixDebug, "%s  [automix] picker turn=%d current_hint=%t cache_hits=%d cache_misses=%d cache_ms=%.3f turn_ms=%d selected=%d ok=%t\n",
+			time.Now().Format("2006-01-02 15:04:05.000"), e.turns, guidance != "", hits, lookups-hits, float64(lookupTime)/float64(time.Millisecond), turnDuration.Milliseconds(), len(entries), err == nil)
+	}
 	e.spent.plus(e.agent.spent)
 	if err != nil {
 		return Portion{}, err
@@ -299,7 +319,7 @@ func (e *Engine) TurnWithAutoMix(ctx context.Context, text string, am AutoMixCon
 	}
 	e.log.f("turn total: steps %d, in %d, cached %s, out %d, reasoning %d, %.1f s",
 		e.agent.spent.Steps, e.agent.spent.In, cachedText(e.agent.spent.Cached, e.agent.spent.CachedKnown),
-		e.agent.spent.Out, e.agent.spent.Reasoning, turnSecs)
+		e.agent.spent.Out, e.agent.spent.Reasoning, turnDuration.Seconds())
 	return Portion{Tracks: tracks, Note: e.agent.Note, Later: e.agent.Later, Playlist: e.session.Playlist()}, nil
 }
 

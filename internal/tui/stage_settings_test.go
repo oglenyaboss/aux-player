@@ -538,8 +538,9 @@ func TestSettingsAutoMixToggle(t *testing.T) {
 	s := m.vibeAIP.m
 	s.st.OpenSettings(m.settingsInfo())
 	frame := ansi.Strip(s.Frame(100, 40))
-	if !strings.Contains(frame, "AutoMix") {
-		t.Fatalf("the settings overlay lacks the AutoMix row:\n%s", frame)
+	_, experimental, found := strings.Cut(frame, "experimental")
+	if !found || !strings.Contains(experimental, "AutoMix") {
+		t.Fatalf("the experimental settings lack the AutoMix row:\n%s", frame)
 	}
 
 	for range 9 {
@@ -596,6 +597,9 @@ func TestSettingsAutoMixUnavailable(t *testing.T) {
 			frame := ansi.Strip(s.Frame(100, 40))
 			if got := strings.Contains(frame, "AutoMix"); got != tc.wantReason {
 				t.Fatalf("AutoMix rendered = %v, want %v:\n%s", got, tc.wantReason, frame)
+			}
+			if got := strings.Contains(frame, "experimental"); got != tc.withController {
+				t.Fatalf("experimental section rendered = %v, want %v:\n%s", got, tc.withController, frame)
 			}
 			if tc.wantReason && !strings.Contains(frame, "worker not ready") {
 				t.Fatalf("the settings overlay lacks the worker reason:\n%s", frame)

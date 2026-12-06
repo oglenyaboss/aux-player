@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/automix"
 )
@@ -20,43 +21,72 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	g := m.gate
 	a, b := m.prep, whole.prep
 	rate := g.rate
+	gen := g.generation
+	start := time.Now()
 	bid := streamIDFromURL(b.streamURL)
 	limit := int64(automixWindowSeconds * rate)
 	total := g.manifest.totalSamples
-	tail, err := p.streamer.ExtractAutomixWindow(ctx, streamIDFromURL(a.streamURL), a.duration, max(0, total-limit), total, rate, automixDefaultPrerollAUs)
+	aFrom := max(0, total-limit)
+	bTo := min(limit, whole.gate.manifest.totalSamples)
+	p.debug.emitf(gen, "render_start", "rate=%d a_from=%d a_to=%d b_from=%d b_to=%d", rate, aFrom, total, 0, bTo)
+	fail := func(stage string, err error) bool {
+		class := "invalid"
+		if err != nil {
+			class = failureClass(ctx, err)
+		}
+		p.debug.emitf(gen, "render_fail", "stage=%s class=%s elapsed_ms=%d", stage, class, time.Since(start).Milliseconds())
+		return false
+	}
+
+	tail, err := p.streamer.ExtractAutomixWindow(ctx, streamIDFromURL(a.streamURL), a.duration, aFrom, total, rate, automixDefaultPrerollAUs)
 	if err != nil {
-		return false
+		return fail("window_a", err)
 	}
-	head, err := p.streamer.ExtractAutomixWindow(ctx, bid, b.duration, 0, min(limit, whole.gate.manifest.totalSamples), rate, automixDefaultPrerollAUs)
+	head, err := p.streamer.ExtractAutomixWindow(ctx, bid, b.duration, 0, bTo, rate, automixDefaultPrerollAUs)
 	if err != nil || head.source != whole.gate.source {
-		return false
+		return fail("window_b", err)
 	}
+	workerStart := time.Now()
 	result, err := p.mix.engine.render(ctx, automix.Req{A: engineInput(tail, a), B: engineInput(head, b), CacheDir: p.mix.cacheDir, History: history})
 	if err != nil {
-		return false
+		return fail("render", err)
 	}
 	defer func() { _ = result.Cleanup() }()
+	if p.debug != nil {
+		p.debug.emitf(gen, "render_done", "recipe=%s elapsed_ms=%d windows_ms=%d worker_ms=%d bridge_frames=%d peak=%.4f a_end=%d b_resume=%d%s",
+			safeRecipe(result.Recipe), time.Since(start).Milliseconds(), workerStart.Sub(start).Milliseconds(), time.Since(workerStart).Milliseconds(),
+			result.BridgeFrames, result.DecodedPeak, result.AEndSample, result.BResumeSample, automixStageTimings(result.Timings))
+	}
 	if ctx.Err() != nil || result.SampleRate != rate || result.AStartSample < tail.StartSample() || result.AEndSample <= result.AStartSample || result.AEndSample > tail.TotalSamples() || result.BEntrySample < 0 || result.BResumeSample <= result.BEntrySample || result.BResumeSample > int64(head.Frames()) {
-		return false
+		return fail("validate", ctx.Err())
 	}
 	cut := (result.AStartSample + automixEncoderTrim) / automixFramesPerAU
 	first := cut*automixFramesPerAU - automixEncoderTrim - tail.StartSample()
 	last := result.AStartSample - tail.StartSample()
 	if first < 0 || last > int64(tail.Frames()) {
-		return false
+		return fail("validate", nil)
 	}
 	bridge := mixBridgePCM(result)
 	if bridge == nil {
-		return false
+		return fail("bridge", ctx.Err())
 	}
 	pcm := append(bytes.Clone(tail.pcm[first*4:last*4]), bridge...)
 	remainder, err := p.streamer.PrepareAutomixRemainder(ctx, bid, b.duration, result.BResumeSample, head, automixDefaultPrerollAUs)
 	if err != nil {
-		return false
+		return fail("remainder", err)
 	}
 	defer p.streamer.RevokeAutomixRemainder(remainder)
 	child := p.registerTail(ctx, m, whole, remainder)
-	return child != nil && g.publish(cut, result.AEndSample, pcm, remainder, child.gate, result.Recipe, tail)
+	if child == nil {
+		return fail("tail", ctx.Err())
+	}
+	published := g.publish(cut, result.AEndSample, pcm, remainder, child.gate, result.Recipe, tail)
+	if published {
+		p.debug.emitf(gen, "publish", "result=accepted recipe=%s elapsed_ms=%d", safeRecipe(result.Recipe), time.Since(start).Milliseconds())
+	} else {
+		p.debug.emitf(gen, "publish", "result=rejected elapsed_ms=%d", time.Since(start).Milliseconds())
+	}
+	return published
 }
 
 func mixBridgePCM(r automix.TransitionResult) []byte {

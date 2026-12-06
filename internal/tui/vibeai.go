@@ -295,6 +295,7 @@ func (m *Model) vibeAITurnForTrack(text string, fresh, refill bool, track *provi
 	r.savedSongs = nil
 	cfg := m.agentConfig()
 	cfg.LoadLibrary = m.vibeAILibrary()
+	cfg.AutoMixDebug = m.logW
 	autoMix := m.vibeAIAutoMixContextFor(track)
 	if fresh {
 		r.tracks, r.portion = nil, 0

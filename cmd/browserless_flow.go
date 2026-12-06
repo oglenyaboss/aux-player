@@ -103,7 +103,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 			prog.Send(tui.InitStatusMsg("Starting browserless audio engine..."))
 		}
 		prov := apple.New(cfg)
-		blPlayer, err := browserless.New(cfg, prov, func(msg string) {
+		blPlayer, err := browserless.New(cfg, prov, opts.DebugLog, func(msg string) {
 			if !devTokenRejected {
 				prog.Send(tui.InitStatusMsg(msg))
 			}

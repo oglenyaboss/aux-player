@@ -23,8 +23,10 @@ type cachedMetaResult struct {
 }
 
 type trackMetaLookup struct {
-	dir     string
-	entries map[string]cachedMetaResult
+	dir        string
+	entries    map[string]cachedMetaResult
+	measure    bool
+	lookupTime time.Duration
 }
 
 func newTrackMetaLookup(am AutoMixContext) *trackMetaLookup {
@@ -53,7 +55,14 @@ func (l *trackMetaLookup) prefetch(ids []string) {
 	if len(unknown) == 0 {
 		return
 	}
+	var started time.Time
+	if l.measure {
+		started = time.Now()
+	}
 	results := automix.ReadCachedMetaBatch(l.dir, unknown)
+	if l.measure {
+		l.lookupTime += time.Since(started)
+	}
 	for i, id := range unknown {
 		l.entries[id] = cachedMetaResult{meta: results[i].Meta, hit: results[i].OK}
 	}

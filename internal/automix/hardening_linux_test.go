@@ -139,10 +139,7 @@ func TestWorkerErrorAfterForkLeavesNoDescendantOrWAV(t *testing.T) {
 	if _, err := fmt.Fscan(strings.NewReader(readFileString(t, pidFile)), &pid); err != nil || pid <= 0 {
 		t.Fatalf("no helper pid: %v", err)
 	}
-	for time.Now().Before(deadline) && pidAlive(t, pid) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if pidAlive(t, pid) {
+	if !waitProcessExit(pid, deadline) {
 		t.Fatalf("helper pid %d survived worker error", pid)
 	}
 	for _, name := range tempSubdirs(t, root) {

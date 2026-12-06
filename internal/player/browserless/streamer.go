@@ -80,6 +80,7 @@ type StreamServer struct {
 	gates            automixGates
 	serverCert       []byte
 	segs             *segCache
+	debug            *automixDebug
 
 	decrypt func(segData []byte, st *trackStream) ([]byte, error)
 

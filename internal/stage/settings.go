@@ -339,6 +339,7 @@ func (s *settingsUI) lines() []settingsLine {
 	}
 	out = append(out, settingsLine{row: setRowDiscord, label: "Discord", value: discord})
 	if s.info.AutoMixCapable {
+		out = append(out, settingsLine{row: setGapLine}, settingsLine{row: setHeadLine, label: tr("экспериментальное", "experimental")})
 		if s.info.AutoMixSupported {
 			automix := tr("выкл", "off")
 			if s.info.AutoMix {

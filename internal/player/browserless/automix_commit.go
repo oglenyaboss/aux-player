@@ -34,6 +34,21 @@ type AutomixCommit struct {
 	Recipe          string
 }
 
+type automixFinish string
+
+const (
+	finishStage         automixFinish = "stage"
+	finishStageRefused  automixFinish = "sink_refused"
+	finishOrdinary      automixFinish = "ordinary"
+	finishReadDeadline  automixFinish = "read_deadline"
+	finishClockInactive automixFinish = "clock_inactive"
+	finishSourceChanged automixFinish = "source_changed"
+	finishLatePlan      automixFinish = "late_plan"
+	finishDisarm        automixFinish = "disarmed"
+	finishRetire        automixFinish = "retired"
+	finishClose         automixFinish = "closed"
+)
+
 type automixGateState uint8
 
 const (
@@ -65,6 +80,7 @@ type AutomixGate struct {
 	readers  int
 	frontier int64
 	state    automixGateState
+	reason   automixFinish
 	plan     AutomixCommit
 	target   remainderGrant
 	observed segmentDigests
@@ -182,6 +198,12 @@ func (g *AutomixGate) Committed() (AutomixCommit, bool) {
 	return g.plan, true
 }
 
+func (g *AutomixGate) outcome() (automixFinish, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reason, g.state == automixStaged
+}
+
 func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe string, measured ...Window) bool {
 	end := min(g.manifest.totalSamples, cutAU*automixFramesPerAU-automixEncoderTrim+int64(len(pcm)/4))
 	return g.publish(cutAU, end, pcm, b, nil, recipe, measured...)
@@ -239,12 +261,12 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 		return false
 	}
 	if cutAU < g.frontier {
-		g.finishLocked(false)
+		g.finishLocked(finishLatePlan)
 		return false
 	}
 	for segment, sum := range g.observed {
 		if !digests.matches(segment, sum) {
-			g.finishLocked(false)
+			g.finishLocked(finishSourceChanged)
 			return false
 		}
 	}
@@ -254,29 +276,39 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 	return true
 }
 
-func (g *AutomixGate) finishLocked(staged bool) {
+func (g *AutomixGate) finishLocked(reason automixFinish) {
 	if g.state != automixOpen {
 		return
 	}
-	if staged {
+	recipe := ""
+	if reason == finishStage {
 		g.state = automixStaged
+		recipe = g.plan.Recipe
 	} else {
 		g.state, g.plan, g.wav, g.target = automixOrdinary, AutomixCommit{}, nil, remainderGrant{}
 	}
+	g.reason = reason
 	g.observed, g.measured = nil, nil
+	if g.server != nil {
+		g.server.debug.emitFinish(g.generation, reason, recipe)
+	}
 	close(g.done)
 }
 
 func (g *AutomixGate) Disarm() {
 	g.mu.Lock()
-	g.finishLocked(false)
+	g.finishLocked(finishDisarm)
 	g.mu.Unlock()
 }
 
 func (g *AutomixGate) retire() bool {
+	return g.retireWithReason(finishRetire)
+}
+
+func (g *AutomixGate) retireWithReason(reason automixFinish) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.finishLocked(false)
+	g.finishLocked(reason)
 	g.retired = true
 	g.wav, g.from, g.target = nil, remainderGrant{}, remainderGrant{}
 	return g.readers == 0 && !g.owner
@@ -299,7 +331,7 @@ func (gs *automixGates) close() {
 	defer gs.mu.Unlock()
 	gs.closed = true
 	for _, g := range gs.byKey {
-		g.retire()
+		g.retireWithReason(finishClose)
 	}
 	gs.byKey = nil
 }
@@ -327,7 +359,7 @@ func (gs *automixGates) claim(r *http.Request, key string) (*AutomixGate, remain
 func (g *AutomixGate) endRequest() {
 	g.mu.Lock()
 	g.owner = false
-	g.finishLocked(false)
+	g.finishLocked(finishOrdinary)
 	remove := g.retired && g.readers == 0
 	g.mu.Unlock()
 	if remove {
@@ -394,14 +426,16 @@ func (g *AutomixGate) segmentFrames(segment int, data []byte) []adtsFrame {
 	}
 	frames, err := g.manifest.segmentFrames(segment, data, g.rate)
 	if err != nil {
-		g.Disarm()
+		g.mu.Lock()
+		g.finishLocked(finishSourceChanged)
+		g.mu.Unlock()
 		return nil
 	}
 	sum := sha256.Sum256(data)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.state != automixOpen || !g.measured.matches(segment, sum) {
-		g.finishLocked(false)
+		g.finishLocked(finishSourceChanged)
 		return nil
 	}
 	if g.wav == nil {
@@ -427,10 +461,15 @@ func (g *AutomixGate) tryReserve(ctx context.Context, segmentEnd int64, pos time
 		return 0, nil, false
 	}
 	if !active || pos < 0 {
-		g.finishLocked(false)
+		g.finishLocked(finishClockInactive)
 	}
 	if g.state == automixOpen && g.wav != nil && g.frontier == g.plan.CutAU {
-		g.finishLocked(g.stage(g.plan))
+		staged := g.stage(g.plan)
+		reason := finishStageRefused
+		if staged {
+			reason = finishStage
+		}
+		g.finishLocked(reason)
 	}
 	if g.state != automixOpen {
 		return segmentEnd, nil, g.state == automixOrdinary
@@ -451,7 +490,7 @@ func (g *AutomixGate) tryReserve(ctx context.Context, segmentEnd int64, pos time
 		return end, nil, true
 	}
 	if !paused && g.runway.bytes < automixMinReadBytes {
-		g.finishLocked(false)
+		g.finishLocked(finishReadDeadline)
 		return segmentEnd, nil, true
 	}
 	return 0, published, true

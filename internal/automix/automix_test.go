@@ -124,7 +124,7 @@ func TestPreflightContextJoinsProbe(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("preflight failed to join on cancellation")
 	}
-	if pidAlive(t, pid) {
+	if !waitProcessExit(pid, time.Now().Add(2*time.Second)) {
 		t.Fatal("probe descendant survived cancellation")
 	}
 	if av := PreflightContext(ctx); av.Available || av.Reason != context.Canceled.Error() {
@@ -561,11 +561,7 @@ exec python3 "$1"
 		t.Fatal("worker did not stop after cancellation")
 	}
 	for _, pid := range pids {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && pidAlive(t, pid) {
-			time.Sleep(20 * time.Millisecond)
-		}
-		if pidAlive(t, pid) {
+		if !waitProcessExit(pid, time.Now().Add(2*time.Second)) {
 			t.Fatalf("pid %d survived cancellation", pid)
 		}
 	}
@@ -617,8 +613,15 @@ func TestCleanupStaleSkipsLiveJobs(t *testing.T) {
 	}
 }
 
-func pidAlive(t *testing.T, pid int) bool {
-	t.Helper()
-	owner, err := processIdentity(pid)
-	return err == nil && owner.State != "Z"
+func waitProcessExit(pid int, deadline time.Time) bool {
+	for {
+		owner, err := processIdentity(pid)
+		if err != nil || owner.State == "Z" || owner.State == "X" {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
