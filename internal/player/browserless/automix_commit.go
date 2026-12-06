@@ -220,7 +220,8 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 	if cutAU <= 0 || cutAU >= g.manifest.totalAU || cutAU*automixFramesPerAU <= g.origin ||
 		aEndSample <= cutAU*automixFramesPerAU-automixEncoderTrim || aEndSample > g.manifest.totalSamples ||
 		len(pcm) == 0 || len(pcm)%4 != 0 || len(pcm) > automixPCMLimit || recipe == "" || len(recipe) > 64 ||
-		b.rate != g.rate || !valid || len(measured) > 1 {
+		b.rate != g.rate || !valid || len(measured) > 1 ||
+		(g.manifest.verifyTerminal && len(measured) != 1) {
 		return false
 	}
 	var childID uint64
@@ -243,9 +244,25 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 		w := measured[0]
 		sample := cutAU*automixFramesPerAU - automixEncoderTrim
 		sourceURI, _, _ := strings.Cut(g.uri, "?")
-		if w.source != g.source || w.sourceURI != sourceURI || w.totalSamples != g.manifest.totalSamples || len(w.digests) == 0 ||
+		if w.source != g.source || w.sourceURI != sourceURI || w.rate != g.rate ||
+			w.totalSamples != g.manifest.totalSamples || len(w.digests) == 0 ||
 			sample < w.startSample || sample-w.startSample >= int64(w.Frames()) {
 			return false
+		}
+		if g.manifest.verifyTerminal {
+			last := len(g.manifest.bounds) - 2
+			sum, ok := w.digests[last]
+			if !ok {
+				return false
+			}
+			if m := g.from.media; m != nil {
+				m.mu.Lock()
+				expected, pinned := m.served[last]
+				m.mu.Unlock()
+				if !pinned || expected != sum {
+					return false
+				}
+			}
 		}
 		digests = w.digests
 	}

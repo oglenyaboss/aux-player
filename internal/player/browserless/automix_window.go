@@ -248,10 +248,10 @@ func decodeAutomixADTS(ctx context.Context, segments [][]byte, rate int, aus int
 }
 
 type automixManifest struct {
-	bounds            []int64
-	totalAU           int64
-	totalSamples      int64
-	terminalPaddingAU float64
+	bounds         []int64
+	totalAU        int64
+	totalSamples   int64
+	verifyTerminal bool
 }
 
 func automixManifestFor(segments []segmentRef, duration time.Duration, rate int) (automixManifest, error) {
@@ -262,15 +262,21 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 		return automixManifest{}, errAutomixNoManifest
 	}
 	manifest := automixManifest{bounds: make([]int64, len(segments)+1)}
-	var seconds float64
+	var padding, seconds float64
 	for i, seg := range segments {
 		exact := seg.duration * float64(rate) / automixFramesPerAU
-		aus := math.Round(exact)
-		precise := math.Abs(exact-aus) <= 0.001
-		if i == len(segments)-1 && !precise {
-			aus = math.Ceil(exact)
-			manifest.terminalPaddingAU = aus - exact
-			precise = true
+		rounded := math.Round(exact)
+		aus := rounded
+		precise := math.Abs(exact-rounded) <= 0.001
+		if i == len(segments)-1 {
+			if !precise {
+				aus = math.Ceil(exact)
+				padding = aus - exact
+				precise = true
+				manifest.verifyTerminal = true
+			} else if exact > rounded {
+				manifest.verifyTerminal = true
+			}
 		}
 		if !(aus >= 1 && aus <= automixMaxDecodedAUs && precise) {
 			return automixManifest{}, errAutomixAmbiguousSegment
@@ -278,7 +284,7 @@ func automixManifestFor(segments []segmentRef, duration time.Duration, rate int)
 		manifest.bounds[i+1] = manifest.bounds[i] + int64(aus) //nolint:gosec // rounded, bounded AU count
 		seconds += seg.duration
 	}
-	durationAU := duration.Seconds()*float64(rate)/automixFramesPerAU + manifest.terminalPaddingAU
+	durationAU := duration.Seconds()*float64(rate)/automixFramesPerAU + padding
 	const toleranceAU = 0.4
 	if math.Abs(durationAU-float64(manifest.bounds[len(segments)])) > toleranceAU ||
 		math.Abs(duration.Seconds()-seconds) > toleranceAU*automixFramesPerAU/float64(rate) ||
@@ -523,11 +529,25 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 	if trim <= 0 || trim > (prerollAUs+1)*automixFramesPerAU {
 		return Remainder{}, errors.New("automix: invalid B trim")
 	}
-	if manifest.terminalPaddingAU > 0 && len(headSegments) < len(segments) {
+	served := make(segmentDigests)
+	if manifest.verifyTerminal {
 		last := len(segments) - 1
-		span := automixSpan{first: last, last: last, firstAU: manifest.bounds[last]}
-		if _, _, err := s.automixFetch(ctx, st, span, rate, manifest); err != nil {
-			return Remainder{}, err
+		if len(headSegments) == len(segments) {
+			sum, ok := head.digests[last]
+			if !ok {
+				return Remainder{}, errAutomixAmbiguousSegment
+			}
+			served[last] = sum
+		} else {
+			span := automixSpan{first: last, last: last, firstAU: manifest.bounds[last]}
+			terminal, _, err := s.automixFetch(ctx, st, span, rate, manifest)
+			if err != nil {
+				return Remainder{}, err
+			}
+			if len(terminal) != 1 {
+				return Remainder{}, errAutomixAmbiguousSegment
+			}
+			served[last] = sha256.Sum256(terminal[0])
 		}
 	}
 	nonceBytes := make([]byte, 16)
@@ -546,7 +566,7 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 		Remainder: r, createdAt: now, expiresAt: now.Add(automixRemainderTTL),
 		media: &remainderMedia{
 			track: st, headADTS: append([][]byte(nil), head.headADTS[segment:]...),
-			manifest: manifest, served: make(segmentDigests),
+			manifest: manifest, served: served,
 		},
 	}
 	s.remainderMu.Lock()

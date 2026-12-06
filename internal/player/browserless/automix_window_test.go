@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -450,6 +451,110 @@ func TestAutomixPartialTerminalRemainderVerifiesFinalFetch(t *testing.T) {
 	if got := f.get(t, f.url); !bytes.Equal(got, f.fullADTS) {
 		t.Error("ordinary playback bytes changed after the bounded terminal check")
 	}
+}
+
+func automixNearIntegralFixture(t *testing.T, groups []int, terminalEXTINF float64) *automixWindowFixture {
+	t.Helper()
+	f := newAutomixWindowFixture(t, 44100, groups)
+	f.segments[len(f.segments)-1].duration = terminalEXTINF
+	st := f.server.streams[f.streamID]
+	st.segments[len(st.segments)-1].duration = terminalEXTINF
+	var seconds float64
+	for _, seg := range st.segments {
+		seconds += seg.duration
+	}
+	f.duration = time.Duration(seconds * float64(time.Second))
+	st.totalDur = f.duration
+	return f
+}
+
+func TestAutomixTerminalProofNearIntegralRejectsExtraAU(t *testing.T) {
+	f := automixNearIntegralFixture(t, []int{1300, 57}, 1.300340)
+	head, err := f.server.ExtractAutomixWindow(t.Context(), f.streamID, f.duration, 0, 28*44100, 44100, automixDefaultPrerollAUs)
+	if err != nil {
+		t.Fatalf("28-second head extraction: %v", err)
+	}
+	if got := head.Segments(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("head segments = %v, want [0]", got)
+	}
+	r, err := f.server.PrepareAutomixRemainder(t.Context(), f.streamID, f.duration, 0, head, automixDefaultPrerollAUs)
+	if err == nil {
+		t.Fatal("granted a remainder with a 57-AU terminal advertised as 56 AUs plus one sample")
+	}
+	if !strings.Contains(err.Error(), "excess AUs in segment") {
+		t.Errorf("error = %q, want exact AU-count failure", err)
+	}
+	if r.URI() != "" {
+		t.Errorf("rejected remainder returned URI %q", r.URI())
+	}
+	if got := f.hits[1].Load(); got != 1 {
+		t.Errorf("terminal segment fetched %d times, want 1 before rejection", got)
+	}
+	if got := f.get(t, f.url); !bytes.Equal(got, f.fullADTS) {
+		t.Error("ordinary playback bytes changed after rejecting the ambiguous terminal")
+	}
+}
+
+func TestAutomixTerminalProofSixDecimalEXTINFRejectsExtraAU(t *testing.T) {
+	f := automixNearIntegralFixture(t, []int{1300, 222}, 5.131610)
+	head, err := f.server.ExtractAutomixWindow(t.Context(), f.streamID, f.duration, 0, 28*44100, 44100, automixDefaultPrerollAUs)
+	if err != nil {
+		t.Fatalf("28-second head extraction: %v", err)
+	}
+	r, err := f.server.PrepareAutomixRemainder(t.Context(), f.streamID, f.duration, 0, head, automixDefaultPrerollAUs)
+	if err == nil || !strings.Contains(err.Error(), "excess AUs in segment") || r.URI() != "" {
+		t.Fatalf("terminal extended slightly past 221 advertised AUs: want exact AU-count rejection, got %v", err)
+	}
+}
+
+func TestAutomixTerminalProofNearIntegralAcceptsRoundedAU(t *testing.T) {
+	f := automixNearIntegralFixture(t, []int{1300, 56}, 1.300340)
+	head, err := f.server.ExtractAutomixWindow(t.Context(), f.streamID, f.duration, 0, 28*44100, 44100, automixDefaultPrerollAUs)
+	if err != nil {
+		t.Fatalf("28-second head extraction: %v", err)
+	}
+	r, err := f.server.PrepareAutomixRemainder(t.Context(), f.streamID, f.duration, 0, head, automixDefaultPrerollAUs)
+	if err != nil {
+		t.Fatalf("remainder with a rounded 56-AU terminal: %v", err)
+	}
+	if r.URI() == "" {
+		t.Fatal("accepted remainder has no URI")
+	}
+	if got := f.hits[1].Load(); got != 1 {
+		t.Errorf("terminal segment fetched %d times, want 1", got)
+	}
+	if got := f.get(t, r.URI()); !bytes.Equal(got, f.fullADTS) {
+		t.Error("HTTP remainder does not contain all 56 terminal AUs")
+	}
+}
+
+func TestAutomixTerminalProofPinsBFetchedTerminal(t *testing.T) {
+	t.Run("stable", func(t *testing.T) {
+		f := automixPartialTerminalFixture(t)
+		head := automixPartialTerminalHead(t, f)
+		r, err := f.server.PrepareAutomixRemainder(t.Context(), f.streamID, f.duration, 0, head, automixDefaultPrerollAUs)
+		if err != nil {
+			t.Fatalf("prepare remainder: %v", err)
+		}
+		if got := f.get(t, r.URI()); !bytes.Equal(got, f.fullADTS) {
+			t.Fatal("stable B terminal is not served byte-for-byte")
+		}
+	})
+	t.Run("changed after grant", func(t *testing.T) {
+		f := automixPartialTerminalFixture(t)
+		head := automixPartialTerminalHead(t, f)
+		r, err := f.server.PrepareAutomixRemainder(t.Context(), f.streamID, f.duration, 0, head, automixDefaultPrerollAUs)
+		if err != nil {
+			t.Fatalf("prepare remainder: %v", err)
+		}
+		alt := newAutomixToneFixture(t, f.server, f.rate, []int{30, 57}, 880)
+		f.adts[1] = alt.adts[1]
+		resp := fixtureGET(t, t.Context(), r.URI())
+		body, err := io.ReadAll(resp.Body)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || !bytes.Equal(body, f.adts[0]) {
+			t.Fatalf("changed B terminal: %d bytes, err %v; want truncation after the pinned head", len(body), err)
+		}
+	})
 }
 
 func equalInts(a, b []int) bool {
