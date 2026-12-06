@@ -120,7 +120,7 @@ func newRun(t *testing.T) *sinkRun {
 	t.Cleanup(p.Destroy)
 	dir := t.TempDir()
 	r := &sinkRun{p, filepath.Join(dir, "events"), filepath.Join(dir, "pcm"), make(chan struct{}, 8), make(chan error, 8), make(chan string, 8)}
-	if !p.recordHandoffs(r.events, r.pcm) {
+	if !p.RecordTestHandoffs(r.events, r.pcm) {
 		t.Fatal("clocked fakesink recorder unavailable")
 	}
 	p.OnError(func(e error) { r.errs <- e })

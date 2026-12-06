@@ -200,6 +200,7 @@ static gboolean finish_gate_overlapped(FinishGate *g) { return g_atomic_int_get(
 static void finish_gate_remove(FinishGate *g) { g_signal_remove_emission_hook(g->signal, g->hook); }
 
 static gboolean record_handoffs(GstElement *p, const char *events, const char *pcm) {
+    if (!p || g_object_get_data(G_OBJECT(p), "aux-test-recorder")) return FALSE;
     GstElement *sink = NULL, *filter = NULL;
     g_object_get(p, "audio-sink", &sink, "audio-filter", &filter, NULL);
     gboolean sync = FALSE, ok = FALSE;
@@ -271,7 +272,9 @@ func (g pcmGate) release() {
 
 func (p *Player) holdRecordedPCM() func() { return p.holdRecordedStream(0).release }
 
-func (p *Player) recordHandoffs(events, pcm string) bool {
+func (p *Player) RecordTestHandoffs(events, pcm string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	e, b := C.CString(events), C.CString(pcm)
 	defer C.free(unsafe.Pointer(e))
 	defer C.free(unsafe.Pointer(b))

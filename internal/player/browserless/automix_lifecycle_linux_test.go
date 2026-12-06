@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
@@ -350,7 +351,7 @@ func isolatedTransport(t *testing.T) bool {
 
 func TestAutoMixPlayerTransport(t *testing.T) {
 	for _, phase := range []mixPhase{mixA, mixBridge, mixB} {
-		for _, op := range []string{"seek", "next", "stop", "close"} {
+		for _, op := range []string{"seek", "next", "previous", "stop", "close"} {
 			t.Run(fmt.Sprintf("%d/%s", phase, op), func(t *testing.T) {
 				if isolatedTransport(t) {
 					return
@@ -410,6 +411,18 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 					if s.Track.ID != id || s.Position != 0 || f.p.QueueIndex() != idx {
 						t.Fatal("manual Next skipped/replayed its logical candidate")
 					}
+				case "previous":
+					base, id, idx = f.c, "C", 2
+					if phase == mixB {
+						base, id, idx = f.a, "A", 0
+					}
+					_ = f.p.Previous()
+					f.p.SetAutoMixEnabled(false)
+					role = "whole"
+					expected = base.fullADTS
+					if s, _ := f.p.GetState(); s.Track.ID != id || s.Position != 0 || f.p.QueueIndex() != idx {
+						t.Fatalf("manual Previous started %s at %v, index %d; want %s at 0, index %d", s.Track.ID, s.Position, f.p.QueueIndex(), id, idx)
+					}
 				case "close":
 					if err := f.p.Close(); err != nil {
 						t.Fatal(err)
@@ -430,6 +443,16 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 				}
 				if got := len(f.history()); (phase == mixA && got != 0) || (phase != mixA && got != 1) {
 					t.Fatalf("history on transport: %v", f.history())
+				}
+				if op == "previous" {
+					if len(f.requests) != 1 {
+						t.Fatalf("Previous started %d extra renders", len(f.requests)-1)
+					}
+					select {
+					case m := <-f.sink.marks:
+						t.Fatalf("Previous continued the mix: %+v", m)
+					default:
+					}
 				}
 			})
 		}
@@ -493,5 +516,98 @@ func TestAutoMixPlayerNetworkError(t *testing.T) {
 	s := waitState(t, f.states, func(s player.State) bool { return s.Error != "" })
 	if s.Playing || s.Track.ID != "A" || len(f.history()) != 0 || strings.Contains(s.Error+strings.Join(s.Logs, ""), f.a.server.authToken) || strings.Contains(s.Error+strings.Join(s.Logs, ""), "fixture-private-grant") {
 		t.Fatal("network truncation was handled as a cut")
+	}
+}
+
+func TestAutoMixPlayerRepeatAllWraps(t *testing.T) {
+	f := newMixFixture(t, 48000)
+	f.tracks = f.tracks[:2]
+	f.p.SetRepeat(player.RepeatModeAll)
+	f.play(t, true)
+
+	prefixFrames := int64(playerCutAU*1024 - 2112)
+	residual := f.a.pcmRange(t, prefixFrames, prefixFrames+playerResidual)
+	if !bytes.Equal(f.waitGET(t, "prefix", f.a.streamID), f.a.fullADTS[:f.a.fullFrames[playerCutAU].start]) {
+		t.Fatal("repeat-all invalidated the committed A prefix")
+	}
+	if !bytes.Equal(f.waitGET(t, "bridge", ""), automixWAV(append(bytes.Clone(residual), f.bridge...), 48000)) {
+		t.Fatal("repeat-all invalidated the bridge")
+	}
+	if !bytes.Equal(f.waitGET(t, "remainder", f.b.streamID), f.b.fullADTS[f.b.fullFrames[1].start:]) {
+		t.Fatal("repeat-all invalidated the B remainder")
+	}
+	f.waitTrack(t, "B")
+	for want := mixBridge; want <= mixB; want++ {
+		if m := awaitCommit(t, f.sink.marks); m.phase != want {
+			t.Fatalf("repeat-all phase %d", m.phase)
+		}
+	}
+
+	if !bytes.Equal(f.waitGET(t, "whole", f.a.streamID), f.a.fullADTS) {
+		t.Fatal("repeat-all did not reopen A from its first frame")
+	}
+	s := f.waitTrack(t, "A")
+	if f.p.QueueIndex() != 0 || len(f.history()) != 1 || len(f.requests) != 1 {
+		t.Fatalf("repeat-all wrap: index %d, history %v, renders %d", f.p.QueueIndex(), f.history(), len(f.requests))
+	}
+	select {
+	case m := <-f.sink.marks:
+		t.Fatalf("wrap restarted AutoMix: %+v", m)
+	default:
+	}
+	if s.Track.ID != "A" {
+		t.Fatal("wrap skipped to a different track")
+	}
+}
+
+func TestAutoMixPlayerExpiredFetchFallback(t *testing.T) {
+	f := newMixFixture(t, 48000)
+	f.tracks = f.tracks[:2]
+	entered := make(chan struct{})
+	expired := make(chan struct{})
+	release := make(chan struct{})
+	var held sync.Once
+	var failed atomic.Bool
+	f.beforeGET = func(r *http.Request) {
+		if r.PathValue("id") == f.b.streamID && !r.URL.Query().Has("automix_r") {
+			held.Do(func() {
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+		}
+	}
+	f.a.server.decrypt = func(data []byte, st *trackStream) ([]byte, error) {
+		if st.trackID == f.b.streamID && bytes.Equal(data, f.b.adts[0]) && failed.CompareAndSwap(false, true) {
+			close(expired)
+			return nil, context.DeadlineExceeded
+		}
+		return data, nil
+	}
+	f.play(t, true)
+	awaitCommit(t, entered)
+	awaitCommit(t, expired)
+	close(release)
+
+	a := f.waitGET(t, "prefix", f.a.streamID)
+	if !bytes.Equal(a, f.a.fullADTS) {
+		t.Fatal("expired analysis fetch cut the ordinary A stream")
+	}
+	b := f.waitGET(t, "whole", f.b.streamID)
+	if !bytes.Equal(b, f.b.fullADTS) {
+		t.Fatal("expired analysis fetch did not play the ordinary B stream")
+	}
+	f.waitTrack(t, "B")
+	if len(f.history()) != 0 || len(f.requests) != 0 {
+		t.Fatalf("expired fetch reached the renderer: history %v, renders %d", f.history(), len(f.requests))
+	}
+	select {
+	case g := <-f.gets:
+		t.Fatalf("expired fetch leaked a stale GET: %s %s", g.role, g.id)
+	case m := <-f.sink.marks:
+		t.Fatalf("expired fetch reached the bridge: %+v", m)
+	default:
 	}
 }
