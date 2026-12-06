@@ -213,13 +213,14 @@ func (p *Player) disarmPairLocked(keepFallback bool) bool {
 }
 
 func (p *Player) refreshPairLocked() bool {
-	if p.mix.active == nil || p.prefetchCtx == nil {
+	prep := p.prefetchPrep
+	if p.mix.active == nil || prep == nil {
 		return true
 	}
-	idx := p.prefetchIndex
-	if idx >= 0 && idx < len(p.queue) && p.queue[idx].ID == p.prefetchID {
+	idx := prep.idx
+	if !prep.removed && idx >= 0 && idx < len(p.queue) && p.queue[idx].ID == prep.track.ID {
 		switch {
-		case p.state.RepeatMode == player.RepeatModeOne:
+		case p.state.RepeatMode == player.RepeatModeOne && !p.idxRemoved:
 			if idx == p.idx {
 				return false
 			}
@@ -264,6 +265,7 @@ func (p *Player) openPrepared(prep preparedNext) {
 		input = p.armMixLocked(&prep, Remainder{})
 		if input != nil {
 			p.mix.active = &mixPlayback{mixInput: input}
+			p.setStreamLocked(prep.streamURL, input.gate.track)
 		}
 	}
 	p.mu.Unlock()
@@ -317,7 +319,7 @@ func (p *Player) startMixRenderLocked() {
 	}
 	w := m.whole
 	a, b := m.prep, w.prep
-	if a.track.CatalogID == b.track.CatalogID || a.streamURL == b.streamURL || m.gate.rate != w.gate.rate || p.curStreamURL != a.streamURL || p.nextPrep != b || b.idx < 0 || b.idx >= len(p.queue) || p.queue[b.idx].ID != b.track.ID {
+	if a.track.CatalogID == b.track.CatalogID || a.streamURL == b.streamURL || m.gate.rate != w.gate.rate || p.curStreamURL != a.streamURL || p.nextPrep != b || b.removed || b.idx < 0 || b.idx >= len(p.queue) || p.queue[b.idx].ID != b.track.ID {
 		m.gate.Disarm()
 		return
 	}
@@ -376,7 +378,7 @@ func (p *Player) promoteMixLocked(child *mixInput) {
 	p.cancelPrefetchLocked()
 	p.stagedPreps = nil
 	playing := p.state.Playing
-	p.advancePreparedLocked(child.prep)
+	p.advancePreparedLocked(child.prep, child.gate.track)
 	p.state.Playing = playing
 	g := child.gate
 	p.state.Track.Duration = samplesDuration(g.manifest.totalSamples, g.rate)

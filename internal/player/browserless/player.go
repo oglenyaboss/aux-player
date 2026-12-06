@@ -44,6 +44,7 @@ type audioSink interface {
 type preparedNext struct {
 	bitrate   int
 	idx       int
+	removed   bool
 	track     provider.Track
 	streamURL string
 	duration  time.Duration
@@ -82,11 +83,11 @@ type Player struct {
 	bcast              player.Broadcast
 	queue              []provider.Track
 	idx                int
+	idxRemoved         bool
 	playCtx            context.CancelFunc
 	prefetchCtx        context.CancelFunc
 	prefetchGen        uint64
-	prefetchIndex      int
-	prefetchID         string
+	prefetchPrep       *preparedNext
 	nextPrep           *preparedNext
 	stagedPreps        map[string]*preparedNext // URIs handed to sink since current track started
 	curStream          string                   // stream ID of the track sink is playing
@@ -195,7 +196,7 @@ func (p *Player) startPlayback(engine mixEngine) {
 			p.cancelPrefetchLocked()
 			p.stagedPreps = nil
 			p.state.Playing = false
-			p.curStreamURL = ""
+			p.setStreamLocked("", nil)
 			s := p.state
 			s.Error = "transition ended before B playback"
 			p.mu.Unlock()
@@ -206,13 +207,16 @@ func (p *Player) startPlayback(engine mixEngine) {
 		if p.state.Track != nil {
 			dur = p.state.Track.Duration
 		}
+		offset := p.seekOffset
+		pos := offset
+		if p.mix.active != nil {
+			pos = p.state.Position
+		}
 		p.mu.Unlock()
-		local := p.sink.Position()
-		p.mu.RLock()
-		pos := p.sourcePositionLocked(local)
-		p.mu.RUnlock()
+		if measured := p.sink.Position(); measured > 0 {
+			pos = offset + measured
+		}
 		if dur > 5*time.Second && pos < dur-5*time.Second {
-			// Ignore premature EOS
 			return
 		}
 		_ = p.next()
@@ -225,7 +229,7 @@ func (p *Player) startPlayback(engine mixEngine) {
 		}
 		p.disarmFailedMixLocked()
 		p.streamErr = p.safeStreamLog(err.Error())
-		p.curStreamURL = ""
+		p.setStreamLocked("", nil)
 		p.state.Playing = false
 		p.state.Loading = false
 		s := p.state
@@ -247,7 +251,7 @@ func (p *Player) startPlayback(engine mixEngine) {
 			return
 		}
 		p.disarmFailedMixLocked()
-		p.curStreamURL = ""
+		p.setStreamLocked("", nil)
 		p.state.Playing = false
 		p.state.Loading = false
 		s := p.state
@@ -313,7 +317,7 @@ func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
 	end := g.manifest.totalSamples
 	var pos time.Duration
 	if m.boundary.phase == mixBridge {
-		end = min(end, m.boundary.source+int64(c.BridgeFrames))
+		end = min(c.AEndSample, m.boundary.source+int64(c.BridgeFrames))
 		pos = samplesDuration(m.boundary.source, g.rate) + local
 		if played, _ := p.mix.sink.AutoMixReadAhead(c.ChildGeneration); played > 0 {
 			pos = samplesDuration(end, g.rate)
@@ -322,12 +326,10 @@ func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
 		if committed {
 			end = c.CutAU*automixFramesPerAU - automixEncoderTrim
 		}
-		elapsed, live := p.mix.sink.AutoMixReadAhead(g.generation)
-		if live {
-			pos = p.seekOffset + elapsed
-		} else {
-			pos = samplesDuration(end, g.rate)
+		if elapsed, live := p.mix.sink.AutoMixReadAhead(g.generation); live {
+			local = elapsed
 		}
+		pos = p.seekOffset + local
 	}
 	return min(max(p.state.Position, pos), samplesDuration(end, g.rate))
 }
@@ -366,6 +368,7 @@ func (p *Player) cancelPrefetchLocked() {
 		p.prefetchCtx()
 		p.prefetchCtx = nil
 	}
+	p.prefetchPrep = nil
 	p.nextPrep = nil
 }
 
@@ -380,7 +383,7 @@ func (p *Player) nextCandidateLocked() (int, provider.Track, bool) {
 		return 0, provider.Track{}, false
 	}
 	switch {
-	case p.state.RepeatMode == player.RepeatModeOne:
+	case p.state.RepeatMode == player.RepeatModeOne && !p.idxRemoved:
 		if p.idx >= 0 && p.idx < len(p.queue) {
 			return p.idx, p.queue[p.idx], true
 		}
@@ -415,7 +418,7 @@ func (p *Player) handleStreamStart(uri string) {
 		p.promoteMixLocked(m.whole)
 	} else {
 		prep := p.stagedPreps[uri]
-		if prep == nil && (uri == "" || !p.mix.enabled && m == nil && !strings.Contains(uri, "automix_a=")) {
+		if uri == "" && m == nil {
 			prep = p.nextPrep
 		}
 		if prep == nil {
@@ -426,7 +429,7 @@ func (p *Player) handleStreamStart(uri string) {
 		p.stagedPreps = nil
 		playing := p.state.Playing
 		p.detachMixLocked().release()
-		p.advancePreparedLocked(prep)
+		p.advancePreparedLocked(prep, nil)
 		if m != nil {
 			p.state.Playing = playing
 		}
@@ -437,26 +440,20 @@ func (p *Player) handleStreamStart(uri string) {
 	p.prefetch()
 }
 
-func (p *Player) advancePreparedLocked(prep *preparedNext) {
-	idx := prep.idx
-	if idx < 0 || idx >= len(p.queue) || p.queue[idx].ID != prep.track.ID {
-		found := -1
-		for i, qt := range p.queue {
-			if qt.ID == prep.track.ID {
-				found = i
-				break
-			}
+func (p *Player) setStreamLocked(uri string, full *trackStream) {
+	p.curStreamURL = uri
+	p.curStream = streamIDFromURL(uri)
+	if p.streamer != nil {
+		var pin *seekSource
+		if full != nil {
+			pin = &seekSource{id: p.curStream, track: full}
 		}
-		if found >= 0 {
-			idx = found
-		} else {
-			// The track playbin already committed to was removed from the queue
-			// after about-to-finish. Keep p.idx at prep.idx-1 so the following
-			// prefetch/advance targets the item now sitting at prep.idx.
-			idx = max(-1, min(prep.idx-1, len(p.queue)-1))
-		}
+		p.streamer.seekSource.Store(pin)
 	}
-	p.idx = idx
+}
+
+func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
+	p.idx, p.idxRemoved = prep.idx, prep.removed
 	tCopy := prep.track
 	if prep.duration > 0 && tCopy.Duration == 0 {
 		tCopy.Duration = prep.duration
@@ -469,8 +466,7 @@ func (p *Player) advancePreparedLocked(prep *preparedNext) {
 	p.streamErr = ""
 	p.seekOffset = 0
 	p.ended = false
-	p.curStream = streamIDFromURL(prep.streamURL)
-	p.curStreamURL = prep.streamURL
+	p.setStreamLocked(prep.streamURL, full)
 }
 
 // errNoCatalogMatch marks a library ID Apple has no catalog copy for.
@@ -623,11 +619,11 @@ func (p *Player) prefetch() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.prefetchCtx = cancel
-	p.prefetchIndex, p.prefetchID = nextIdx, nextTrack.ID
+	prep := &preparedNext{idx: nextIdx, track: nextTrack, bitrate: p.state.Bitrate}
+	p.prefetchPrep = prep
 	gen := p.prefetchGen
 	p.jobs.Add(1)
-	bitrate := p.state.Bitrate
-	prefer256k := bitrate >= 256
+	prefer256k := prep.bitrate >= 256
 	p.mu.Unlock()
 	go func() {
 		defer p.jobs.Done()
@@ -662,13 +658,7 @@ func (p *Player) prefetch() {
 			p.mu.Unlock()
 			return
 		}
-		prep := &preparedNext{
-			bitrate:   bitrate,
-			idx:       nextIdx,
-			track:     nextTrack,
-			streamURL: streamURL,
-			duration:  duration,
-		}
+		prep.track, prep.streamURL, prep.duration = nextTrack, streamURL, duration
 		p.nextPrep = prep
 		p.stagePreparedLocked(prep)
 		p.mu.Unlock()
@@ -709,7 +699,8 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 	p.streamErr = ""
 	p.seekOffset = 0
 	p.ended = false
-	p.curStreamURL = ""
+	p.idxRemoved = false
+	p.setStreamLocked("", nil)
 	s := p.state
 	bitrate := p.state.Bitrate
 	prefer256k := bitrate >= 256
@@ -810,8 +801,7 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 			p.mu.Unlock()
 			return
 		}
-		p.curStream = streamIDFromURL(streamURL)
-		p.curStreamURL = streamURL
+		p.setStreamLocked(streamURL, nil)
 		p.streamErr = ""
 		p.seekOffset = 0
 		p.ended = false
@@ -906,7 +896,7 @@ func (p *Player) Stop() error {
 	}
 	p.cancelPrefetchLocked()
 	p.stagedPreps = nil
-	p.curStreamURL = ""
+	p.setStreamLocked("", nil)
 	p.ended = false
 	p.state.Playing = false
 	p.state.Loading = false
@@ -936,7 +926,7 @@ func (p *Player) next() error {
 			p.state.Track = nil
 			p.state.Playing = false
 			p.state.Position = 0
-			p.curStreamURL = ""
+			p.setStreamLocked("", nil)
 			s := p.state
 			p.mu.Unlock()
 			p.sink.Stop()
@@ -949,20 +939,20 @@ func (p *Player) next() error {
 
 	var nextIdx int
 	switch {
-	case p.state.RepeatMode == player.RepeatModeOne && p.idx >= 0:
+	case p.state.RepeatMode == player.RepeatModeOne && !p.idxRemoved && p.idx >= 0:
 		nextIdx = p.idx
 	case p.state.ShuffleMode && len(p.queue) > 1:
-		if p.nextPrep != nil && p.nextPrep.idx >= 0 && p.nextPrep.idx < len(p.queue) {
+		if p.nextPrep != nil && !p.nextPrep.removed && p.nextPrep.idx >= 0 && p.nextPrep.idx < len(p.queue) {
 			nextIdx = p.nextPrep.idx
 		} else {
 			nextIdx = rand.Intn(len(p.queue)) //nolint:gosec // G404: weak random is sufficient for music shuffle
 		}
-	case p.state.RepeatMode == player.RepeatModeOff && p.idx >= len(p.queue)-1:
+	case p.idx >= len(p.queue)-1 && (p.state.RepeatMode == player.RepeatModeOff || p.idxRemoved && p.state.RepeatMode == player.RepeatModeOne):
 		defer p.detachMixLocked().release()
 		p.cancelPrefetchLocked()
 		p.stagedPreps = nil
 		p.ended = true
-		p.curStreamURL = ""
+		p.setStreamLocked("", nil)
 		p.seekOffset = 0
 		p.state.Playing = false
 		p.state.Position = 0
@@ -981,24 +971,11 @@ func (p *Player) next() error {
 	p.idx = nextIdx
 	t := p.queue[p.idx]
 	prep := p.nextPrep
-	if prep != nil && prep.idx == nextIdx && prep.track.ID == t.ID && prep.streamURL != "" {
+	if prep != nil && !prep.removed && prep.idx == nextIdx && prep.track.ID == t.ID && prep.streamURL != "" {
 		defer p.detachMixLocked().release()
 		p.cancelPrefetchLocked()
 		p.stagedPreps = nil
-		tCopy := prep.track
-		if prep.duration > 0 && tCopy.Duration == 0 {
-			tCopy.Duration = prep.duration
-		}
-		p.state.Track = &tCopy
-		p.state.Loading = false
-		p.state.Playing = true
-		p.state.Position = 0
-		p.state.Error = ""
-		p.streamErr = ""
-		p.seekOffset = 0
-		p.ended = false
-		p.curStream = streamIDFromURL(prep.streamURL)
-		p.curStreamURL = prep.streamURL
+		p.advancePreparedLocked(prep, nil)
 		s := p.state
 		p.mu.Unlock()
 		p.clearNextURI()
@@ -1340,6 +1317,42 @@ func (p *Player) SetEqualizer(bands []player.EQBand) error {
 	return nil
 }
 
+func (p *Player) queuedOccurrencesLocked() map[*preparedNext]struct{} {
+	preps := map[*preparedNext]struct{}{p.prefetchPrep: {}, p.nextPrep: {}}
+	for _, prep := range p.stagedPreps {
+		preps[prep] = struct{}{}
+	}
+	if m := p.mix.active; m != nil {
+		for _, child := range []*mixInput{m.whole, m.tail} {
+			if child != nil {
+				preps[child.prep] = struct{}{}
+			}
+		}
+	}
+	delete(preps, nil)
+	return preps
+}
+
+func movedIndex(idx int, removed bool, from, to int) int {
+	if from == to {
+		return idx
+	}
+	if !removed && idx == from {
+		return to
+	}
+	if from <= idx {
+		idx--
+	}
+	if to <= idx {
+		idx++
+	}
+	return idx
+}
+
+func (p *Player) hasMixTransportLocked() bool {
+	return p.mix.enabled || p.mix.active != nil || p.streamer != nil && p.streamer.seekSource.Load() != nil
+}
+
 func (p *Player) RemoveFromQueue(idx int) error {
 	p.transport.Lock()
 	defer p.transport.Unlock()
@@ -1349,19 +1362,28 @@ func (p *Player) RemoveFromQueue(idx int) error {
 		return nil
 	}
 	stop := false
-	mixing := p.mix.enabled || p.mix.active != nil
+	mixing := p.hasMixTransportLocked()
 	if idx >= 0 && idx < len(p.queue) {
 		p.queue = append(p.queue[:idx], p.queue[idx+1:]...)
+		for prep := range p.queuedOccurrencesLocked() {
+			if idx == prep.idx {
+				prep.removed = true
+			}
+			if idx <= prep.idx {
+				prep.idx--
+			}
+		}
 		switch {
-		case idx == p.idx && p.disarmPairLocked(false):
+		case idx == p.idx && (p.idxRemoved || p.disarmPairLocked(false)):
 			p.idx--
+			p.idxRemoved = true
 		case idx == p.idx:
 			defer p.detachMixLocked().release()
 			stop = true
 			p.state.Track = nil
 			p.state.Playing = false
 			if mixing {
-				p.curStreamURL = ""
+				p.setStreamLocked("", nil)
 				p.state.Loading = false
 				if p.playCtx != nil {
 					p.playCtx()
@@ -1402,13 +1424,9 @@ func (p *Player) MoveInQueue(from, to int) error {
 		}
 		p.queue = append(p.queue[:to], append([]provider.Track{t}, p.queue[to:]...)...)
 
-		switch {
-		case p.idx == from:
-			p.idx = to
-		case from < p.idx && to >= p.idx:
-			p.idx--
-		case from > p.idx && to <= p.idx:
-			p.idx++
+		p.idx = movedIndex(p.idx, p.idxRemoved, from, to)
+		for prep := range p.queuedOccurrencesLocked() {
+			prep.idx = movedIndex(prep.idx, prep.removed, from, to)
 		}
 	}
 	refresh := p.refreshPairLocked()
@@ -1458,22 +1476,25 @@ func (p *Player) ClearQueue() error {
 		p.mu.Unlock()
 		return nil
 	}
-	mixing := p.mix.enabled || p.mix.active != nil
+	mixing := p.hasMixTransportLocked()
 	committed := p.disarmPairLocked(false)
 	if !committed {
 		defer p.detachMixLocked().release()
 	}
+	for prep := range p.queuedOccurrencesLocked() {
+		prep.idx, prep.removed = -1, true
+	}
 	p.cancelPrefetchLocked()
 	p.stagedPreps = nil
 	p.queue = nil
-	p.idx = -1
+	p.idx, p.idxRemoved = -1, committed
 	if !committed {
 		p.idx = 0
 		p.state.Track = nil
 		p.state.Playing = false
 		if mixing {
 			p.state.Loading = false
-			p.curStreamURL = ""
+			p.setStreamLocked("", nil)
 			if p.playCtx != nil {
 				p.playCtx()
 			}

@@ -392,11 +392,11 @@ func TestAutomixChildGrantOwnership(t *testing.T) {
 	other := fixtureRemainder(t, b, r.ResumeSample())
 	revoked := arm(43, other)
 	pcm := a.pcmRange(t, 12000, 16000)
-	if g.publish(40, pcm, other, child, "different grant") {
+	if g.publish(40, a.totalSamples, pcm, other, child, "different grant") {
 		t.Fatal("accepted equal coordinates from another grant")
 	}
 	b.server.RevokeAutomixRemainder(other)
-	if g.publish(40, pcm, other, revoked, "revoked") || !g.publish(40, pcm, r, child, "pinned") {
+	if g.publish(40, a.totalSamples, pcm, other, revoked, "revoked") || !g.publish(40, a.totalSamples, pcm, r, child, "pinned") {
 		t.Fatal("did not bind the exact live grant")
 	}
 	b.server.RevokeAutomixRemainder(r)

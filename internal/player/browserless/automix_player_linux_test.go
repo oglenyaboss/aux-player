@@ -55,6 +55,16 @@ type observedSink struct {
 	stage             func(AutomixCommit) bool
 	beforeBoundary    func(mixBoundary)
 	beforeStart       func(string)
+	afterEOS          func()
+}
+
+func (s *observedSink) OnEOS(fn func()) {
+	s.linuxSink.OnEOS(func() {
+		fn()
+		if s.afterEOS != nil {
+			s.afterEOS()
+		}
+	})
 }
 
 func (s *observedSink) OnStreamStart(fn func(string)) {
@@ -122,6 +132,11 @@ type mixFixture struct {
 func newMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
 	t.Setenv("AUX_NULL_AUDIO", "1")
+	return newNullMixFixture(t, rate)
+}
+
+func newNullMixFixture(t *testing.T, rate int) *mixFixture {
+	t.Helper()
 	a := newAutomixWindowFixture(t, rate, []int{50, 55, 59})
 	b := newAutomixToneFixture(t, a.server, rate, []int{33, 47}, 770)
 	c := newAutomixToneFixture(t, a.server, rate, []int{45}, 900)

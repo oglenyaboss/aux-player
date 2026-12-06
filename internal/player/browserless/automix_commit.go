@@ -27,6 +27,7 @@ type AutomixCommit struct {
 	ChildGeneration uint64
 	AURI            string
 	CutAU           int64
+	AEndSample      int64
 	BridgeURI       string
 	BridgeFrames    int
 	Remainder       Remainder
@@ -182,10 +183,11 @@ func (g *AutomixGate) Committed() (AutomixCommit, bool) {
 }
 
 func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe string, measured ...Window) bool {
-	return g.publish(cutAU, pcm, b, nil, recipe, measured...)
+	end := min(g.manifest.totalSamples, cutAU*automixFramesPerAU-automixEncoderTrim+int64(len(pcm)/4))
+	return g.publish(cutAU, end, pcm, b, nil, recipe, measured...)
 }
 
-func (g *AutomixGate) publish(cutAU int64, pcm []byte, b Remainder, child *AutomixGate, recipe string, measured ...Window) bool {
+func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, child *AutomixGate, recipe string, measured ...Window) bool {
 	select {
 	case <-g.done:
 		return false
@@ -195,6 +197,7 @@ func (g *AutomixGate) publish(cutAU int64, pcm []byte, b Remainder, child *Autom
 	}
 	grant, valid := g.server.validatedRemainder(b)
 	if cutAU <= 0 || cutAU >= g.manifest.totalAU || cutAU*automixFramesPerAU <= g.origin ||
+		aEndSample <= cutAU*automixFramesPerAU-automixEncoderTrim || aEndSample > g.manifest.totalSamples ||
 		len(pcm) == 0 || len(pcm)%4 != 0 || len(pcm) > automixPCMLimit || recipe == "" || len(recipe) > 64 ||
 		b.rate != g.rate || !valid || len(measured) > 1 {
 		return false
@@ -227,7 +230,7 @@ func (g *AutomixGate) publish(cutAU int64, pcm []byte, b Remainder, child *Autom
 	}
 	wav := automixWAV(pcm, g.rate)
 	plan := AutomixCommit{
-		Generation: g.generation, ChildGeneration: childID, AURI: g.uri, CutAU: cutAU, BridgeURI: g.server.automixURI(g.key, "wav"),
+		Generation: g.generation, ChildGeneration: childID, AURI: g.uri, CutAU: cutAU, AEndSample: aEndSample, BridgeURI: g.server.automixURI(g.key, "wav"),
 		BridgeFrames: len(pcm) / 4, Remainder: b, Recipe: recipe,
 	}
 	g.mu.Lock()

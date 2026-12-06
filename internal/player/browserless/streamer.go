@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/player/browserless/cdm"
@@ -55,6 +56,11 @@ func (st *trackStream) setAudioConfig(init []byte, complete bool) {
 	}
 }
 
+type seekSource struct {
+	id    string
+	track *trackStream
+}
+
 // StreamServer manages local HTTP streaming for decrypted Apple Music tracks.
 type StreamServer struct {
 	cdmEngine *cdm.CDM
@@ -66,6 +72,7 @@ type StreamServer struct {
 
 	mu               sync.RWMutex
 	streams          map[string]*trackStream
+	seekSource       atomic.Pointer[seekSource]
 	remainders       map[string]remainderGrant
 	remainderMu      sync.Mutex
 	remainderReaders int
@@ -393,13 +400,20 @@ func streamIDFromURL(streamURL string) string {
 	return id
 }
 
+func (s *StreamServer) fullSource(id string, seek bool) *trackStream {
+	if pin := s.seekSource.Load(); seek && pin != nil && pin.id == id {
+		return pin.track
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.streams[id]
+}
+
 // SeekTarget resolves a target playback timestamp into the starting HLS segment
 // index and that segment's exact starting time offset within the track.
 func (s *StreamServer) SeekTarget(streamID string, target time.Duration) (int, time.Duration, bool) {
-	s.mu.RLock()
-	st, ok := s.streams[streamID]
-	s.mu.RUnlock()
-	if !ok || len(st.segments) == 0 {
+	st := s.fullSource(streamID, true)
+	if st == nil || len(st.segments) == 0 {
 		return 0, 0, false
 	}
 	if target <= 0 {
@@ -490,9 +504,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		if gate != nil {
 			st = gate.track
 		} else {
-			s.mu.RLock()
-			st = s.streams[streamID]
-			s.mu.RUnlock()
+			st = s.fullSource(streamID, seek)
 		}
 		if st == nil {
 			http.NotFound(w, r)
@@ -874,6 +886,7 @@ func downloadSegment(ctx context.Context, client *http.Client, segURL string, of
 // Close terminates the local HTTP stream server.
 func (s *StreamServer) Close() error {
 	s.gates.close()
+	s.seekSource.Store(nil)
 	s.remainderMu.Lock()
 	s.closed = true
 	for nonce := range s.remainders {

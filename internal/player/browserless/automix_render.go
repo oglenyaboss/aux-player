@@ -12,13 +12,13 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/automix"
 )
 
-func engineInput(w Window, prep preparedNext) automix.Input {
+func engineInput(w Window, prep *preparedNext) automix.Input {
 	return automix.Input{CatalogID: prep.track.CatalogID, Rendition: fmt.Sprintf("aac-lc-%d-%d", w.Rate(), prep.bitrate), StartSample: w.StartSample(), TotalSamples: w.TotalSamples(), WAV: w.WAV()}
 }
 
 func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput, history []string) bool {
 	g := m.gate
-	a, b := *m.prep, *whole.prep
+	a, b := m.prep, whole.prep
 	rate := g.rate
 	bid := streamIDFromURL(b.streamURL)
 	limit := int64(automixWindowSeconds * rate)
@@ -28,7 +28,7 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 		return false
 	}
 	head, err := p.streamer.ExtractAutomixWindow(ctx, bid, b.duration, 0, min(limit, whole.gate.manifest.totalSamples), rate, automixDefaultPrerollAUs)
-	if err != nil {
+	if err != nil || head.source != whole.gate.source {
 		return false
 	}
 	result, err := p.mix.engine.render(ctx, automix.Req{A: engineInput(tail, a), B: engineInput(head, b), CacheDir: p.mix.cacheDir, History: history})
@@ -56,7 +56,7 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	}
 	defer p.streamer.RevokeAutomixRemainder(remainder)
 	child := p.registerTail(ctx, m, whole, remainder)
-	return child != nil && g.publish(cut, pcm, remainder, child.gate, result.Recipe, tail)
+	return child != nil && g.publish(cut, result.AEndSample, pcm, remainder, child.gate, result.Recipe, tail)
 }
 
 func mixBridgePCM(r automix.TransitionResult) []byte {
