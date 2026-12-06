@@ -92,11 +92,14 @@ type mixState struct {
 func (p *Player) initMix(engine mixEngine) {
 	sink, ok := p.sink.(mixSink)
 	if !ok || !sink.AutoMixSupported() {
+		p.debug.emitf(0, "sink", "supported=off enabled=%s ready=%s", automixEnabledName(p.cfg.AutoMixEnabled()), automixReadinessName(p.mix.readiness))
 		return
 	}
 	p.mix = mixState{sink: sink, engine: engine, cacheDir: p.cfg.ResolvedAutoMixCacheDir()}
 	sink.onMixBoundary(p.handleMixBoundary)
-	p.setMixEnabled(p.cfg.AutoMixEnabled())
+	on := p.cfg.AutoMixEnabled()
+	p.debug.emitf(0, "sink", "supported=on enabled=%s ready=unchecked", automixEnabledName(on))
+	p.setMixEnabled(on)
 }
 
 func (p *Player) setMixEnabled(on bool) {
@@ -107,6 +110,7 @@ func (p *Player) setMixEnabled(on bool) {
 		return
 	}
 	m.enabled = on
+	p.debug.emitf(m.generation, "enable", "enabled=%s ready=%s", automixEnabledName(on), automixReadinessName(m.readiness))
 	if on {
 		p.probeMixLocked()
 		return
@@ -125,11 +129,14 @@ func (p *Player) probeMixLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
 	p.jobs.Go(func() {
+		start := time.Now()
 		av := m.engine.preflight(ctx)
+		elapsed := time.Since(start).Milliseconds()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		m.probeCancel = nil
 		if ctx.Err() != nil {
+			p.debug.emitf(m.generation, "probe", "ready=unchecked class=canceled elapsed_ms=%d", elapsed)
 			p.probeMixLocked()
 			return
 		}
@@ -137,10 +144,12 @@ func (p *Player) probeMixLocked() {
 		if !av.Available {
 			m.readiness = mixUnavailable
 			p.disarmPairLocked(true)
+			p.debug.emitf(m.generation, "probe", "ready=unavailable class=%s elapsed_ms=%d", automixPreflightClass(av.Reason), elapsed)
 			p.bcast.SendLog(p.state, "[automix] offline worker unavailable")
 			return
 		}
 		m.readiness = mixReady
+		p.debug.emitf(m.generation, "probe", "ready=ready class=ready elapsed_ms=%d", elapsed)
 		p.startMixRenderLocked()
 	})
 }
@@ -247,19 +256,26 @@ func (p *Player) canArmMixLocked() bool {
 func (p *Player) armMixLocked(prep *preparedNext, from Remainder) *mixInput {
 	m := &p.mix
 	m.generation++
+	role := "root"
+	if from != (Remainder{}) {
+		role = "remainder"
+	}
 	g, err := p.streamer.ArmAutomix(streamIDFromURL(prep.streamURL), m.generation, prep.duration, from, m.sink.AutoMixReadAhead, m.sink.stageMix, func() bool {
 		p.mu.RLock()
 		defer p.mu.RUnlock()
 		return !p.state.Playing
 	})
 	if err != nil {
+		p.debug.emitf(m.generation, "fallback", "reason=arm_failed role=%s", role)
 		return nil
 	}
+	p.debug.emitf(m.generation, "arm", "role=%s rate=%d", role, g.rate)
 	return &mixInput{g, prep}
 }
 
 func (p *Player) openPrepared(prep preparedNext) {
 	p.mu.Lock()
+	gen, mixed := p.mix.generation, p.mix.enabled
 	var input *mixInput
 	if p.canArmMixLocked() {
 		input = p.armMixLocked(&prep, Remainder{})
@@ -271,13 +287,17 @@ func (p *Player) openPrepared(prep preparedNext) {
 	p.mu.Unlock()
 	if input != nil {
 		if p.mix.sink.PlayAutoMixA(input.gate.uri, input.gate.generation) {
+			p.debug.emitf(input.gate.generation, "dispatch", "phase=a")
 			return
 		}
+		p.debug.emitf(input.gate.generation, "fallback", "reason=sink_a_refused")
 		p.mu.Lock()
 		if m := p.mix.active; m != nil && m.mixInput == input {
 			p.detachMixLocked().release()
 		}
 		p.mu.Unlock()
+	} else if mixed {
+		p.debug.emitf(gen, "fallback", "reason=not_armed")
 	}
 	p.mu.RLock()
 	closed := p.closed
@@ -301,9 +321,11 @@ func (p *Player) stagePreparedLocked(prep *preparedNext) {
 		if w != nil {
 			if p.mix.sink.setNextMixInput(m.gate.generation, w.gate) {
 				m.whole = w
+				p.debug.emitf(w.gate.generation, "candidate", "role=whole rate=%d", w.gate.rate)
 				p.startMixRenderLocked()
 				return
 			}
+			p.debug.emitf(w.gate.generation, "fallback", "reason=whole_refused")
 			w.release()
 		}
 		m.gate.Disarm()
@@ -320,6 +342,7 @@ func (p *Player) startMixRenderLocked() {
 	w := m.whole
 	a, b := m.prep, w.prep
 	if a.track.CatalogID == b.track.CatalogID || a.streamURL == b.streamURL || m.gate.rate != w.gate.rate || p.curStreamURL != a.streamURL || p.nextPrep != b || b.removed || b.idx < 0 || b.idx >= len(p.queue) || p.queue[b.idx].ID != b.track.ID {
+		p.debug.emitf(m.gate.generation, "fallback", "reason=pair_invalid")
 		m.gate.Disarm()
 		return
 	}
@@ -331,9 +354,12 @@ func (p *Player) startMixRenderLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	history := slices.Clone(p.mix.history)
+	gen := m.gate.generation
 	p.jobs.Go(func() {
 		<-m.gate.Done()
 		cancel()
+		reason, committed := m.gate.outcome()
+		p.debug.emitf(gen, "watch", "committed=%t reason=%s", committed, safeAutomixFinish(reason))
 		p.mu.Lock()
 		if p.mix.active == m {
 			p.retireLoserLocked(m)
@@ -343,6 +369,7 @@ func (p *Player) startMixRenderLocked() {
 	p.jobs.Go(func() {
 		defer cancel()
 		if !p.renderMix(ctx, m, w, history) {
+			p.debug.emitf(gen, "fallback", "reason=render_failed")
 			m.gate.Disarm()
 		}
 	})
@@ -356,8 +383,12 @@ func (p *Player) registerTail(ctx context.Context, parent *mixPlayback, whole *m
 	}
 	child := p.armMixLocked(whole.prep, r)
 	if child != nil && !p.mix.sink.registerMixTail(parent.gate.generation, child.gate, r) {
+		p.debug.emitf(child.gate.generation, "fallback", "reason=tail_refused")
 		child.release()
 		return nil
+	}
+	if child != nil {
+		p.debug.emitf(child.gate.generation, "candidate", "role=tail")
 	}
 	parent.tail = child
 	return child
@@ -402,6 +433,7 @@ func (p *Player) handleMixBoundary(e mixBoundary) {
 		return
 	}
 	m.boundary = e
+	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, e.source, e.running.Milliseconds())
 	if e.phase == mixBridge {
 		h := p.mix.history
 		p.mix.history = append([]string{c.Recipe}, h[:min(len(h), 4)]...)

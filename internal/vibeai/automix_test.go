@@ -1,6 +1,7 @@
 package vibeai
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -114,6 +115,38 @@ func capturedUserText(msgs [][]llm.Message) string {
 		}
 	}
 	return b.String()
+}
+
+func TestAutoMixPickerDebugReportsCacheWithoutLoggingInput(t *testing.T) {
+	cache := t.TempDir()
+	automixFixture(t, cache, "A", 125, -18)
+	for _, enabled := range []bool{false, true} {
+		ch := &fakeChatter{resps: automixResponses(`{"tracks":[{"id":"A","why":"w"},{"id":"B","why":"w"}]}`)}
+		e := automixTestEngine(t, ch, &fakeUI{})
+		var debug bytes.Buffer
+		e.cfg.AutoMixDebug = &debug
+		_, err := e.TurnWithAutoMix(t.Context(), "private listener request", AutoMixContext{
+			Enabled: enabled, CurrentCatalogID: "A", CacheDir: cache,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !enabled {
+			if debug.Len() != 0 {
+				t.Fatal("AutoMix off wrote picker diagnostics")
+			}
+			continue
+		}
+		line := debug.String()
+		for _, want := range []string{"[automix] picker", "current_hint=true", "cache_hits=1 cache_misses=1", "cache_ms=", "selected=2 ok=true"} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("debug line lacks %q: %s", want, line)
+			}
+		}
+		if strings.Contains(line, "private listener request") || strings.Contains(line, cache) {
+			t.Fatal("picker diagnostics exposed user input or cache path")
+		}
+	}
 }
 
 func TestAutoMixCachedHintsBeforeSelection(t *testing.T) {
