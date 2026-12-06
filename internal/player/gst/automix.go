@@ -462,6 +462,19 @@ static GstPadProbeReturn input_drained(GstPad *pad, GstPadProbeInfo *info, gpoin
     return GST_PAD_PROBE_REMOVE;
 }
 
+static GstPadProbeReturn queue_output_drained(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    GstObject *parent = gst_object_get_parent(GST_OBJECT(pad));
+    gboolean queued = parent && !strcmp(factory_name(parent), "multiqueue");
+    gst_clear_object(&parent);
+    GstPad *sink = queued ? gst_pad_get_single_internal_link(pad) : NULL;
+    GstPad *upstream = sink ? gst_pad_get_peer(sink) : NULL;
+    gst_clear_object(&sink);
+    if (!upstream) return input_drained(pad, info, data);
+    gst_pad_add_probe(upstream, GST_PAD_PROBE_TYPE_IDLE, input_drained, mix_pad_ref(data), mix_pad_free);
+    gst_object_unref(upstream);
+    return GST_PAD_PROBE_REMOVE;
+}
+
 static GstPadProbeReturn input_switched(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     if (!input_packet(info)) return GST_PAD_PROBE_OK;
     MixPad *p = data;
@@ -484,7 +497,8 @@ static GstPadProbeReturn guard_switch(GstPad *internal, GstPadProbeInfo *info, g
     GstPad *src;
     if (!input_packet(info)) {
         if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_EOS && (src = gst_pad_get_peer(internal))) {
-            gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_IDLE, input_drained, mix_pad_ref(p), mix_pad_free);
+            gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_IDLE, aux_mix_exact(m) ? queue_output_drained : input_drained,
+                mix_pad_ref(p), mix_pad_free);
             gst_object_unref(src);
         }
         return GST_PAD_PROBE_OK;
