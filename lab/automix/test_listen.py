@@ -339,6 +339,16 @@ class TestChart(unittest.TestCase):
         self.assertEqual(scaled_labels[("a", "max")], "0.080")
         self.assertEqual(scaled_labels[("b", "half")], "0.040")
         self.assertNotEqual(labels, scaled_labels)
+        tiny_a = {k: v * 0.0005 for k, v in stems(0.8).items()}
+        tiny_b = {k: v * 0.0005 for k, v in stems(0.4).items()}
+        svg_tiny = listen.svg_text(
+            np.zeros((n, 2)), np.zeros((n, 2)), tiny_a, tiny_b,
+            {}, {}, 100, a_start_s=100.0)
+        tiny_labels = rms_labels(ET.fromstring(svg_tiny))
+        for panel in ("a", "b"):
+            self.assertEqual(tiny_labels[(panel, "max")], "0.0004")
+            self.assertEqual(tiny_labels[(panel, "half")], "0.0002")
+            self.assertEqual(tiny_labels[(panel, "zero")], "0.000")
 
 
 if __name__ == "__main__":

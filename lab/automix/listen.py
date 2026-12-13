@@ -161,9 +161,10 @@ def svg_text(a, b, stems_a, stems_b, feat_a, feat_b, rate, a_start_s=0.0,
             y_plot = top + PANEL_H - frac * (PANEL_H - 4)
             out.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" '
                        'stroke="#333333"/>' % (LEFT - 6, y_plot, LEFT, y_plot))
+            shown = "%.2g" % value if 0 < value < 0.002 else "%.3f" % value
             out.append('<text data-rms-panel="%s" data-rms="%s" x="%d" '
-                       'y="%.1f" font-size="11" text-anchor="end">%.3f</text>'
-                       % (name, rms_id, LEFT - 8, y_plot + 4, value))
+                       'y="%.1f" font-size="11" text-anchor="end">%s</text>'
+                       % (name, rms_id, LEFT - 8, y_plot + 4, shown))
         for kind, key in (("beat", "beats"), ("downbeat", "downbeats")):
             for t in feat.get(key) or []:
                 t = float(t)
