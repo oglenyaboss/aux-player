@@ -309,6 +309,37 @@ class TestChart(unittest.TestCase):
         self.assertIn("27.000s", ticks_small["b"])
         self.assertNotIn("25.000s", ticks_small["b"])
 
+        def rms_labels(chart_root):
+            return {
+                (e.get("data-rms-panel"), e.get("data-rms")): e.text
+                for e in chart_root.iter(NS + "text")
+                if e.get("data-rms")}
+
+        labels = rms_labels(root)
+        for panel in ("a", "b"):
+            self.assertEqual(labels[(panel, "title")], "RMS")
+            self.assertEqual(labels[(panel, "max")], "0.800")
+            self.assertEqual(labels[(panel, "half")], "0.400")
+            self.assertEqual(labels[(panel, "zero")], "0.000")
+        rms_ys = {}
+        for e in root.iter(NS + "text"):
+            if e.get("data-rms"):
+                rms_ys.setdefault(e.get("data-rms-panel"), []).append(
+                    float(e.get("y")))
+        for ys in rms_ys.values():
+            ys.sort()
+            for prev, cur in zip(ys, ys[1:]):
+                self.assertGreaterEqual(cur - prev, 16)
+        scaled_a = {k: v * 0.1 for k, v in stems(0.8).items()}
+        scaled_b = {k: v * 0.1 for k, v in stems(0.4).items()}
+        svg_scaled = listen.svg_text(
+            np.zeros((n, 2)), np.zeros((n, 2)), scaled_a, scaled_b,
+            {}, {}, 100, a_start_s=100.0)
+        scaled_labels = rms_labels(ET.fromstring(svg_scaled))
+        self.assertEqual(scaled_labels[("a", "max")], "0.080")
+        self.assertEqual(scaled_labels[("b", "half")], "0.040")
+        self.assertNotEqual(labels, scaled_labels)
+
 
 if __name__ == "__main__":
     unittest.main()

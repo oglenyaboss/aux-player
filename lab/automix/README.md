@@ -21,14 +21,17 @@ these windows through `mpv` in order with one shared gain and no preview fallbac
    actual bridge and B continuation. A refused bridge is labeled and plays
    gapless. This tests the DSP, not the live queue's scheduling deadline.
 3. **Grid** — experimental. Use nearby regular 4/4 bars and vocal energy as
-   phrase clues, align a B downbeat with an A exit, and overlap the drums
-   and accompaniment while switching vocals and bass. B starts at sample
-   zero, not at the downbeat. No stretching. If the grid is unreliable or
+   phrase clues. For a pickup, line up B's downbeat with A's exit. If B
+   starts on a downbeat, the overlap can instead begin on A's downbeat and
+   last one B bar. During the overlap, crossfade drums and accompaniment
+   while switching vocals and bass. Always start B at sample zero, without
+   stretching. If the grid is unreliable or
    the tempos are incompatible, the command reports that instead of forcing a blend.
 
 The printed SVG path shows drum, vocal and bass levels, beats, downbeats and
 cues in **source seconds**. B entry is the first source sample used; resume
-is where playback continues after the bridge. Only the chart is retained.
+is where playback continues after the bridge. The grid anchor marks the
+end of the overlap, not a skip. Only the chart is retained.
 Audio stays in memory or a private `/dev/shm` workspace removed on return,
 error or interruption. Use Ctrl-C to stop.
 

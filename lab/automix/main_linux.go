@@ -295,9 +295,13 @@ func run(ctx context.Context, args []string) int {
 	return 0
 }
 
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+}
+
 func main() {
 	stage.SetLang(stage.DefaultLang())
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	code := run(ctx, os.Args[1:])
 	stop()
 	os.Exit(code)

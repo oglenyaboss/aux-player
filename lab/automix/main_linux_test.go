@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,26 +156,12 @@ func TestRunChildNonzeroRemovesWorkspace(t *testing.T) {
 func TestRunChildCancelRemovesWorkspaceAndGroup(t *testing.T) {
 	marker, pidFile, python, script := fakeChildSetup(t, "sleep 30 &\necho $! > \"$AUX_FAKE_PID\"\nwait\n")
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- runChild(ctx, python, script, []byte("wav-a"), []byte("wav-b"), 4410000, 100000)
 	}()
-	pid := 0
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && pid == 0 {
-		if raw, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // test-owned pid file
-			if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-				pid = n
-			}
-		}
-		if pid == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
-	if pid == 0 {
-		cancel()
-		t.Fatal("fake child never started its grandchild")
-	}
+	pid := waitForGrandchildPID(t, pidFile)
 	cancel()
 	select {
 	case err := <-done:
@@ -183,20 +172,7 @@ func TestRunChildCancelRemovesWorkspaceAndGroup(t *testing.T) {
 		t.Fatal("canceled child did not return")
 	}
 	recordedDir(t, marker)
-	proc := "/proc/" + strconv.Itoa(pid) + "/stat"
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(proc) //nolint:gosec // kernel process file
-		if err != nil {
-			return
-		}
-		fields := strings.Fields(string(raw))
-		if len(fields) > 2 && (fields[2] == "Z" || fields[2] == "X") {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("grandchild %d survived cancellation", pid)
+	waitProcessGone(t, pid)
 }
 
 func fakeRepo(t *testing.T) (string, string) {
@@ -276,6 +252,80 @@ func TestChildPrereqs(t *testing.T) {
 			t.Fatalf("missing=%q err=%v", missing, err)
 		}
 	})
+}
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("AUX_AUTOMIX_HUP_HELPER") != "1" {
+		return
+	}
+	ctx, stop := signalContext()
+	err := runChild(ctx, os.Getenv("AUX_FAKE_PYTHON"), os.Getenv("AUX_FAKE_SCRIPT"),
+		[]byte("wav-a"), []byte("wav-b"), 4410000, 100000)
+	stop()
+	if errors.Is(err, context.Canceled) {
+		os.Exit(0)
+	}
+	os.Exit(3)
+}
+
+func waitForGrandchildPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // test-owned pid file
+			if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && n > 0 {
+				return n
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("fake child never started its grandchild")
+	return 0
+}
+
+func waitProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	proc := "/proc/" + strconv.Itoa(pid) + "/stat"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(proc) //nolint:gosec // kernel process file
+		if err != nil {
+			return
+		}
+		if fields := strings.Fields(string(raw)); len(fields) > 2 && (fields[2] == "Z" || fields[2] == "X") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("process %d survived", pid)
+}
+
+func TestSIGHUPCancelsHelperAndRemovesWorkspace(t *testing.T) {
+	marker, pidFile, python, _ := fakeChildSetup(t, "sleep 30 &\necho $! > \"$AUX_FAKE_PID\"\nwait\n")
+	t.Setenv("AUX_AUTOMIX_HUP_HELPER", "1")
+	t.Setenv("AUX_FAKE_PYTHON", python)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperProcess$") //nolint:gosec // re-executes this test binary as the isolated helper
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := waitForGrandchildPID(t, pidFile)
+	helperPID := cmd.Process.Pid
+	if helperPID <= 0 || helperPID == os.Getpid() {
+		t.Fatalf("refusing to signal pid %d", helperPID)
+	}
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		_ = cmd.Wait()
+		t.Fatalf("signaling helper: %v (stderr: %s)", err, stderr.String())
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper did not exit orderly on SIGHUP: %v (stderr: %s)", err, stderr.String())
+	}
+	recordedDir(t, marker)
+	waitProcessGone(t, pid)
 }
 
 func TestSignedInConfigWithFakeHome(t *testing.T) {

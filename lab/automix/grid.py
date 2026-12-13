@@ -16,59 +16,62 @@ def _series(feat, key, hi):
     return np.unique(values) if values.size else None
 
 
-def _period(beats, lo, hi):
-    diffs = np.diff(beats)
-    keep = (
-        (beats[:-1] >= lo - EPS)
-        & (beats[1:] <= hi + EPS)
-        & (diffs > 0.1)
-        & (diffs < 2.0)
-    )
-    if np.count_nonzero(keep) < 6:
+def _period(beats, lo, mid, hi):
+    marks = (lo, mid, hi)
+    indices = [int(np.argmin(np.abs(beats - mark))) for mark in marks]
+    if any(
+        abs(beats[index] - mark) > 0.06 + EPS
+        for index, mark in zip(indices, marks)
+    ):
         return None
-    return float(np.median(diffs[keep]))
-
-
-def _measured_period(beats, downbeats, index):
-    t = downbeats[index]
-    end = int(np.argmin(np.abs(beats - t)))
-    if end < 8 or abs(beats[end] - t) > 0.06 + EPS:
+    if indices[1] - indices[0] != 4 or indices[2] - indices[1] != 4:
         return None
-    intervals = np.diff(beats[end - 8:end + 1])
+    intervals = np.diff(beats[indices[0]:indices[2] + 1])
+    if intervals.size != 8:
+        return None
     period = float(np.median(intervals))
     if period <= 0.1 or period >= 2.0:
         return None
     if any(abs(value - period) > 0.10 * period + EPS for value in intervals):
         return None
-    bar = 4 * period
-    unsplit = index >= 2 and all(
-        abs(span - bar) <= 0.08 * bar + EPS
-        for span in np.diff(downbeats[index - 2:index + 1])
-    )
-    split = False
-    if index >= 3:
-        spans = (
-            downbeats[index - 2] - downbeats[index - 3],
-            downbeats[index] - downbeats[index - 2],
-        )
-        halves = np.diff(downbeats[index - 2:index + 1])
-        split = all(
-            abs(span - bar) <= 0.08 * bar + EPS for span in spans
-        ) and all(
-            abs(half - 2 * period) <= 0.10 * 2 * period + EPS
-            for half in halves
-        )
-    if split:
-        expected = (downbeats[index - 3], downbeats[index - 2])
-    elif unsplit:
-        expected = (downbeats[index - 2], downbeats[index - 1])
-    else:
-        return None
-    if abs(beats[end - 8] - expected[0]) > 0.06 + EPS:
-        return None
-    if abs(beats[end - 4] - expected[1]) > 0.06 + EPS:
-        return None
     return period
+
+
+def _measured_period(beats, downbeats, index):
+    if index >= 3:
+        period = _period(
+            beats,
+            downbeats[index - 3],
+            downbeats[index - 2],
+            downbeats[index],
+        )
+        if period is not None:
+            bar = 4 * period
+            spans = (
+                downbeats[index - 2] - downbeats[index - 3],
+                downbeats[index] - downbeats[index - 2],
+            )
+            halves = np.diff(downbeats[index - 2:index + 1])
+            if all(
+                abs(span - bar) <= 0.08 * bar + EPS for span in spans
+            ) and all(
+                abs(half - 2 * period) <= 0.10 * 2 * period + EPS
+                for half in halves
+            ):
+                return period
+    if index >= 2:
+        period = _period(
+            beats,
+            downbeats[index - 2],
+            downbeats[index - 1],
+            downbeats[index],
+        )
+        if period is not None:
+            bar = 4 * period
+            spans = np.diff(downbeats[index - 2:index + 1])
+            if all(abs(span - bar) <= 0.08 * bar + EPS for span in spans):
+                return period
+    return None
 
 
 def _mean_square(values):
@@ -118,7 +121,7 @@ def grid(a, b, fa, fb, sa, sb, rate):
     for i, t in enumerate(down_a):
         if i < 2:
             continue
-        period = _period(beats_a, down_a[i - 2], t)
+        period = _period(beats_a, down_a[i - 2], down_a[i - 1], t)
         if period is None or t < dur_a - 8 * period - EPS:
             continue
         spans = np.diff(down_a[i - 2:i + 1])
@@ -130,7 +133,7 @@ def grid(a, b, fa, fb, sa, sb, rate):
     for j, t in enumerate(down_b):
         if j + 2 >= down_b.size or t < 0.35 - EPS:
             continue
-        period = _period(beats_b, t, down_b[j + 2])
+        period = _period(beats_b, t, down_b[j + 1], down_b[j + 2])
         if period is None or t > 8 * period + EPS:
             continue
         spans = np.diff(down_b[j:j + 3])
@@ -140,11 +143,12 @@ def grid(a, b, fa, fb, sa, sb, rate):
                 anchors.append((frame, t, period))
     forward_exits = []
     forward_anchor_frame = None
+    forward_period_b = None
     if down_b.size >= 3 and down_b[0] <= 0.08 + EPS:
-        period_b = _period(beats_b, down_b[0], down_b[2])
+        forward_period_b = _period(beats_b, down_b[0], down_b[1], down_b[2])
         spans_b = np.diff(down_b[:3])
-        if period_b is not None and all(
-            abs(span - 4 * period_b) <= 0.08 * 4 * period_b + EPS
+        if forward_period_b is not None and all(
+            abs(span - 4 * forward_period_b) <= 0.08 * 4 * forward_period_b + EPS
             for span in spans_b
         ):
             first_frame = int(round(down_b[0] * rate))
@@ -152,7 +156,9 @@ def grid(a, b, fa, fb, sa, sb, rate):
             if 0 < second_frame < b.shape[0]:
                 forward_anchor_frame = second_frame
                 if all(frame != second_frame for frame, _, _ in anchors):
-                    anchors.insert(0, (second_frame, float(down_b[1]), period_b))
+                    anchors.insert(
+                        0, (second_frame, float(down_b[1]), forward_period_b)
+                    )
                 for i, t in enumerate(down_a):
                     period_a = _measured_period(beats_a, down_a, i)
                     if period_a is None:
@@ -166,6 +172,8 @@ def grid(a, b, fa, fb, sa, sb, rate):
                     forward_exits.append((exit_frame, period_a))
     half = int(round(0.25 * rate))
     for anchor_frame, anchor_t, period_b in anchors:
+        if anchor_frame == forward_anchor_frame:
+            period_b = forward_period_b
         viable = []
         candidates = exits
         if anchor_frame == forward_anchor_frame:

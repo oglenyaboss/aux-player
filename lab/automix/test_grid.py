@@ -31,8 +31,10 @@ def fixture(a_vocals=None, b_vocals=None, b_downbeats=None, b_step=0.5):
     if b_downbeats is None:
         b_downbeats = [1.2, 3.2, 5.2, 7.2, 9.2]
     fa = {"beats": [i * 0.5 for i in range(22)], "downbeats": [0, 2, 4, 6, 8, 10]}
+    start = b_downbeats[0] % b_step
+    count = int(np.ceil((10 - start) / b_step))
     fb = {
-        "beats": [i * b_step for i in range(int(10 / b_step))],
+        "beats": [start + i * b_step for i in range(count)],
         "downbeats": b_downbeats,
     }
     return a, b, fa, fb, sa, sb
@@ -119,6 +121,18 @@ class GridTest(unittest.TestCase):
 
     def test_forward_requires_phase_marker(self):
         a, b, fa, fb, sa, sb = live_fixture(with_phase=False)
+        self.assertIsNone(grid(a, b, fa, fb, sa, sb, RATE))
+
+    def test_r3_malformed_b_bars_missing_beat(self):
+        a, b, fa, fb, sa, sb = fixture()
+        fb["downbeats"] = [1, 3, 5]
+        fb["beats"] = [1, 1.5, 2, 2.5, 3, 3.5, 4, 5]
+        self.assertIsNone(grid(a, b, fa, fb, sa, sb, RATE))
+
+    def test_r3_malformed_b_bars_irregular_intervals(self):
+        a, b, fa, fb, sa, sb = fixture()
+        fb["downbeats"] = [1, 3, 5]
+        fb["beats"] = [1, 1.2, 1.4, 1.6, 3, 3.5, 4, 4.5, 5]
         self.assertIsNone(grid(a, b, fa, fb, sa, sb, RATE))
 
     def test_r3_missing_beats(self):

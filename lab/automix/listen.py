@@ -152,6 +152,18 @@ def svg_text(a, b, stems_a, stems_b, feat_a, feat_b, rate, a_start_s=0.0,
             label_index += 1
         out.append('<rect x="%d" y="%d" width="%d" height="%d" fill="none" '
                    'stroke="#333333"/>' % (LEFT, top, PLOT_W, PANEL_H))
+        out.append('<text data-rms-panel="%s" data-rms="title" x="%d" '
+                   'y="%d" font-size="11" text-anchor="end">RMS</text>'
+                   % (name, LEFT - 8, top - 10))
+        for rms_id, frac, value in (("max", 1.0, vmax),
+                                    ("half", 0.5, vmax / 2),
+                                    ("zero", 0.0, 0.0)):
+            y_plot = top + PANEL_H - frac * (PANEL_H - 4)
+            out.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" '
+                       'stroke="#333333"/>' % (LEFT - 6, y_plot, LEFT, y_plot))
+            out.append('<text data-rms-panel="%s" data-rms="%s" x="%d" '
+                       'y="%.1f" font-size="11" text-anchor="end">%.3f</text>'
+                       % (name, rms_id, LEFT - 8, y_plot + 4, value))
         for kind, key in (("beat", "beats"), ("downbeat", "downbeats")):
             for t in feat.get(key) or []:
                 t = float(t)
