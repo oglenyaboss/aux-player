@@ -557,9 +557,11 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
         s_exit = min(audio_a_len, int(round(t_exit * rate)))
 
     b_entry = 0
-    if recipe in ("airgap_drop", "hpf_svf_wash"):
+    if recipe == "hpf_svf_wash":
         b_entry = min(entry["s_drop"], int(MAX_B_INTRO_SKIP_S * rate))
         b_entry = min(b_entry, max(0, audio_b_len - 1))
+    elif recipe == "airgap_drop":
+        b_entry = min(int(round(feat_b["downbeats"][airgap["idx_b"]] * rate)), max(0, audio_b_len - 1))
 
     a_start = max(0, s_exit - int(round(beat_a * 2.0 * rate)))
     if recipe == "vinyl_brake_platter":
@@ -644,7 +646,7 @@ def render_airgap(A, B, sa, plan, rate, workdir, qa):
     a1 = plan["a_exit"]
     d = ag["idx_b"]
     t_b0 = B["downbeats"][d]
-    b0 = int(round(t_b0 * rate))
+    b0 = plan["b_entry"]
     beat = bar_beat_seconds(ag, B, rate)
     ov_len = int(round(ag["nb"] * ag["bar_s"] * rate))
     ov_len = min(ov_len, len(B["audio"][0]) - b0)
@@ -979,9 +981,16 @@ def render(A, B, sa, plan, rate, workdir, qa):
         qa["fail"] = "empty source interval"
         qa["fail_code"] = "infeasible"
         return None
-    entry_n = min(int(round(0.02 * rate)), n, a_end - a_start)
-    b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
     edge_n = int(round(0.02 * rate))
+    entry_n = min(edge_n, n, a_end - a_start)
+    if recipe in ("acapella_smooth_bed", "airgap_drop"):
+        blend_n = entry_n
+        for i in range(blend_n):
+            p = i / max(1, blend_n - 1)
+            w = p * p * (3.0 - 2.0 * p)
+            for c in range(2):
+                bridge[c][i] = A["audio"][c][a_start + i] * (1.0 - w) + bridge[c][i] * w
+    b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
     a_post_hot, b_post_hot = boundary_hot(A["audio"], a_start, B["audio"], b_resume, rate)
     if peak_st(A["audio"], a_start, a_start + entry_n) > CEILING or a_post_hot:
         new_start = find_safe_run(A["audio"], max(sa, a_start - rate), a_start, edge_n, latest=True)

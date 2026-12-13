@@ -485,7 +485,7 @@ func TestVinylEntryFirstSampleMatchesDry(t *testing.T) {
 	if local < 0 || local >= len(dry[0]) || len(bridge[0]) == 0 {
 		t.Fatalf("vinyl geometry: local start=%d bridge frames=%d", local, len(bridge[0]))
 	}
-	for c := 0; c < 2; c++ {
+	for c := range 2 {
 		if dry[c][local] == 0 {
 			t.Fatalf("channel %d dry entry sample is zero", c)
 		}
@@ -511,7 +511,7 @@ func patchChannelBurst(t *testing.T, raw []byte, start, end, channel int, amp fl
 
 func stereoPeakRange(ch [2][]float64, start, end int) float64 {
 	peak := 0.0
-	for c := 0; c < 2; c++ {
+	for c := range 2 {
 		for i := max(0, start); i < min(end, len(ch[c])); i++ {
 			peak = math.Max(peak, math.Abs(ch[c][i]))
 		}
@@ -613,7 +613,7 @@ func TestAutoMixSpliceBoundariesRecoverHotEdges(t *testing.T) {
 			if peak := stereoPeakRange(bWav, newBResume-int(0.02*float64(rate)), newBResume+int(0.01*float64(rate))); peak > peakCeiling+peakQuantizationEps {
 				t.Fatalf("B at new resume peak %.4f above ceiling", peak)
 			}
-			for c := 0; c < 2; c++ {
+			for c := range 2 {
 				if diff := math.Abs(bridge[c][0] - aWav[c][newALocal]); diff > peakQuantizationEps {
 					t.Fatalf("channel %d first sample bridge=%.6f dry A=%.6f diff=%.6f want <= %.6f", c, bridge[c][0], aWav[c][newALocal], diff, peakQuantizationEps)
 				}
@@ -632,6 +632,105 @@ func TestAutoMixSpliceBoundariesRecoverHotEdges(t *testing.T) {
 			t.Logf("%s: deltaA=%d deltaB=%d frames=%d->%d peak=%.4f ramp=%d attack=%d", tc.name, deltaA, deltaB, baseline.BridgeFrames, res.BridgeFrames, res.DecodedPeak, res.QA.ReturnRampFrames, res.QA.BAttackBridgeSample)
 		})
 	}
+}
+
+func TestAutoMixReviewAcapellaSeamAndAirgapEntry(t *testing.T) {
+	rate := 44100
+	t.Run("acapella internal seam after recovered prefix", func(t *testing.T) {
+		frames := 16 * rate
+		startA := int64(100 * rate)
+		down := grid(16, 2)
+		newReq := func() Req {
+			req, _, _ := fixtureReq(t, rate, frames, frames, startA, levelsFor("acapella"), levelsFor("acapella"), 120, 120, 0, down, down, nil)
+			req.A.WAV = makeWAVRegions(t, rate, frames, 0, []wavRegion{{0, frames, 0.6}})
+			return req
+		}
+		baseline := runFixture(t, newReq())
+		if baseline.Recipe != "acapella_smooth_bed" {
+			t.Fatalf("baseline recipe=%s want acapella_smooth_bed", baseline.Recipe)
+		}
+		baseLocal := int(baseline.AStartSample - startA)
+		req := newReq()
+		req.A.WAV = patchChannelBurst(t, req.A.WAV, baseLocal+100, baseLocal+140, 0, 0.95)
+		req.A.WAV = patchChannelBurst(t, req.A.WAV, baseLocal+100, baseLocal+140, 1, 0.95)
+		res := runFixture(t, req)
+		if res.Recipe != "acapella_smooth_bed" {
+			t.Fatalf("recipe=%s want acapella_smooth_bed", res.Recipe)
+		}
+		if res.AEndSample != baseline.AEndSample || res.BResumeSample != baseline.BResumeSample || res.BEntrySample != baseline.BEntrySample {
+			t.Fatalf("geometry moved: A end %d->%d B entry %d->%d B resume %d->%d", baseline.AEndSample, res.AEndSample, baseline.BEntrySample, res.BEntrySample, baseline.BResumeSample, res.BResumeSample)
+		}
+		delta := int(baseline.AStartSample - res.AStartSample)
+		if want := int(0.02 * float64(rate)); delta != want {
+			t.Fatalf("A advance=%d want %d (20ms recovered prefix)", delta, want)
+		}
+		bridge, _ := readWAVStereo(t, res.BridgePath)
+		dry, _ := readWAVStereoBytes(t, req.A.WAV, rate)
+		if delta >= len(bridge[0]) || baseLocal >= len(dry[0]) {
+			t.Fatalf("seam out of range: delta=%d bridge=%d baseLocal=%d dry=%d", delta, len(bridge[0]), baseLocal, len(dry[0]))
+		}
+		scale := 1.0
+		if res.QA.HeadroomLimited {
+			if res.QA.RawRenderPeak <= peakCeiling {
+				t.Fatalf("headroom limited but raw peak %.6f <= ceiling %.6f", res.QA.RawRenderPeak, peakCeiling)
+			}
+			scale = peakCeiling / res.QA.RawRenderPeak
+		}
+		for c := range 2 {
+			drySeam := dry[c][baseLocal]
+			if math.Abs(drySeam) < 0.5 {
+				t.Fatalf("channel %d dry seam sample %.6f want nonzero", c, drySeam)
+			}
+			want := drySeam * scale
+			if diff := math.Abs(bridge[c][delta] - want); diff > 2*peakQuantizationEps {
+				t.Fatalf("channel %d internal seam bridge=%.6f want dry=%.6f scaled=%.6f diff=%.6f rawPeak=%.4f limited=%v", c, bridge[c][delta], drySeam, want, diff, res.QA.RawRenderPeak, res.QA.HeadroomLimited)
+			}
+		}
+		if res.DecodedPeak > peakCeiling+peakQuantizationEps {
+			t.Fatalf("decoded peak %.4f above ceiling", res.DecodedPeak)
+		}
+	})
+	t.Run("airgap publishes first consumed B frame", func(t *testing.T) {
+		frames := 16 * rate
+		startA := int64(100 * rate)
+		down := grid(16, 240.0/125.0)
+		newReq := func() Req {
+			req, _, _ := fixtureReq(t, rate, frames, frames, startA, levelsFor("airgap"), levelsFor("airgap"), 125, 125, 4, down, down, nil)
+			return req
+		}
+		baseline := runFixture(t, newReq())
+		if baseline.Recipe != "airgap_drop" {
+			t.Fatalf("baseline recipe=%s candidates=%v", baseline.Recipe, baseline.Plan.Candidates)
+		}
+		baseLocal := int(baseline.AStartSample - startA)
+		req := newReq()
+		req.A.WAV = patchChannelBurst(t, req.A.WAV, baseLocal+100, baseLocal+140, 0, 0.95)
+		req.A.WAV = patchChannelBurst(t, req.A.WAV, baseLocal+100, baseLocal+140, 1, 0.95)
+		res := runFixture(t, req)
+		if res.Recipe != "airgap_drop" {
+			t.Fatalf("recipe=%s candidates=%v", res.Recipe, res.Plan.Candidates)
+		}
+		delta := int(baseline.AStartSample - res.AStartSample)
+		if want := int(0.02 * float64(rate)); delta != want {
+			t.Fatalf("A advance=%d want %d (20ms recovered prefix)", delta, want)
+		}
+		const wantResume = 338688
+		if res.BEntrySample != 0 {
+			t.Fatalf("B entry=%d want first consumed B frame 0", res.BEntrySample)
+		}
+		if res.BResumeSample != wantResume {
+			t.Fatalf("B resume=%d want %d", res.BResumeSample, wantResume)
+		}
+		if res.AEndSample != baseline.AEndSample {
+			t.Fatalf("A end %d->%d want unchanged", baseline.AEndSample, res.AEndSample)
+		}
+		if res.BridgeFrames != wantResume+delta {
+			t.Fatalf("bridge frames=%d want B span %d + A delta %d", res.BridgeFrames, wantResume, delta)
+		}
+		if got := res.BResumeSample - res.BEntrySample; got != wantResume {
+			t.Fatalf("B span=%d want %d (no B padding, attack tease retained)", got, wantResume)
+		}
+	})
 }
 
 func fmtFloat(v float64) string {
