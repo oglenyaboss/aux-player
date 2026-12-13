@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 import wave
 
 VERSION = 1
@@ -23,6 +22,12 @@ MAX_JSON_BYTES = 262144
 CEILING = 0.84
 RATES = (44100, 48000)
 STEMS = ("drums", "bass", "other", "vocals")
+
+
+class RenderRefusal(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
 
 
 def clamp(v, lo, hi):
@@ -239,8 +244,8 @@ def progressive_lpf(seg, rate, n_out):
         a = math.exp(-2.0 * math.pi * min(fc, rate * 0.45) / rate)
         out = stereo_zeros(len(seg[0]))
         for c in range(2):
-            s = 0.0
             src = seg[c]
+            s = src[0] if len(src) else 0.0
             dst = out[c]
             for i, v in enumerate(src):
                 s = (1.0 - a) * v + a * s
@@ -552,9 +557,11 @@ def plan(feat_a, feat_b, history, rate, qa, audio_a=None):
         s_exit = min(audio_a_len, int(round(t_exit * rate)))
 
     b_entry = 0
-    if recipe in ("airgap_drop", "hpf_svf_wash"):
+    if recipe == "hpf_svf_wash":
         b_entry = min(entry["s_drop"], int(MAX_B_INTRO_SKIP_S * rate))
         b_entry = min(b_entry, max(0, audio_b_len - 1))
+    elif recipe == "airgap_drop":
+        b_entry = min(int(round(feat_b["downbeats"][airgap["idx_b"]] * rate)), max(0, audio_b_len - 1))
 
     a_start = max(0, s_exit - int(round(beat_a * 2.0 * rate)))
     if recipe == "vinyl_brake_platter":
@@ -610,13 +617,36 @@ def ramp_to_unmodified_b(x, unmodified, rate):
     return n
 
 
+def find_safe_run(audio, lo, hi, width, latest=False):
+    lo = max(0, int(lo))
+    hi = min(len(audio[0]), int(hi))
+    if width <= 0 or hi - lo < width:
+        return None
+    c0, c1 = audio[0], audio[1]
+    run = 0
+    for i in range(hi - 1, lo - 1, -1) if latest else range(lo, hi):
+        if abs(c0[i]) > CEILING or abs(c1[i]) > CEILING:
+            run = 0
+        else:
+            run += 1
+            if run == width:
+                return i if latest else i + 1 - width
+    return None
+
+
+def boundary_hot(audio_a, a_start, audio_b, b_resume, rate):
+    post_n = int(0.01 * rate)
+    return (peak_st(audio_a, a_start, a_start + post_n) > CEILING,
+            peak_st(audio_b, b_resume, b_resume + post_n) > CEILING)
+
+
 def render_airgap(A, B, sa, plan, rate, workdir, qa):
     ag = plan["airgap"]
     a0 = plan["a_start"]
     a1 = plan["a_exit"]
     d = ag["idx_b"]
     t_b0 = B["downbeats"][d]
-    b0 = int(round(t_b0 * rate))
+    b0 = plan["b_entry"]
     beat = bar_beat_seconds(ag, B, rate)
     ov_len = int(round(ag["nb"] * ag["bar_s"] * rate))
     ov_len = min(ov_len, len(B["audio"][0]) - b0)
@@ -949,15 +979,49 @@ def render(A, B, sa, plan, rate, workdir, qa):
     b_resume = min(b_resume, len(B["audio"][0]))
     if n <= 0 or a_end <= a_start or b_resume <= 0:
         qa["fail"] = "empty source interval"
+        qa["fail_code"] = "infeasible"
         return None
-    entry_n = min(int(round(0.02 * rate)), n, a_end - a_start)
+    edge_n = int(round(0.02 * rate))
+    entry_n = min(edge_n, n, a_end - a_start)
+    if recipe in ("acapella_smooth_bed", "airgap_drop"):
+        blend_n = entry_n
+        for i in range(blend_n):
+            p = i / max(1, blend_n - 1)
+            w = p * p * (3.0 - 2.0 * p)
+            for c in range(2):
+                bridge[c][i] = A["audio"][c][a_start + i] * (1.0 - w) + bridge[c][i] * w
     b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
-    if b_tail_n <= 0 or peak_st(slice_st(A["audio"], a_start, a_start + entry_n)) > CEILING:
-        qa["fail"] = "unprocessed A entry exceeds ceiling"
-        return None
-    if peak_st(slice_st(B["audio"], b_resume - b_tail_n, b_resume)) > CEILING:
-        qa["fail"] = "unprocessed boundary exceeds ceiling"
-        return None
+    a_post_hot, b_post_hot = boundary_hot(A["audio"], a_start, B["audio"], b_resume, rate)
+    if peak_st(A["audio"], a_start, a_start + entry_n) > CEILING or a_post_hot:
+        new_start = find_safe_run(A["audio"], max(sa, a_start - rate), a_start, edge_n, latest=True)
+        if new_start is None:
+            qa["fail"] = "unprocessed A entry exceeds ceiling"
+            qa["fail_code"] = "peak_a"
+            return None
+        delta = a_start - new_start
+        prefix = slice_st(A["audio"], new_start, a_start)
+        bridge = [prefix[c] + bridge[c] for c in range(2)]
+        n += delta
+        if "b_attack_bridge_sample" in qa:
+            qa["b_attack_bridge_sample"] += delta
+        a_start = new_start
+    if peak_st(B["audio"], b_resume - b_tail_n, b_resume) > CEILING or b_post_hot:
+        post_n = int(0.01 * rate)
+        run_start = find_safe_run(B["audio"], b_resume,
+                                  b_resume + rate + post_n,
+                                  edge_n + post_n)
+        if run_start is None:
+            qa["fail"] = "unprocessed boundary exceeds ceiling"
+            qa["fail_code"] = "peak_b"
+            return None
+        new_resume = run_start + edge_n
+        ramp_to_unmodified_b(bridge, slice_st(B["audio"], b_resume - b_tail_n, b_resume), rate)
+        suffix = slice_st(B["audio"], b_resume, new_resume)
+        bridge = [bridge[c] + suffix[c] for c in range(2)]
+        n += new_resume - b_resume
+        b_resume = new_resume
+        b_tail_n = edge_n
+    entry_n = min(edge_n, n, a_end - a_start)
     raw_peak = peak_st(bridge)
     bridge, limited, _ = stereo_limit_preserve_entry(bridge, entry_n)
     qa["raw_render_peak"] = raw_peak
@@ -967,6 +1031,7 @@ def render(A, B, sa, plan, rate, workdir, qa):
     final_peak = peak_st(bridge)
     if final_peak > CEILING + 1e-9:
         qa["fail"] = "raw %.4f peak %.4f after headroom" % (raw_peak, final_peak)
+        qa["fail_code"] = "peak_limited"
         return None
     return {"bridge": bridge, "a_start": clamp(a_start, sa, a_end),
             "a_end": a_end, "b_resume": b_resume, "gain_b": gb, "frames": n}
@@ -1122,7 +1187,8 @@ def analyze_heavy(path, rate, side, req, workdir, models, timings):
             "duration_s": duration, "bpm": bpm, "beats": beats[:MAX_BEATS],
             "downbeats": downbeats[:MAX_BEATS], "energy_db": rms_db(dry),
             "onsets_10ms": bounded_onsets(dry, rate), "intro_end": intro}
-    feat["levels"] = feature_levels(dry, stems, rate, drop_t, duration)
+    if side == "head":
+        feat["levels"] = feature_levels(dry, stems, rate, drop_t, duration)
     return feat, stems, {"residual_max_error": residual_err, "residual_before_max": residual_before, "rhythmic_drop_s": drop_t}
 
 
@@ -1170,13 +1236,6 @@ def compact_feature(feat):
     return {k: feat[k] for k in keys if k in feat}
 
 
-def boundary_ok(audio_a, a_start, audio_b, b_resume, rate):
-    e = min(int(0.01 * rate), len(audio_a[0]) - a_start, len(audio_b[0]) - b_resume)
-    if e <= 0:
-        return True
-    return peak_st(slice_st(audio_a, a_start, a_start + e)) <= CEILING and peak_st(slice_st(audio_b, b_resume, b_resume + e)) <= CEILING
-
-
 def run_bridge(req):
     rate = int(req["sample_rate"])
     workdir = req["workdir"]
@@ -1212,25 +1271,21 @@ def run_bridge(req):
               "rhythmic_drop_s": qa_b["rhythmic_drop_s"]}
     A = {"audio": a, "stems": stems_a, "beats": fa["beats"], "downbeats": fa["downbeats"], "duration": len(a[0]) / rate}
     B = {"audio": b, "stems": stems_b, "beats": fb["beats"], "downbeats": fb["downbeats"], "duration": len(b[0]) / rate}
-    pl = plan(fa, fb, req.get("history") or [], rate, qa, a)
     if not injected:
-        for _ in range(2):
-            t_exit = pl["a_exit"] / rate
-            fa["levels"] = feature_levels(a, stems_a, rate, 0.0, t_exit)
-            fa["planned_exit"] = {"t": t_exit, "idx": pl["a_exit_idx"]}
-            refined = plan(fa, fb, req.get("history") or [], rate, qa, a)
-            if refined["a_exit"] == pl["a_exit"] and refined["recipe"] == pl["recipe"]:
-                pl = refined
-                break
-            pl = refined
-    fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
+        t_exit, idx_exit, _ = auto_pick_exit(fa, a, rate)
+        fa["levels"] = feature_levels(a, stems_a, rate, 0.0, t_exit)
+        fa["planned_exit"] = {"t": t_exit, "idx": -1 if idx_exit is None else idx_exit}
+    pl = plan(fa, fb, req.get("history") or [], rate, qa, a)
+    if injected:
+        fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
     out = render(A, B, 0, pl, rate, workdir, qa)
     if out is None:
-        raise ValueError("no feasible transition: %s" % qa.get("fail", "render returned no bridge"))
+        raise RenderRefusal("no feasible transition: %s" % qa.get("fail", "render returned no bridge"), qa.get("fail_code", "infeasible"))
     bridge = out["bridge"]
     b_resume = out["b_resume"]
-    if not boundary_ok(a, out["a_start"], b, b_resume, rate):
-        raise ValueError("unprocessed boundary exceeds ceiling")
+    a_post_hot, b_post_hot = boundary_hot(a, out["a_start"], b, b_resume, rate)
+    if a_post_hot or b_post_hot:
+        raise RenderRefusal("unprocessed boundary exceeds ceiling", "peak_b" if b_post_hot else "peak_a")
     out_wav = req["bridge_wav"]
     write_wav(out_wav, bridge, rate)
     decoded_wav, _ = read_wav(out_wav)
@@ -1273,5 +1328,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        detail = "%s: %s\n%s" % (type(exc).__name__, exc, traceback.format_exc(limit=6))
-        sys.stdout.write(json.dumps({"ok": False, "error": detail}, separators=(",", ":")) + "\n")
+        code = getattr(exc, "code", "worker_error")
+        if code not in ("peak_a", "peak_b", "peak_limited", "infeasible", "worker_error"):
+            code = "worker_error"
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        sys.stdout.write(json.dumps({"ok": False, "error": detail, "error_code": code}, separators=(",", ":")) + "\n")

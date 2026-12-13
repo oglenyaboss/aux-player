@@ -30,6 +30,36 @@ const (
 	maxGainB            = 1.5848931924611136
 )
 
+var (
+	ErrPeakA       = errors.New("peak_a")
+	ErrPeakB       = errors.New("peak_b")
+	ErrPeakLimited = errors.New("peak_limited")
+	ErrInfeasible  = errors.New("infeasible")
+	ErrWorkerError = errors.New("worker_error")
+)
+
+var renderFailureErrors = []error{ErrPeakA, ErrPeakB, ErrPeakLimited, ErrInfeasible, ErrWorkerError}
+
+func RenderFailureCode(err error) (string, bool) {
+	for _, sentinel := range renderFailureErrors {
+		if errors.Is(err, sentinel) {
+			return sentinel.Error(), true
+		}
+	}
+	return "", false
+}
+
+func workerRenderError(resp workerResponse) error {
+	sentinel := ErrWorkerError
+	for _, candidate := range renderFailureErrors {
+		if resp.ErrorCode == candidate.Error() {
+			sentinel = candidate
+			break
+		}
+	}
+	return fmt.Errorf("automix: render failed: %s: %w", resp.Error, sentinel)
+}
+
 // Availability describes whether the offline worker can be launched.
 type Availability struct {
 	Available bool
@@ -229,6 +259,7 @@ type workerPlan struct {
 type workerResponse struct {
 	OK           bool               `json:"ok"`
 	Error        string             `json:"error"`
+	ErrorCode    string             `json:"error_code"`
 	SampleRate   int                `json:"sample_rate"`
 	BridgeFrames int                `json:"bridge_frames"`
 	ALocalStart  int64              `json:"a_local_start"`
@@ -396,7 +427,7 @@ func PlanAndRender(ctx context.Context, req Req) (TransitionResult, error) {
 		return TransitionResult{}, err
 	}
 	if !resp.OK {
-		return TransitionResult{}, fmt.Errorf("automix: render failed: %s", resp.Error)
+		return TransitionResult{}, workerRenderError(resp)
 	}
 	peak, err := validateRenderResponse(resp, req, rate, framesA, framesB, bridgePath)
 	if err != nil {
