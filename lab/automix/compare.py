@@ -1,27 +1,46 @@
 #!/usr/bin/env python3
 import argparse
+import collections
 import os
 import subprocess
 import sys
 import tempfile
+import wave
 
 sys.dont_write_bytecode = True
 
 SR = 44100
 WINDOW_S = 28.0
 PAD_FRAMES = 4 * SR
+FRAME_BYTES = 4
 
 
 def decode(src, dst, tail):
-    cmd = ["ffmpeg", "-nostdin", "-protocol_whitelist", "file"]
-    if tail:
-        cmd += ["-sseof", "-%.0f" % WINDOW_S]
-    cmd += ["-i", src]
+    limit_bytes = int(WINDOW_S * SR) * FRAME_BYTES
+    cmd = ["ffmpeg", "-nostdin", "-protocol_whitelist", "file", "-i", os.path.abspath(src)]
     if not tail:
         cmd += ["-t", "%.3f" % WINDOW_S]
-    cmd += ["-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", "-y", dst]
-    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode != 0:
+    cmd += ["-ar", str(SR), "-ac", "2", "-f", "s16le", "pipe:1"]
+    chunks = collections.deque(maxlen=limit_bytes // 65536 + 2)
+    with subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL) as proc:
+        for chunk in iter(lambda: proc.stdout.read(65536), b""):
+            chunks.append(chunk)
+        returncode = proc.wait()
+    if returncode != 0:
+        raise ValueError("cannot decode input")
+    data = b"".join(chunks)
+    if not data or len(data) % FRAME_BYTES:
+        raise ValueError("cannot decode input")
+    data = data[-limit_bytes:] if tail else data[:limit_bytes]
+    try:
+        with wave.open(os.path.abspath(dst), "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(SR)
+            out.writeframes(data)
+    except OSError:
         raise ValueError("cannot decode input")
 
 

@@ -29,10 +29,13 @@ excerpt duration, and the excerpt peak.
 
 Each input must be an existing local file; it is passed to `ffmpeg` as
 an absolute path with `-nostdin` and `-protocol_whitelist file`, and
-decoded once to 44.1 kHz stereo in a private temporary directory: the
-last up-to-28 s tail of the first file (`-sseof -28`) and the first
-up-to-28 s head of the second. The worker runs in full mode on those
-files; a thin wrapper captures its `analyze_heavy` features and stems,
+decoded sequentially to raw 44.1 kHz stereo s16le on stdout: only the
+trailing up-to-28 s of the first file (the last 1234800 frames, kept
+in a bounded in-memory buffer whatever the container duration says)
+and the first up-to-28 s head of the second (`-t 28`, likewise capped)
+are retained and written as WAV into a private temporary directory.
+The worker runs in full mode on those files; a thin wrapper captures
+its `analyze_heavy` features and stems,
 and the same samples are adapted to
 `reference.choose_and_render_transition`.
 
