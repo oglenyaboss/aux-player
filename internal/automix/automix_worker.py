@@ -239,8 +239,8 @@ def progressive_lpf(seg, rate, n_out):
         a = math.exp(-2.0 * math.pi * min(fc, rate * 0.45) / rate)
         out = stereo_zeros(len(seg[0]))
         for c in range(2):
-            s = 0.0
             src = seg[c]
+            s = src[0] if len(src) else 0.0
             dst = out[c]
             for i, v in enumerate(src):
                 s = (1.0 - a) * v + a * s
@@ -1122,7 +1122,8 @@ def analyze_heavy(path, rate, side, req, workdir, models, timings):
             "duration_s": duration, "bpm": bpm, "beats": beats[:MAX_BEATS],
             "downbeats": downbeats[:MAX_BEATS], "energy_db": rms_db(dry),
             "onsets_10ms": bounded_onsets(dry, rate), "intro_end": intro}
-    feat["levels"] = feature_levels(dry, stems, rate, drop_t, duration)
+    if side == "head":
+        feat["levels"] = feature_levels(dry, stems, rate, drop_t, duration)
     return feat, stems, {"residual_max_error": residual_err, "residual_before_max": residual_before, "rhythmic_drop_s": drop_t}
 
 
@@ -1212,18 +1213,13 @@ def run_bridge(req):
               "rhythmic_drop_s": qa_b["rhythmic_drop_s"]}
     A = {"audio": a, "stems": stems_a, "beats": fa["beats"], "downbeats": fa["downbeats"], "duration": len(a[0]) / rate}
     B = {"audio": b, "stems": stems_b, "beats": fb["beats"], "downbeats": fb["downbeats"], "duration": len(b[0]) / rate}
-    pl = plan(fa, fb, req.get("history") or [], rate, qa, a)
     if not injected:
-        for _ in range(2):
-            t_exit = pl["a_exit"] / rate
-            fa["levels"] = feature_levels(a, stems_a, rate, 0.0, t_exit)
-            fa["planned_exit"] = {"t": t_exit, "idx": pl["a_exit_idx"]}
-            refined = plan(fa, fb, req.get("history") or [], rate, qa, a)
-            if refined["a_exit"] == pl["a_exit"] and refined["recipe"] == pl["recipe"]:
-                pl = refined
-                break
-            pl = refined
-    fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
+        t_exit, idx_exit, _ = auto_pick_exit(fa, a, rate)
+        fa["levels"] = feature_levels(a, stems_a, rate, 0.0, t_exit)
+        fa["planned_exit"] = {"t": t_exit, "idx": -1 if idx_exit is None else idx_exit}
+    pl = plan(fa, fb, req.get("history") or [], rate, qa, a)
+    if injected:
+        fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
     out = render(A, B, 0, pl, rate, workdir, qa)
     if out is None:
         raise ValueError("no feasible transition: %s" % qa.get("fail", "render returned no bridge"))

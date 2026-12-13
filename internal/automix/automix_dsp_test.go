@@ -419,6 +419,82 @@ func TestSparseAndCachedExitBounds(t *testing.T) {
 	})
 }
 
+func TestAutoMixCueProductionQuietOutro(t *testing.T) {
+	py, err := interpreter()
+	if err != nil {
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	if _, err := extractWorker(dir); err != nil {
+		t.Fatal(err)
+	}
+	script := `import sys, array
+sys.path.insert(0, sys.argv[1])
+import automix_worker as w
+sr, n = 44100, 28 * 44100
+S = lambda m: [m, m]
+rep = lambda v, k: array.array('d', [v]) * k
+zero = rep(0.0, n)
+other = rep(0.02, n)
+audio = {'A': S(rep(0.42, 22 * sr) + rep(0.02, 6 * sr)), 'B': S(rep(0.42, n)), 'bridge': None}
+stems = {'A': {'drums': S(rep(0.4, 22 * sr) + zero[22 * sr:]), 'bass': S(zero), 'other': S(other), 'vocals': S(zero)},
+         'B': {'drums': S(rep(0.4, n)), 'bass': S(zero), 'other': S(other), 'vocals': S(zero)}}
+def analyze(path, rate, side, req, workdir, models, timings):
+    dry, st = audio[path], stems[path]
+    f = {'frames': n, 'beats': [i * 0.5 for i in range(56)], 'downbeats': [i * 2.0 for i in range(14)], 'bpm': 120.0, 'energy_db': w.rms_db(dry), 'intro_end': 0.0, 'levels': w.feature_levels(dry, st, sr, 0.0, 28.0)}
+    return f, st, {'residual_max_error': 0.0, 'residual_before_max': 0.0, 'rhythmic_drop_s': 0.0}
+w.load_models = lambda *a: None
+w.analyze_heavy = analyze
+w.read_wav = lambda p: (audio[p], sr)
+w.write_wav = lambda p, v, r: audio.update(bridge=v)
+q = {'mode': 'render', 'sample_rate': sr, 'workdir': '', 'a_wav': 'A', 'b_wav': 'B', 'bridge_wav': 'bridge', 'a': {'frames': n, 'start_sample': 0, 'total_samples': n}, 'b': {'frames': n, 'start_sample': 0, 'total_samples': n}, 'beat_checkpoint': '', 'demucs_checkpoint': '', 'history': []}
+r = w.run_bridge(q)
+assert r['recipe'] == 'echo_out_djm' and r['plan']['a_exit'] == 22 * sr and r['plan']['a_exit_idx'] == 11, r['plan']
+assert r['features']['a']['planned_exit'] == {'t': 22.0, 'idx': 11}, r['features']['a']
+fa = w.normalize_injected(r['features']['a'], q['a'], sr, 'tail')
+fb = w.normalize_injected(r['features']['b'], q['b'], sr, 'head')
+assert w.plan(fa, fb, [], sr, {}, None)['recipe'] == 'echo_out_djm'
+audio['A'] = S(zero)
+stems['A'] = {k: S(zero) for k in w.STEMS}
+r = w.run_bridge(q)
+assert r['recipe'] == 'clean_segue' and r['plan']['a_exit'] == 28 * sr, r['plan']
+assert r['features']['a']['planned_exit'] == {'t': 26.0, 'idx': 13}, r['features']['a']
+fa = w.normalize_injected(r['features']['a'], q['a'], sr, 'tail')
+fb = w.normalize_injected(r['features']['b'], q['b'], sr, 'head')
+assert w.plan(fa, fb, [], sr, {}, None)['recipe'] == 'clean_segue'
+`
+	cmd := exec.CommandContext(t.Context(), py, "-c", script, dir) //nolint:gosec // test-owned interpreter and script
+	cmd.Env = workerEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cue driver: %v: %s", err, out)
+	}
+}
+
+func TestVinylEntryFirstSampleMatchesDry(t *testing.T) {
+	rate := 44100
+	frames := 16 * rate
+	req, _, _ := fixtureReq(t, rate, frames, frames, 100*int64(rate), levelsFor("vinyl"), levelsFor("clean"), 120, 120, 0, grid(16, 2), grid(16, 2), nil)
+	req.A.WAV = makeConstantWAV(t, rate, frames, 0.5)
+	res := runFixture(t, req)
+	if res.Recipe != "vinyl_brake_platter" {
+		t.Fatalf("recipe=%s want vinyl_brake_platter", res.Recipe)
+	}
+	bridge, _ := readWAVStereo(t, res.BridgePath)
+	dry, _ := readWAVStereoBytes(t, req.A.WAV, rate)
+	local := int(res.AStartSample - req.A.StartSample)
+	if local < 0 || local >= len(dry[0]) || len(bridge[0]) == 0 {
+		t.Fatalf("vinyl geometry: local start=%d bridge frames=%d", local, len(bridge[0]))
+	}
+	for c := 0; c < 2; c++ {
+		if dry[c][local] == 0 {
+			t.Fatalf("channel %d dry entry sample is zero", c)
+		}
+		if diff := math.Abs(bridge[c][0] - dry[c][local]); diff > 1.0/32768 {
+			t.Fatalf("channel %d vinyl first sample bridge=%.6f dry=%.6f diff=%.6f want <= %.6f", c, bridge[c][0], dry[c][local], diff, 1.0/32768)
+		}
+	}
+}
+
 func fmtFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }
