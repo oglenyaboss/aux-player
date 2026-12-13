@@ -1,4 +1,38 @@
-# AutoMix A/B listening comparison
+# AutoMix listening lab
+
+## Listen to a real queue boundary (Linux)
+
+From the repository root, use a signed-in AUX installation with its existing
+CDM, `mpv`, `ffmpeg`, `rubberband` and the [worker environment](../../internal/automix/README.md).
+Pass two different Apple Music **song IDs** (the `i` parameter of an album
+link), not album IDs or preview URLs. For example, Baby Pluto → Gimme the Loot:
+
+```sh
+go run ./lab/automix 1501843466 1446761394
+```
+
+The command prepares the same playable windows as the Linux player: the last
+28 seconds of A and the first 28 seconds of B, or less for short tracks.
+It requires matching native rates of 44.1 or 48 kHz. After analysis, it plays
+these windows through `mpv` in order with one shared gain and no preview fallback:
+
+1. **Original** — all of A's tail followed immediately by B from sample zero.
+2. **Player** — the current worker with empty recipe history, including its
+   actual bridge and B continuation. A refused bridge is labeled and plays
+   gapless. This tests the DSP, not the live queue's scheduling deadline.
+3. **Grid** — experimental. Use nearby regular 4/4 bars and vocal energy as
+   phrase clues, align a B downbeat with an A exit, and overlap the drums
+   and accompaniment while switching vocals and bass. B starts at sample
+   zero, not at the downbeat. No stretching. If the grid is unreliable or
+   the tempos are incompatible, the command reports that instead of forcing a blend.
+
+The printed SVG path shows drum, vocal and bass levels, beats, downbeats and
+cues in **source seconds**. B entry is the first source sample used; resume
+is where playback continues after the bridge. Only the chart is retained.
+Audio stays in memory or a private `/dev/shm` workspace removed on return,
+error or interruption. Use Ctrl-C to stop.
+
+## Offline comparison with local files
 
 Offline tool for two explicit local audio files: the reference DSP
 (`docs/research/automix_reference.py`) and the player worker
