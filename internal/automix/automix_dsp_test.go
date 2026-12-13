@@ -495,6 +495,145 @@ func TestVinylEntryFirstSampleMatchesDry(t *testing.T) {
 	}
 }
 
+func patchChannelBurst(t *testing.T, raw []byte, start, end, channel int, amp float64) []byte {
+	t.Helper()
+	_, frames, err := parseWAV(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := append([]byte(nil), raw...)
+	value := int16(math.Round(math.Min(1, math.Max(-1, amp)) * 32767))
+	for i := max(0, start); i < min(frames, end); i++ {
+		binary.LittleEndian.PutUint16(out[44+i*4+channel*2:46+i*4+channel*2], le16(value))
+	}
+	return out
+}
+
+func stereoPeakRange(ch [2][]float64, start, end int) float64 {
+	peak := 0.0
+	for c := 0; c < 2; c++ {
+		for i := max(0, start); i < min(end, len(ch[c])); i++ {
+			peak = math.Max(peak, math.Abs(ch[c][i]))
+		}
+	}
+	return peak
+}
+
+func TestAutoMixSpliceBoundariesRecoverHotEdges(t *testing.T) {
+	rate := 44100
+	frames := 16 * rate
+	startA := int64(100 * rate)
+	down := grid(16, 2)
+	newReq := func() Req {
+		req, _, _ := fixtureReq(t, rate, frames, frames, startA, levelsFor("echo"), levelsFor("echo"), 120, 120, 0, down, down, nil)
+		return req
+	}
+	baseline := runFixture(t, newReq())
+	if baseline.Recipe != "echo_out_djm" {
+		t.Fatalf("baseline recipe=%s want echo_out_djm", baseline.Recipe)
+	}
+	baseALocal := int(baseline.AStartSample - startA)
+	baseBResume := int(baseline.BResumeSample)
+	if baseALocal < rate || baseBResume < int(0.3*float64(rate)) || baseBResume >= frames-int(0.3*float64(rate)) {
+		t.Fatalf("baseline geometry A local=%d B resume=%d frames=%d", baseALocal, baseBResume, frames)
+	}
+	cases := []struct {
+		name         string
+		patch        func(req *Req)
+		wantAAdvance bool
+		wantBAdvance bool
+	}{
+		{
+			name: "hot A entry and B tail",
+			patch: func(req *Req) {
+				req.A.WAV = patchChannelBurst(t, req.A.WAV, baseALocal+100, baseALocal+140, 0, 0.95)
+				req.B.WAV = patchChannelBurst(t, req.B.WAV, baseBResume-5000, baseBResume-4960, 0, 0.95)
+			},
+			wantAAdvance: true, wantBAdvance: true,
+		},
+		{
+			name: "B peak after resume",
+			patch: func(req *Req) {
+				req.B.WAV = patchChannelBurst(t, req.B.WAV, baseBResume+int(0.005*float64(rate)), baseBResume+int(0.005*float64(rate))+40, 0, 0.95)
+			},
+			wantAAdvance: false, wantBAdvance: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newReq()
+			tc.patch(&req)
+			res := runFixture(t, req)
+			if res.Recipe != baseline.Recipe {
+				t.Fatalf("recipe=%s want %s", res.Recipe, baseline.Recipe)
+			}
+			if res.AEndSample != baseline.AEndSample || res.BEntrySample != baseline.BEntrySample {
+				t.Fatalf("effect geometry moved: A end %d->%d B entry %d->%d", baseline.AEndSample, res.AEndSample, baseline.BEntrySample, res.BEntrySample)
+			}
+			deltaA := int(baseline.AStartSample - res.AStartSample)
+			deltaB := int(res.BResumeSample - baseline.BResumeSample)
+			if tc.wantAAdvance && (deltaA < int(0.02*float64(rate)) || deltaA > rate) {
+				t.Fatalf("A advance=%d want 20ms..1s earlier", deltaA)
+			}
+			if !tc.wantAAdvance && deltaA != 0 {
+				t.Fatalf("A advance=%d want 0", deltaA)
+			}
+			if tc.wantBAdvance && (deltaB < int(0.02*float64(rate)) || deltaB > rate) {
+				t.Fatalf("B advance=%d want 20ms..1s later", deltaB)
+			}
+			if !tc.wantBAdvance && deltaB != 0 {
+				t.Fatalf("B advance=%d want 0", deltaB)
+			}
+			if want := baseline.BridgeFrames + deltaA + deltaB; res.BridgeFrames != want {
+				t.Fatalf("bridge frames=%d want baseline %d + deltas %d+%d = %d (skip or gap)", res.BridgeFrames, baseline.BridgeFrames, deltaA, deltaB, want)
+			}
+			if got := int(res.AEndSample - res.AStartSample); got != int(baseline.AEndSample-baseline.AStartSample)+deltaA {
+				t.Fatalf("A interval=%d not extended by exactly A delta %d", got, deltaA)
+			}
+			if got := int(res.BResumeSample - res.BEntrySample); got != int(baseline.BResumeSample-baseline.BEntrySample)+deltaB {
+				t.Fatalf("B span=%d not extended by exactly B delta %d", got, deltaB)
+			}
+			if res.QA.BAttackBridgeSample != baseline.QA.BAttackBridgeSample+deltaA {
+				t.Fatalf("B attack bridge sample=%d want baseline %d + A delta %d", res.QA.BAttackBridgeSample, baseline.QA.BAttackBridgeSample, deltaA)
+			}
+			if tc.wantBAdvance && res.QA.ReturnRampFrames != int(0.02*float64(rate)) {
+				t.Fatalf("return ramp frames=%d want only 20ms (%d) of safe B", res.QA.ReturnRampFrames, int(0.02*float64(rate)))
+			}
+			if res.DecodedPeak > peakCeiling+peakQuantizationEps {
+				t.Fatalf("decoded peak %.4f above ceiling", res.DecodedPeak)
+			}
+			bridge, _ := readWAVStereo(t, res.BridgePath)
+			aWav, _ := readWAVStereoBytes(t, req.A.WAV, rate)
+			bWav, _ := readWAVStereoBytes(t, req.B.WAV, rate)
+			newALocal := int(res.AStartSample - startA)
+			newBResume := int(res.BResumeSample)
+			if peak := stereoPeakRange(aWav, newALocal, newALocal+int(0.02*float64(rate))); peak > peakCeiling+peakQuantizationEps {
+				t.Fatalf("A entry at new start peak %.4f above ceiling", peak)
+			}
+			if peak := stereoPeakRange(bWav, newBResume-int(0.02*float64(rate)), newBResume+int(0.01*float64(rate))); peak > peakCeiling+peakQuantizationEps {
+				t.Fatalf("B at new resume peak %.4f above ceiling", peak)
+			}
+			for c := 0; c < 2; c++ {
+				if diff := math.Abs(bridge[c][0] - aWav[c][newALocal]); diff > peakQuantizationEps {
+					t.Fatalf("channel %d first sample bridge=%.6f dry A=%.6f diff=%.6f want <= %.6f", c, bridge[c][0], aWav[c][newALocal], diff, peakQuantizationEps)
+				}
+				last := len(bridge[c]) - 1
+				if diff := math.Abs(bridge[c][last] - bWav[c][newBResume-1]); diff > peakQuantizationEps {
+					t.Fatalf("channel %d last sample bridge=%.6f dry B=%.6f diff=%.6f want <= %.6f", c, bridge[c][last], bWav[c][newBResume-1], diff, peakQuantizationEps)
+				}
+			}
+			maxJump := 0.0
+			for i := len(bridge[0]) - res.QA.ReturnRampFrames; i < len(bridge[0])-1; i++ {
+				maxJump = math.Max(maxJump, math.Abs(bridge[0][i+1]-bridge[0][i]))
+			}
+			if res.QA.ReturnRampFrames > 0 && maxJump > 0.01 {
+				t.Fatalf("B return ramp max adjacent step=%.4f", maxJump)
+			}
+			t.Logf("%s: deltaA=%d deltaB=%d frames=%d->%d peak=%.4f ramp=%d attack=%d", tc.name, deltaA, deltaB, baseline.BridgeFrames, res.BridgeFrames, res.DecodedPeak, res.QA.ReturnRampFrames, res.QA.BAttackBridgeSample)
+		})
+	}
+}
+
 func fmtFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }

@@ -615,6 +615,29 @@ def ramp_to_unmodified_b(x, unmodified, rate):
     return n
 
 
+def find_safe_run(audio, lo, hi, width, latest=False):
+    lo = max(0, int(lo))
+    hi = min(len(audio[0]), int(hi))
+    if width <= 0 or hi - lo < width:
+        return None
+    c0, c1 = audio[0], audio[1]
+    run = 0
+    for i in range(hi - 1, lo - 1, -1) if latest else range(lo, hi):
+        if abs(c0[i]) > CEILING or abs(c1[i]) > CEILING:
+            run = 0
+        else:
+            run += 1
+            if run == width:
+                return i if latest else i + 1 - width
+    return None
+
+
+def boundary_hot(audio_a, a_start, audio_b, b_resume, rate):
+    post_n = int(0.01 * rate)
+    return (peak_st(audio_a, a_start, a_start + post_n) > CEILING,
+            peak_st(audio_b, b_resume, b_resume + post_n) > CEILING)
+
+
 def render_airgap(A, B, sa, plan, rate, workdir, qa):
     ag = plan["airgap"]
     a0 = plan["a_start"]
@@ -958,14 +981,38 @@ def render(A, B, sa, plan, rate, workdir, qa):
         return None
     entry_n = min(int(round(0.02 * rate)), n, a_end - a_start)
     b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
-    if b_tail_n <= 0 or peak_st(slice_st(A["audio"], a_start, a_start + entry_n)) > CEILING:
-        qa["fail"] = "unprocessed A entry exceeds ceiling"
-        qa["fail_code"] = "peak_a"
-        return None
-    if peak_st(slice_st(B["audio"], b_resume - b_tail_n, b_resume)) > CEILING:
-        qa["fail"] = "unprocessed boundary exceeds ceiling"
-        qa["fail_code"] = "peak_b"
-        return None
+    edge_n = int(round(0.02 * rate))
+    a_post_hot, b_post_hot = boundary_hot(A["audio"], a_start, B["audio"], b_resume, rate)
+    if peak_st(A["audio"], a_start, a_start + entry_n) > CEILING or a_post_hot:
+        new_start = find_safe_run(A["audio"], max(sa, a_start - rate), a_start, edge_n, latest=True)
+        if new_start is None:
+            qa["fail"] = "unprocessed A entry exceeds ceiling"
+            qa["fail_code"] = "peak_a"
+            return None
+        delta = a_start - new_start
+        prefix = slice_st(A["audio"], new_start, a_start)
+        bridge = [prefix[c] + bridge[c] for c in range(2)]
+        n += delta
+        if "b_attack_bridge_sample" in qa:
+            qa["b_attack_bridge_sample"] += delta
+        a_start = new_start
+    if peak_st(B["audio"], b_resume - b_tail_n, b_resume) > CEILING or b_post_hot:
+        post_n = int(0.01 * rate)
+        run_start = find_safe_run(B["audio"], b_resume,
+                                  b_resume + rate + post_n,
+                                  edge_n + post_n)
+        if run_start is None:
+            qa["fail"] = "unprocessed boundary exceeds ceiling"
+            qa["fail_code"] = "peak_b"
+            return None
+        new_resume = run_start + edge_n
+        ramp_to_unmodified_b(bridge, slice_st(B["audio"], b_resume - b_tail_n, b_resume), rate)
+        suffix = slice_st(B["audio"], b_resume, new_resume)
+        bridge = [bridge[c] + suffix[c] for c in range(2)]
+        n += new_resume - b_resume
+        b_resume = new_resume
+        b_tail_n = edge_n
+    entry_n = min(edge_n, n, a_end - a_start)
     raw_peak = peak_st(bridge)
     bridge, limited, _ = stereo_limit_preserve_entry(bridge, entry_n)
     qa["raw_render_peak"] = raw_peak
@@ -1180,22 +1227,6 @@ def compact_feature(feat):
     return {k: feat[k] for k in keys if k in feat}
 
 
-def boundary_ok(audio_a, a_start, audio_b, b_resume, rate):
-    e = min(int(0.01 * rate), len(audio_a[0]) - a_start, len(audio_b[0]) - b_resume)
-    if e <= 0:
-        return True
-    return peak_st(slice_st(audio_a, a_start, a_start + e)) <= CEILING and peak_st(slice_st(audio_b, b_resume, b_resume + e)) <= CEILING
-
-
-def boundary_code(audio_a, a_start, audio_b, b_resume, rate):
-    e = min(int(0.01 * rate), len(audio_a[0]) - a_start, len(audio_b[0]) - b_resume)
-    if e <= 0:
-        return "infeasible"
-    if peak_st(slice_st(audio_b, b_resume, b_resume + e)) > CEILING:
-        return "peak_b"
-    return "peak_a"
-
-
 def run_bridge(req):
     rate = int(req["sample_rate"])
     workdir = req["workdir"]
@@ -1243,8 +1274,9 @@ def run_bridge(req):
         raise RenderRefusal("no feasible transition: %s" % qa.get("fail", "render returned no bridge"), qa.get("fail_code", "infeasible"))
     bridge = out["bridge"]
     b_resume = out["b_resume"]
-    if not boundary_ok(a, out["a_start"], b, b_resume, rate):
-        raise RenderRefusal("unprocessed boundary exceeds ceiling", boundary_code(a, out["a_start"], b, b_resume, rate))
+    a_post_hot, b_post_hot = boundary_hot(a, out["a_start"], b, b_resume, rate)
+    if a_post_hot or b_post_hot:
+        raise RenderRefusal("unprocessed boundary exceeds ceiling", "peak_b" if b_post_hot else "peak_a")
     out_wav = req["bridge_wav"]
     write_wav(out_wav, bridge, rate)
     decoded_wav, _ = read_wav(out_wav)
