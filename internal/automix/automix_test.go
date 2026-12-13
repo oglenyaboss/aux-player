@@ -339,8 +339,61 @@ func TestGainHeadroomAndBoundaryConflict(t *testing.T) {
 	fa := featureJSON(t, "a-track", "r1", "tail", rate, frames, start, start+int64(frames), 120, []float64{0, 0.5, 1}, []float64{1}, 0, lv)
 	fb := featureJSON(t, "b-track", "r1", "head", rate, frames, 0, int64(frames), 120, []float64{0, 0.5, 1}, []float64{1}, 0, lv)
 	conflict := Req{A: Input{makeWAV(t, rate, frames, false), "a-track", "r1", start, start + int64(frames)}, B: Input{loud, "b-track", "r1", 0, int64(frames)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}
-	if _, err := PlanAndRender(t.Context(), conflict); err == nil || !strings.Contains(err.Error(), "boundary exceeds ceiling") {
-		t.Fatalf("loud unprocessed boundary should be refused: %v", err)
+	if _, err := PlanAndRender(t.Context(), conflict); err == nil || !strings.Contains(err.Error(), "boundary exceeds ceiling") || !errors.Is(err, ErrPeakB) {
+		t.Fatalf("loud unprocessed boundary should be refused as peak_b: %v", err)
+	}
+}
+
+func TestRenderFailurePeakCodes(t *testing.T) {
+	rate, frames := 44100, 16*44100
+	loudA := makeConstantWAV(t, rate, frames, 0.92)
+	quiet := makeWAV(t, rate, frames, false)
+	start := int64(100 * rate)
+	lv := levelsFor("clean")
+	fa := featureJSON(t, "a-track", "r1", "tail", rate, frames, start, start+int64(frames), 120, []float64{0, 0.5, 1}, []float64{1}, 0, lv)
+	fb := featureJSON(t, "b-track", "r1", "head", rate, frames, 0, int64(frames), 120, []float64{0, 0.5, 1}, []float64{1}, 0, lv)
+	for _, tc := range []struct {
+		name     string
+		req      Req
+		want     string
+		sentinel error
+		other    error
+		substr   string
+	}{
+		{name: "loud B boundary", req: Req{A: Input{quiet, "a-track", "r1", start, start + int64(frames)}, B: Input{loudA, "b-track", "r1", 0, int64(frames)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}, want: "peak_b", sentinel: ErrPeakB, other: ErrPeakA, substr: "boundary exceeds ceiling"},
+		{name: "loud A entry", req: Req{A: Input{loudA, "a-track", "r1", start, start + int64(frames)}, B: Input{quiet, "b-track", "r1", 0, int64(frames)}, CacheDir: t.TempDir(), fixtureA: fa, fixtureB: fb}, want: "peak_a", sentinel: ErrPeakA, other: ErrPeakB, substr: "unprocessed A entry exceeds ceiling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PlanAndRender(t.Context(), tc.req)
+			if err == nil || !errors.Is(err, tc.sentinel) || errors.Is(err, tc.other) {
+				t.Fatalf("want %s refusal, got %v", tc.want, err)
+			}
+			if code, ok := RenderFailureCode(err); !ok || code != tc.want {
+				t.Fatalf("code=%q ok=%v want %q err=%v", code, ok, tc.want, err)
+			}
+			if !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("missing %q in %v", tc.substr, err)
+			}
+			if strings.Contains(err.Error(), "Traceback") {
+				t.Fatalf("traceback leaked in %v", err)
+			}
+		})
+	}
+}
+
+func TestRenderFailureCodeAllowlist(t *testing.T) {
+	err := workerRenderError(workerResponse{Error: "boom", ErrorCode: "SENTINEL_SECRET peak_b"})
+	if !errors.Is(err, ErrWorkerError) || errors.Is(err, ErrPeakB) {
+		t.Fatalf("unknown code should be worker_error: %v", err)
+	}
+	if code, ok := RenderFailureCode(err); !ok || code != "worker_error" {
+		t.Fatalf("code=%q ok=%v", code, ok)
+	}
+	if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("original error lost: %v", err)
+	}
+	if _, ok := RenderFailureCode(errors.New("SENTINEL_SECRET peak_b")); ok {
+		t.Fatal("plain error text must not be classified")
 	}
 }
 

@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 import wave
 
 VERSION = 1
@@ -23,6 +22,12 @@ MAX_JSON_BYTES = 262144
 CEILING = 0.84
 RATES = (44100, 48000)
 STEMS = ("drums", "bass", "other", "vocals")
+
+
+class RenderRefusal(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
 
 
 def clamp(v, lo, hi):
@@ -949,14 +954,17 @@ def render(A, B, sa, plan, rate, workdir, qa):
     b_resume = min(b_resume, len(B["audio"][0]))
     if n <= 0 or a_end <= a_start or b_resume <= 0:
         qa["fail"] = "empty source interval"
+        qa["fail_code"] = "infeasible"
         return None
     entry_n = min(int(round(0.02 * rate)), n, a_end - a_start)
     b_tail_n = min(int(round(0.25 * rate)), n, b_resume)
     if b_tail_n <= 0 or peak_st(slice_st(A["audio"], a_start, a_start + entry_n)) > CEILING:
         qa["fail"] = "unprocessed A entry exceeds ceiling"
+        qa["fail_code"] = "peak_a"
         return None
     if peak_st(slice_st(B["audio"], b_resume - b_tail_n, b_resume)) > CEILING:
         qa["fail"] = "unprocessed boundary exceeds ceiling"
+        qa["fail_code"] = "peak_b"
         return None
     raw_peak = peak_st(bridge)
     bridge, limited, _ = stereo_limit_preserve_entry(bridge, entry_n)
@@ -967,6 +975,7 @@ def render(A, B, sa, plan, rate, workdir, qa):
     final_peak = peak_st(bridge)
     if final_peak > CEILING + 1e-9:
         qa["fail"] = "raw %.4f peak %.4f after headroom" % (raw_peak, final_peak)
+        qa["fail_code"] = "peak_limited"
         return None
     return {"bridge": bridge, "a_start": clamp(a_start, sa, a_end),
             "a_end": a_end, "b_resume": b_resume, "gain_b": gb, "frames": n}
@@ -1178,6 +1187,15 @@ def boundary_ok(audio_a, a_start, audio_b, b_resume, rate):
     return peak_st(slice_st(audio_a, a_start, a_start + e)) <= CEILING and peak_st(slice_st(audio_b, b_resume, b_resume + e)) <= CEILING
 
 
+def boundary_code(audio_a, a_start, audio_b, b_resume, rate):
+    e = min(int(0.01 * rate), len(audio_a[0]) - a_start, len(audio_b[0]) - b_resume)
+    if e <= 0:
+        return "infeasible"
+    if peak_st(slice_st(audio_b, b_resume, b_resume + e)) > CEILING:
+        return "peak_b"
+    return "peak_a"
+
+
 def run_bridge(req):
     rate = int(req["sample_rate"])
     workdir = req["workdir"]
@@ -1222,11 +1240,11 @@ def run_bridge(req):
         fa["planned_exit"] = {"t": pl["a_exit"] / rate, "idx": pl["a_exit_idx"]}
     out = render(A, B, 0, pl, rate, workdir, qa)
     if out is None:
-        raise ValueError("no feasible transition: %s" % qa.get("fail", "render returned no bridge"))
+        raise RenderRefusal("no feasible transition: %s" % qa.get("fail", "render returned no bridge"), qa.get("fail_code", "infeasible"))
     bridge = out["bridge"]
     b_resume = out["b_resume"]
     if not boundary_ok(a, out["a_start"], b, b_resume, rate):
-        raise ValueError("unprocessed boundary exceeds ceiling")
+        raise RenderRefusal("unprocessed boundary exceeds ceiling", boundary_code(a, out["a_start"], b, b_resume, rate))
     out_wav = req["bridge_wav"]
     write_wav(out_wav, bridge, rate)
     decoded_wav, _ = read_wav(out_wav)
@@ -1269,5 +1287,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        detail = "%s: %s\n%s" % (type(exc).__name__, exc, traceback.format_exc(limit=6))
-        sys.stdout.write(json.dumps({"ok": False, "error": detail}, separators=(",", ":")) + "\n")
+        code = getattr(exc, "code", "worker_error")
+        if code not in ("peak_a", "peak_b", "peak_limited", "infeasible", "worker_error"):
+            code = "worker_error"
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        sys.stdout.write(json.dumps({"ok": False, "error": detail, "error_code": code}, separators=(",", ":")) + "\n")

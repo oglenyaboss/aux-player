@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -277,6 +278,62 @@ func TestAutomixDebugFallbackCorrelation(t *testing.T) {
 		}
 		assertStableDebugLines(t, buf)
 	})
+}
+
+func TestAutomixRenderFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "classified peak_b", err: fmt.Errorf("automix: render failed: SENTINEL_SECRET boundary exceeds ceiling: %w", automix.ErrPeakB), want: "stage=render class=peak_b"},
+		{name: "unknown secret", err: errors.New("SENTINEL_SECRET artist-title /tmp/private.flac i.123456"), want: "stage=render class=error"},
+		{name: "canceled precedence", err: fmt.Errorf("SENTINEL_SECRET: %w: %w", context.Canceled, automix.ErrPeakB), want: "stage=render class=canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNullMixFixture(t, 44100)
+			buf := &syncDebugBuffer{}
+			attachAutomixDebug(f, buf)
+			f.render = func(context.Context, automix.Req) (automix.TransitionResult, error) {
+				return automix.TransitionResult{}, tc.err
+			}
+			f.play(t, true)
+			awaitCommit(t, f.requests)
+			failure := waitDebug(t, buf, "event=render_fail ")
+			waitDebug(t, buf, "event=watch ")
+			f.waitGET(t, "prefix", f.a.streamID)
+			f.waitTrack(t, "B")
+			if !strings.Contains(failure, tc.want) {
+				t.Fatalf("want %q in %s", tc.want, failure)
+			}
+			assertStableDebugLines(t, buf)
+		})
+	}
+}
+
+func TestRenderFailureClassPrecedence(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	peakErr := fmt.Errorf("SENTINEL_SECRET: %w", automix.ErrPeakB)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		{name: "ctx canceled over peak", ctx: ctx, err: peakErr, want: "canceled"},
+		{name: "deadline over peak", ctx: context.Background(), err: fmt.Errorf("%w: %w", context.DeadlineExceeded, automix.ErrPeakA), want: "timeout"},
+		{name: "peak limited", ctx: context.Background(), err: fmt.Errorf("%w", automix.ErrPeakLimited), want: "peak_limited"},
+		{name: "infeasible", ctx: context.Background(), err: fmt.Errorf("%w", automix.ErrInfeasible), want: "infeasible"},
+		{name: "worker error", ctx: context.Background(), err: fmt.Errorf("%w", automix.ErrWorkerError), want: "worker_error"},
+		{name: "plain secret", ctx: context.Background(), err: errors.New("SENTINEL_SECRET peak_b"), want: "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderFailureClass(tc.ctx, tc.err); got != tc.want {
+				t.Fatalf("class=%q want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestAutomixDebugGateReadDeadline(t *testing.T) {

@@ -32,7 +32,11 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	fail := func(stage string, err error) bool {
 		class := "invalid"
 		if err != nil {
-			class = failureClass(ctx, err)
+			if stage == "render" {
+				class = renderFailureClass(ctx, err)
+			} else {
+				class = failureClass(ctx, err)
+			}
 		}
 		p.debug.emitf(gen, "render_fail", "stage=%s class=%s elapsed_ms=%d", stage, class, time.Since(start).Milliseconds())
 		return false
@@ -87,6 +91,16 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 		p.debug.emitf(gen, "publish", "result=rejected elapsed_ms=%d", time.Since(start).Milliseconds())
 	}
 	return published
+}
+
+func renderFailureClass(ctx context.Context, err error) string {
+	class := failureClass(ctx, err)
+	if class == "error" {
+		if code, ok := automix.RenderFailureCode(err); ok {
+			return code
+		}
+	}
+	return class
 }
 
 func mixBridgePCM(r automix.TransitionResult) []byte {
