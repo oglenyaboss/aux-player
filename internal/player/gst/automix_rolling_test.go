@@ -4,7 +4,9 @@ package gst
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"net/http"
 	"os/exec"
 	"slices"
@@ -120,7 +122,11 @@ func (s *rollingTrack) bridge(mux *http.ServeMux, url string) (string, rollingPh
 	start := s.cut * 1024 * 4
 	pcm := append(bytes.Clone(s.aac.reference[start:start+67*4]), tone(s.Rate, s.Rate/9, 550)...)
 	mux.HandleFunc(path, body("audio/wav", fixtureWAV(s.Rate, pcm)))
-	return url + path, rollingPhase{s.Rate, "S16LE", pcm}
+	converted := make([]byte, len(pcm)*2)
+	for i := range len(pcm) / 2 {
+		binary.LittleEndian.PutUint32(converted[4*i:], math.Float32bits(float32(s16(pcm[2*i:]))/32768))
+	}
+	return url + path, rollingPhase{s.Rate, "F32LE", converted}
 }
 
 func verifyRollingPCM(t *testing.T, streams []recording, phases []rollingPhase) {

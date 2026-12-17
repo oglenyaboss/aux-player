@@ -838,15 +838,91 @@ static GstElement* aux_gst_new(GstElement** eqOut, AuxGstState* st) {
         gboolean use_embedded_eq = (filter == NULL);
         if (!filter) filter = gst_element_factory_make("identity", "aux-filter");
         if (filter) {
-            g_object_set(G_OBJECT(p), "audio-filter", filter, NULL);
-            GstPad* sp = gst_element_get_static_pad(filter, "sink");
+            GstElement* audio_filter = filter;
+            GstElement* conv = gst_element_factory_make("audioconvert", "aux-audioconvert");
+            GstElement* cf = conv ? gst_element_factory_make("capsfilter", "aux-capsfilter") : NULL;
+            GstElement* layout_cf = cf ? gst_element_factory_make("capsfilter", "aux-layoutfilter") : NULL;
+            GstElement* bin = (conv && cf && layout_cf) ? gst_bin_new("aux-audio-filter") : NULL;
+            if (!bin) {
+                gst_clear_object(&conv);
+                gst_clear_object(&cf);
+                gst_clear_object(&layout_cf);
+            } else {
+                GstCaps* caps = gst_caps_new_simple("audio/x-raw",
+                    "format", G_TYPE_STRING, "F32LE", "layout", G_TYPE_STRING, "interleaved", NULL);
+                gboolean ok = caps != NULL;
+                if (caps) {
+                    g_object_set(G_OBJECT(cf), "caps", caps, NULL);
+                    gst_caps_unref(caps);
+                }
+                GstCaps* layout_caps = gst_caps_new_simple("audio/x-raw",
+                    "layout", G_TYPE_STRING, "interleaved", NULL);
+                ok = ok && layout_caps != NULL;
+                if (layout_caps) {
+                    g_object_set(G_OBJECT(layout_cf), "caps", layout_caps, NULL);
+                    gst_caps_unref(layout_caps);
+                }
+                GstPad* ghost_sink = NULL;
+                GstPad* ghost_src = NULL;
+                gboolean added = FALSE;
+                gboolean sink_added = FALSE;
+                gboolean src_added = FALSE;
+                if (ok) {
+                    gst_object_ref(conv);
+                    gst_object_ref(cf);
+                    gst_object_ref(layout_cf);
+                    gst_object_ref(filter);
+                    gst_bin_add_many(GST_BIN(bin), layout_cf, conv, cf, filter, NULL);
+                    added = TRUE;
+                    ok = gst_element_link_many(layout_cf, conv, cf, filter, NULL);
+                }
+                if (ok) {
+                    GstPad* target_sink = gst_element_get_static_pad(layout_cf, "sink");
+                    if (target_sink) {
+                        ghost_sink = gst_ghost_pad_new("sink", target_sink);
+                        gst_object_unref(target_sink);
+                    }
+                    GstPad* filter_src = gst_element_get_static_pad(filter, "src");
+                    if (filter_src) {
+                        ghost_src = gst_ghost_pad_new("src", filter_src);
+                        gst_object_unref(filter_src);
+                    }
+                    ok = ghost_sink && ghost_src;
+                }
+                if (ok) {
+                    sink_added = gst_element_add_pad(bin, ghost_sink);
+                    src_added = sink_added && gst_element_add_pad(bin, ghost_src);
+                    ok = sink_added && src_added;
+                }
+                if (ok) {
+                    gst_object_unref(conv);
+                    gst_object_unref(cf);
+                    gst_object_unref(layout_cf);
+                    gst_object_unref(filter);
+                    audio_filter = bin;
+                } else {
+                    if (ghost_sink && !sink_added) gst_object_unref(ghost_sink);
+                    if (ghost_src && !src_added) gst_object_unref(ghost_src);
+                    if (added) gst_bin_remove_many(GST_BIN(bin), layout_cf, conv, cf, filter, NULL);
+                    gst_clear_object(&bin);
+                    gst_clear_object(&conv);
+                    gst_clear_object(&cf);
+                    gst_clear_object(&layout_cf);
+                }
+            }
+            g_object_set(G_OBJECT(p), "audio-filter", audio_filter, NULL);
+            GstPad* sp = gst_element_get_static_pad(audio_filter, "sink");
             if (sp) {
                 st->filter_pad = gst_object_ref(sp);
                 st->mode_probe = gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_filter_event, st, NULL);
-                if (use_embedded_eq) {
-                    gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_BUFFER, on_filter_buffer, st, NULL);
-                }
                 gst_object_unref(sp);
+            }
+            if (use_embedded_eq) {
+                GstPad* fsp = gst_element_get_static_pad(filter, "sink");
+                if (fsp) {
+                    gst_pad_add_probe(fsp, GST_PAD_PROBE_TYPE_BUFFER, on_filter_buffer, st, NULL);
+                    gst_object_unref(fsp);
+                }
             }
         }
     }
@@ -881,7 +957,7 @@ static gboolean aux_gst_autoplugs(const gchar *name) {
 static gboolean aux_gst_mix_capable(GstElement *p, AuxGstState *st) {
     return st->filter_pad && !strcmp(gst_plugin_feature_get_name(gst_element_get_factory(p)), "playbin3") &&
         aux_gst_has_element("urisourcebin") && aux_gst_has_element("parsebin") &&
-        aux_gst_autoplugs("auxaacparse") && aux_gst_autoplugs("wavparse") && aux_gst_has_element("audioconvert") &&
+        aux_gst_autoplugs("auxaacparse") && aux_gst_autoplugs("wavparse") && aux_gst_has_element("audioconvert") && aux_gst_has_element("capsfilter") &&
         (aux_gst_autoplugs("avdec_aac") || aux_gst_autoplugs("faad") || aux_gst_autoplugs("fdkaacdec"));
 }
 

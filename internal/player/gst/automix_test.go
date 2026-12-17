@@ -218,6 +218,9 @@ func verifyExact(t *testing.T, rate int, streams []recording, refs ...[]byte) in
 		if len(s.buffers) == 0 {
 			t.Fatalf("phase %d: no handoffs", i)
 		}
+		if s.buffers[0].format != "F32LE" || s.buffers[0].bpf != 8 {
+			t.Fatalf("phase %d format %s bpf %d, want F32LE/8", i, s.buffers[0].format, s.buffers[0].bpf)
+		}
 		frames := len(s.pcm) / s.buffers[0].bpf
 		t.Logf("phase %d: %d frames, base %d", i, frames, s.buffers[0].base)
 		if frames != len(ref)/4 {
