@@ -804,7 +804,28 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 				return
 			}
 			if errors.Is(err, license.ErrTrackUnavailable) {
-				p.skipUnavailable(t, catalogID, "prepare", "unavailable")
+				if !errors.Is(err, license.ErrExplicitRestricted) {
+					p.skipUnavailable(t, catalogID, "prepare", "unavailable")
+					return
+				}
+				skippedID := t.ID
+				if skippedID == "" {
+					skippedID = catalogID
+				}
+				p.mu.Lock()
+				p.state.Loading = false
+				s := p.state
+				s.Error = player.ExplicitRestrictedError
+				s.SkippedID = skippedID
+				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll || p.state.ShuffleMode)
+				if !hasMore {
+					p.ended = true
+				}
+				p.mu.Unlock()
+				p.bcast.SendLog(s, "[skip] explicit restriction (failureType 3082): "+skippedID)
+				if hasMore {
+					_ = p.Next()
+				}
 				return
 			}
 			p.failPlayback(ctx, t, catalogID, "prepare", err)

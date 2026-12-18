@@ -1630,9 +1630,11 @@ func (m *Model) mlDrawBar(f *fb, x, y, w int) {
 		return
 	}
 	caps := m.mlBarCaps()
-	const barText = 16 // the room the now-playing line keeps before a cap goes
-	if m.musicNoticeVisible() && mlCapsWidth(caps) > w-len([]rune(m.mu.notice))-2 {
-		caps = mlDropCap(caps, "ctrl+n")
+	barText := 16 // the room the now-playing line keeps before a cap goes
+	if m.musicNoticeVisible() {
+		if n := len([]rune(m.mu.notice)) + 2; n > barText {
+			barText = n
+		}
 	}
 	for _, drop := range []string{"ctrl+n", "tab", "esc", "ctrl+k", "ctrl+e"} {
 		if mlCapsWidth(caps) <= w-barText {

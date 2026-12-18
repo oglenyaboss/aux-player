@@ -21,6 +21,8 @@ var ErrUnauthorized = errors.New("unauthorized")
 // assets for the requested track (e.g. region-restricted or unavailable).
 var ErrTrackUnavailable = errors.New("CONTENT_RESTRICTED: track unavailable")
 
+var ErrExplicitRestricted = errors.New("explicit restriction (failureType 3082)")
+
 type Client struct {
 	cfg        *config.Config
 	httpClient *http.Client
@@ -80,7 +82,8 @@ func (c *Client) FetchPlaybackInfo(ctx context.Context, songID string, prefer256
 	}
 
 	var result struct {
-		SongList []struct {
+		FailureType any `json:"failureType"`
+		SongList    []struct {
 			SongID          any     `json:"songId"`
 			HLSKeyServerURL string  `json:"hls-key-server-url"`
 			WidevineCertURL string  `json:"widevine-cert-url"`
@@ -92,6 +95,9 @@ func (c *Client) FetchPlaybackInfo(ctx context.Context, songID string, prefer256
 		return nil, fmt.Errorf("decoding webPlayback response: %w", err)
 	}
 	if len(result.SongList) == 0 || len(result.SongList[0].Assets) == 0 {
+		if result.FailureType == "3082" {
+			return nil, fmt.Errorf("%w: %w (song %s)", ErrTrackUnavailable, ErrExplicitRestricted, songID)
+		}
 		return nil, fmt.Errorf("%w (song %s)", ErrTrackUnavailable, songID)
 	}
 

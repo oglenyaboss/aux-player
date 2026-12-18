@@ -240,6 +240,118 @@ func TestPlayTrack_SkipsUnavailableTrackAndAdvances(t *testing.T) {
 	}
 }
 
+func unavailableTestPlayer(t *testing.T, body string, tracks []provider.Track) (*Player, <-chan player.State) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user"}
+	lic := license.NewClientWithHTTPClient(cfg, &http.Client{Transport: rewriteTransport{target: srv.URL, rt: http.DefaultTransport}})
+
+	streamer, err := NewStreamServer(nil, lic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = streamer.Close() })
+
+	p := &Player{cfg: cfg, licClient: lic, streamer: streamer, sink: noopSink{}, queue: tracks}
+	t.Cleanup(p.bcast.Close)
+	return p, p.Subscribe()
+}
+
+func TestPlayTrack_Explicit3082SkipsWithDiagnosticAndAdvances(t *testing.T) {
+	p, sub := unavailableTestPlayer(t, `{"failureType":"3082","customerMessage":"PRIVATE"}`, []provider.Track{
+		{ID: "explicit-1", Title: "Blocked"},
+		{ID: "explicit-2", Title: "Next"},
+	})
+	p.playTrack(p.queue[0])
+
+	var skip player.State
+	advanced := false
+	deadline := time.After(2 * time.Second)
+	for skip.SkippedID == "" || !advanced {
+		select {
+		case st := <-sub:
+			if st.SkippedID == "explicit-1" && skip.SkippedID == "" {
+				skip = st
+			}
+			if st.Track != nil && st.Track.ID == "explicit-2" {
+				advanced = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for explicit skip and queue advance")
+		}
+	}
+	if skip.Error != player.ExplicitRestrictedError {
+		t.Errorf("skip Error = %q, want %q", skip.Error, player.ExplicitRestrictedError)
+	}
+	logs := strings.Join(skip.Logs, " ")
+	for _, text := range []string{skip.Error, logs} {
+		if !strings.Contains(text, "3082") || !strings.Contains(text, "explicit") {
+			t.Errorf("skip diagnostic %q must mention 3082 and explicit", text)
+		}
+		if strings.Contains(text, "PRIVATE") {
+			t.Errorf("skip diagnostic %q must not leak customerMessage", text)
+		}
+	}
+}
+
+func TestPlayTrack_GenericUnavailableHasNoExplicitDiagnostic(t *testing.T) {
+	p, sub := unavailableTestPlayer(t, `{"failureType":"9999","customerMessage":"PRIVATE"}`, []provider.Track{
+		{ID: "generic-1", Title: "Blocked"},
+	})
+	p.playTrack(p.queue[0])
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case st := <-sub:
+			if st.SkippedID != "generic-1" {
+				continue
+			}
+			if st.Error == player.ExplicitRestrictedError {
+				t.Errorf("generic skip Error must not be the explicit restricted error")
+			}
+			logs := strings.Join(st.Logs, " ")
+			for _, text := range []string{st.Error, logs} {
+				if strings.Contains(text, "3082") || strings.Contains(text, "explicit") || strings.Contains(text, "PRIVATE") {
+					t.Errorf("generic skip diagnostic %q must not mention explicit restriction or customerMessage", text)
+				}
+			}
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for generic SkippedID broadcast")
+		}
+	}
+}
+
+func TestPlayTrack_Explicit3082ExhaustedQueueEndsForAppend(t *testing.T) {
+	p, sub := unavailableTestPlayer(t, `{"failureType":"3082"}`, nil)
+	if err := p.SetQueue([]string{"1"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	skipped := false
+	for !skipped {
+		select {
+		case st := <-sub:
+			skipped = st.SkippedID == "1"
+		case <-deadline:
+			t.Fatal("timed out waiting for explicit skip broadcast")
+		}
+	}
+	if err := p.AppendQueue([]string{"2"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := p.GetState()
+	if st.Track == nil || st.Track.ID != "2" {
+		t.Errorf("after append to exhausted queue: Track = %+v, want track 2 started", st.Track)
+	}
+}
+
 type spySink struct {
 	noopSink
 	plays         atomic.Int32

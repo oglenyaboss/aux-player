@@ -191,6 +191,9 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 		// loop and starves glowTick, causing the animation to freeze. Collapsing
 		// the burst into a single Update cycle keeps the UI responsive.
 		for {
+			if s.Error == player.ExplicitRestrictedError {
+				return playerStateMsg(s)
+			}
 			select {
 			case newer, ok := <-ch:
 				if !ok {
@@ -275,8 +278,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
-				m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
-				if m.player != nil {
+				if s.Error == player.ExplicitRestrictedError {
+					m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+					m.errExpiry = time.Now().Add(4 * time.Second)
+					if m.vibeAIP != nil && m.vibeAIP.m != nil && m.vibeAIP.m.st != nil && m.vibeAIP.m.lastErr != m.errMsg {
+						m.vibeAIP.m.st.Toast(m.errMsg)
+						if m.vibeAIP.m.st.MusicOpen() {
+							m.vibeAIP.m.st.MusicNotice(m.errMsg)
+						}
+						m.vibeAIP.m.lastErr = m.errMsg
+					}
+				} else if m.player != nil {
+					m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
 					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
 				}
 			} else {
