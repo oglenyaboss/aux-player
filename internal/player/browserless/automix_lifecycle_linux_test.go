@@ -387,14 +387,30 @@ func TestAutoMixPlayerTransport(t *testing.T) {
 					}
 					offset := time.Duration(base.segments[0].duration * float64(time.Second))
 					_ = f.p.Seek(offset + 75*time.Millisecond)
-					role = "seek:1"
-					expected = base.fullADTS[len(base.adts[0]):]
+					if phase == mixB {
+						role = "seek:1"
+						expected = base.fullADTS[len(base.adts[0]):]
+					} else {
+						// Paused seek rearms like playing seek: AU-accurate
+						// resume at AU 48 with the replay prefix ahead.
+						role = "prefix"
+						expected = base.fullADTS[base.fullFrames[48].start:base.fullFrames[playerCutAU].start]
+						offset = samplesDuration(48*automixFramesPerAU, 48000)
+					}
 					if s, _ := f.p.GetState(); s.Track.ID != id || s.Position != offset || f.p.QueueIndex() != idx {
 						t.Fatalf("seek used composite origin: %s vs %s", s.Position, offset)
 					}
 					_ = f.p.Play()
 					pos := awaitCommit(t, f.sink.positions)
-					waitState(t, f.states, func(s player.State) bool { return s.Playing && s.Track.ID == id && s.Position == offset+pos })
+					if phase == mixB {
+						waitState(t, f.states, func(s player.State) bool { return s.Playing && s.Track.ID == id && s.Position == offset+pos })
+					} else {
+						// Rearmed state position derives from the gate
+						// clock, gst position from the pipeline clock.
+						waitState(t, f.states, func(s player.State) bool {
+							return s.Playing && s.Track.ID == id && s.Position >= offset+pos && s.Position <= offset+pos+250*time.Millisecond
+						})
+					}
 				case "next":
 					base = f.b
 					id = "B"

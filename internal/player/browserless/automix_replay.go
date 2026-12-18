@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +29,8 @@ const (
 	replayMaxFileBytes    = automixPCMLimit + (64 << 10)
 	replayExtension       = ".atr"
 	replayDirName         = "transitions"
+	replayTempPrefix      = ".tmp-"
+	replayStaleTempAge    = time.Hour
 	replayPairPrefixLen   = 16
 )
 
@@ -109,6 +112,41 @@ func replayDir(root string) string {
 	return filepath.Join(root, replayDirName)
 }
 
+func validReplayDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0o077 == 0
+}
+
+func reclaimStaleReplayTemps(dir string, now time.Time) {
+	if !validReplayDir(dir) {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), replayTempPrefix) {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		fi, err := os.Lstat(path)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(fi.ModTime()) <= replayStaleTempAge {
+			continue
+		}
+		_ = os.Remove(path)
+	}
+}
+
 func replayFileName(pair, key string) string {
 	return pair + "-" + key + replayExtension
 }
@@ -159,7 +197,7 @@ func loadReplayTransition(root string, in replayKeyInput) (replayTiming, []byte,
 		return timing, nil, false
 	}
 	dir := replayDir(root)
-	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !validReplayDir(dir) {
 		return timing, nil, false
 	}
 	path := filepath.Join(dir, replayFileName(replayPairKey(in.AID, in.BID), key))
@@ -243,10 +281,10 @@ func storeReplayTransition(root string, in replayKeyInput, t replayTiming, bridg
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // resolved AutoMix cache dir
 		return false
 	}
-	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !validReplayDir(dir) {
 		return false
 	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	tmp, err := os.CreateTemp(dir, replayTempPrefix+"*")
 	if err != nil {
 		return false
 	}
@@ -289,9 +327,10 @@ func scanReplayHints(root string) map[string]int64 {
 		return hints
 	}
 	dir := replayDir(root)
-	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !validReplayDir(dir) {
 		return hints
 	}
+	reclaimStaleReplayTemps(dir, time.Now())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return hints
@@ -339,9 +378,10 @@ func readReplayHeader(path string) (replayMeta, bool) {
 }
 
 func evictReplayCache(dir string, limit int64) {
-	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !validReplayDir(dir) {
 		return
 	}
+	reclaimStaleReplayTemps(dir, time.Now())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return

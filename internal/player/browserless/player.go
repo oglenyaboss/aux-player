@@ -394,7 +394,11 @@ func (p *Player) clearNextURI() {
 }
 
 func (p *Player) nextCandidateLocked() (int, provider.Track, bool) {
-	if len(p.queue) == 0 || !p.state.Playing {
+	return p.candidateLocked(true)
+}
+
+func (p *Player) candidateLocked(checkPlaying bool) (int, provider.Track, bool) {
+	if len(p.queue) == 0 || checkPlaying && !p.state.Playing {
 		return 0, provider.Track{}, false
 	}
 	switch {
@@ -1055,7 +1059,7 @@ func (p *Player) seekRearmLocked(streamID, baseURL string, startSeg int, positio
 	nextID := ""
 	if p.nextPrep != nil && !p.nextPrep.removed {
 		nextID = stableID(p.nextPrep)
-	} else if _, nt, ok := p.nextCandidateLocked(); ok {
+	} else if _, nt, ok := p.candidateLocked(false); ok {
 		nextID = stableTrackID(nt)
 	}
 	if curID == "" || nextID == "" {
@@ -1102,13 +1106,16 @@ func (p *Player) seekRearmLocked(streamID, baseURL string, startSeg int, positio
 	if input == nil {
 		return nil, 0
 	}
+	old := p.mix.active
 	input.gate.mu.Lock()
 	input.gate.frontier = startAU
 	input.gate.origin = startAU*automixFramesPerAU + automixEncoderTrim
 	input.gate.startSeg = segIdx
 	input.gate.startSkip = int(startAU - manifest.bounds[segIdx]) //nolint:gosec // bounded by one segment
 	input.gate.baseSample = startAU * automixFramesPerAU
+	input.gate.seekRequested = requestedSample
 	input.gate.mu.Unlock()
+	p.captureCarriedLocked(old, input, nextID, requestedSample)
 	return input, startAU * automixFramesPerAU
 }
 
@@ -1146,13 +1153,12 @@ func (p *Player) seek(position time.Duration) error {
 	var rearmInput *mixInput
 	var resumeSample int64
 	baseURL, _, _ := strings.Cut(streamURL, "?")
-	if wasPlaying {
-		rearmInput, resumeSample = p.seekRearmLocked(streamID, baseURL, startSeg, position)
-	}
+	rearmInput, resumeSample = p.seekRearmLocked(streamID, baseURL, startSeg, position)
 
 	defer p.detachMixLocked().release()
 	if rearmInput != nil {
 		p.mix.active = &mixPlayback{mixInput: rearmInput}
+		p.prepareCarryLocked(p.mix.active, rearmInput)
 		p.setStreamLocked(baseURL, rearmInput.gate.track)
 	}
 	p.stagedPreps = nil
@@ -1166,9 +1172,21 @@ func (p *Player) seek(position time.Duration) error {
 	s := p.state
 	p.mu.Unlock()
 
-	if rearmInput != nil && p.mix.sink.PlayAutoMixA(rearmInput.gate.uri, rearmInput.gate.generation) {
+	dispatched := rearmInput != nil && p.mix.sink.PlayAutoMixA(rearmInput.gate.uri, rearmInput.gate.generation)
+	if dispatched {
+		if !wasPlaying {
+			p.sink.Pause()
+		}
 		p.debug.emitf(rearmInput.gate.generation, "dispatch", "phase=a")
-	} else {
+		if rearmInput.carriedChild != nil {
+			p.mu.Lock()
+			if active := p.mix.active; active != nil && active.mixInput == rearmInput {
+				p.registerCarriedLocked(active, rearmInput)
+			}
+			p.mu.Unlock()
+		}
+	}
+	if !dispatched {
 		if rearmInput != nil {
 			p.mu.Lock()
 			if p.mix.active != nil && p.mix.active.mixInput == rearmInput {

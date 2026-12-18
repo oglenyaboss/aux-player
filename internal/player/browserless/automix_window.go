@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os/exec"
@@ -569,17 +570,25 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 			manifest: manifest, served: served,
 		},
 	}
+	if err := ctx.Err(); err != nil {
+		return Remainder{}, err
+	}
+	if !s.registerRemainderGrant(grant) {
+		return Remainder{}, errors.New("automix: stream server closed")
+	}
+	return r, nil
+}
+
+func (s *StreamServer) registerRemainderGrant(grant remainderGrant) bool {
 	s.remainderMu.Lock()
 	defer s.remainderMu.Unlock()
 	if s.closed {
-		return Remainder{}, errors.New("automix: stream server closed")
-	}
-	if err := ctx.Err(); err != nil {
-		return Remainder{}, err
+		return false
 	}
 	if s.remainders == nil {
 		s.remainders = make(map[string]remainderGrant, automixMaxRemainders)
 	}
+	now := time.Now()
 	for key, old := range s.remainders {
 		if now.After(old.expiresAt) {
 			s.dropRemainderLocked(key)
@@ -595,9 +604,38 @@ func (s *StreamServer) PrepareAutomixRemainder(ctx context.Context, streamID str
 		}
 		s.dropRemainderLocked(oldestKey)
 	}
-	grant.expiry = time.AfterFunc(automixRemainderTTL, func() { s.RevokeAutomixRemainder(r) })
-	s.remainders[nonce] = grant
-	return r, nil
+	grant.expiry = time.AfterFunc(automixRemainderTTL, func() { s.RevokeAutomixRemainder(grant.Remainder) })
+	s.remainders[grant.nonce] = grant
+	return true
+}
+
+func (s *StreamServer) freshRemainderGrant(from remainderGrant) (Remainder, bool) {
+	if from.media == nil || from.streamID == "" {
+		return Remainder{}, false
+	}
+	from.media.mu.Lock()
+	served := make(segmentDigests, len(from.media.served))
+	maps.Copy(served, from.media.served)
+	media := &remainderMedia{
+		track: from.media.track, headADTS: append([][]byte(nil), from.media.headADTS...),
+		manifest: from.media.manifest, served: served,
+	}
+	from.media.mu.Unlock()
+	nonceBytes := make([]byte, 16)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return Remainder{}, false
+	}
+	r := from.Remainder
+	r.nonce = hex.EncodeToString(nonceBytes)
+	r.uri = s.automixURI(r.streamID, "aac") + "?automix_r=" + r.nonce
+	now := time.Now()
+	grant := remainderGrant{
+		Remainder: r, createdAt: now, expiresAt: now.Add(automixRemainderTTL), media: media,
+	}
+	if !s.registerRemainderGrant(grant) {
+		return Remainder{}, false
+	}
+	return r, true
 }
 
 func automixHeadSegment(segments, aus []int, au int64) (int, int, error) {

@@ -53,8 +53,22 @@ type mixBoundary struct {
 }
 
 type mixInput struct {
-	gate *AutomixGate
-	prep *preparedNext
+	gate             *AutomixGate
+	prep             *preparedNext
+	carried          *carriedMix
+	carriedChild     *mixInput
+	carriedRemainder Remainder
+}
+
+type carriedMix struct {
+	cutAU       int64
+	aEnd        int64
+	pcm         []byte
+	recipe      string
+	digests     segmentDigests
+	remainder   Remainder
+	prep        *preparedNext
+	releaseGate *AutomixGate
 }
 
 func (i *mixInput) release() {
@@ -299,7 +313,7 @@ func (p *Player) armMixLocked(prep *preparedNext, from Remainder) *mixInput {
 		return nil
 	}
 	p.debug.emitf(m.generation, "arm", "role=%s rate=%d", role, g.rate)
-	return &mixInput{g, prep}
+	return &mixInput{gate: g, prep: prep}
 }
 
 func (p *Player) openPrepared(prep preparedNext) {
@@ -338,7 +352,103 @@ func (p *Player) openPrepared(prep preparedNext) {
 
 func (p *Player) nextSlotFreeLocked() bool {
 	m := p.mix.active
-	return m == nil || m.whole == nil && !p.committedMixLocked()
+	if m == nil {
+		return true
+	}
+	_, published := m.gate.Published()
+	return m.whole == nil && !published && !p.committedMixLocked()
+}
+
+func (p *Player) captureCarriedLocked(old *mixPlayback, input *mixInput, nextID string, requestedSample int64) {
+	if old == nil || old.gate == input.gate || old.gate.track != input.gate.track || old.gate.source != input.gate.source {
+		return
+	}
+	plan, pcm, digests, target, ok := old.gate.publishedCarry()
+	if !ok || plan.CutAU*automixFramesPerAU-automixEncoderTrim <= requestedSample {
+		return
+	}
+	var from remainderGrant
+	var bPrep *preparedNext
+	if old.tail != nil && old.tail.prep != nil {
+		from, bPrep = old.tail.gate.sourceGrant(), old.tail.prep
+	} else if target.media != nil && old.whole != nil {
+		from, bPrep = target, old.whole.prep
+	}
+	if from.media == nil || bPrep == nil || stableID(bPrep) != nextID ||
+		from.streamID != streamIDFromURL(bPrep.streamURL) || from.rate != input.gate.rate ||
+		plan.Remainder.Rate() != input.gate.rate || plan.Remainder.StreamID() != from.streamID ||
+		input.gate.manifest.verifyTerminal && len(digests) == 0 {
+		return
+	}
+	fresh, ok := p.streamer.freshRemainderGrant(from)
+	if !ok {
+		return
+	}
+	carried := &carriedMix{
+		cutAU: plan.CutAU, aEnd: plan.AEndSample, pcm: pcm, recipe: plan.Recipe,
+		digests: digests, remainder: fresh, prep: bPrep,
+	}
+	if old.whole != nil {
+		carried.releaseGate = old.whole.gate
+	}
+	input.carried = carried
+}
+
+func (p *Player) prepareCarryLocked(active *mixPlayback, input *mixInput) {
+	c := input.carried
+	input.carried = nil
+	if c == nil {
+		return
+	}
+	fail := func(child *mixInput) {
+		if child != nil {
+			child.release()
+		}
+		p.streamer.RevokeAutomixRemainder(c.remainder)
+	}
+	if c.releaseGate != nil {
+		c.releaseGate.Release()
+	}
+	child := p.armMixLocked(c.prep, c.remainder)
+	if child == nil {
+		fail(nil)
+		return
+	}
+	if !input.gate.publishCarried(c.cutAU, c.aEnd, c.pcm, c.remainder, child.gate, c.recipe, c.digests) {
+		fail(child)
+		return
+	}
+	p.streamer.RevokeAutomixRemainder(c.remainder)
+	active.tail = child
+	input.carriedChild, input.carriedRemainder = child, c.remainder
+}
+
+func (p *Player) registerCarriedLocked(active *mixPlayback, input *mixInput) {
+	child := input.carriedChild
+	input.carriedChild = nil
+	if child == nil {
+		return
+	}
+	if active.tail != child {
+		input.gate.releaseCarryWait()
+		return
+	}
+	if !p.mix.sink.registerMixTail(input.gate.generation, child.gate, input.carriedRemainder) {
+		active.tail = nil
+		child.release()
+		input.gate.Disarm()
+		input.gate.releaseCarryWait()
+		return
+	}
+	input.gate.releaseCarryWait()
+	p.jobs.Go(func() {
+		<-input.gate.Done()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.mix.active == active {
+			p.retireLoserLocked(active)
+		}
+	})
 }
 
 func (p *Player) stagePreparedLocked(prep *preparedNext) {
@@ -366,6 +476,9 @@ func (p *Player) stagePreparedLocked(prep *preparedNext) {
 func (p *Player) startMixRenderLocked() {
 	m := p.mix.active
 	if m == nil || m.whole == nil || m.cancel != nil || !p.canArmMixLocked() || p.mix.readiness != mixReady {
+		return
+	}
+	if _, published := m.gate.Published(); published {
 		return
 	}
 	w := m.whole
