@@ -290,7 +290,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				} else if m.player != nil {
 					m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
-					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
+					advance := s.AdvanceOnSkip
+					s.AdvanceOnSkip = nil
+					if advance == nil {
+						advance = m.player.Next
+					}
+					cmds = append(cmds, m.playerCmd(func(player.Player) error { return advance() }))
 				}
 			} else {
 				m.appendLog("[error] " + s.Error)

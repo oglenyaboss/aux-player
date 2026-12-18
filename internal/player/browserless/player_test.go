@@ -955,12 +955,29 @@ func TestSkipUnavailableLeavesAdvanceToHost(t *testing.T) {
 	}
 	sub := p.Subscribe()
 	p.playTrack(p.queue[0])
-	waitState(t, sub, func(st player.State) bool { return st.SkippedID == "i.one" })
+	skip := waitState(t, sub, func(st player.State) bool { return st.SkippedID == "i.one" })
 
 	time.Sleep(100 * time.Millisecond)
 	if got := p.QueueIndex(); got != 0 {
 		t.Fatalf("queue index = %d, want 0: the player must not advance the skip itself", got)
 	}
+	if skip.AdvanceOnSkip == nil {
+		t.Fatal("missing host advance")
+	}
+	if err := p.SetQueueTracks([]provider.Track{{ID: "3"}, {ID: "4"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := skip.AdvanceOnSkip(); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.QueueIndex(); got != 0 {
+		t.Fatalf("buffered skip advanced replacement queue to %d", got)
+	}
+	current := waitState(t, sub, func(st player.State) bool { return st.SkippedID == "3" })
+	if err := current.AdvanceOnSkip(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, sub, func(st player.State) bool { return st.SkippedID == "4" })
 }
 
 // R1/R2: debug IDs keep Apple identifiers readable and hash anything that may

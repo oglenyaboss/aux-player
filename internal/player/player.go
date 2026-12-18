@@ -51,6 +51,8 @@ type State struct {
 	Error       string   // non-empty when JS reports a playback error
 	Logs        []string // debug-only log entries since the last delivered state (not shown in status bar)
 	SkippedID   string   // catalog/library ID of a track JS silently skipped (unavailable/restricted)
+
+	AdvanceOnSkip func() error `json:"-"`
 }
 
 type Player interface {

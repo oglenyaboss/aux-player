@@ -612,6 +612,14 @@ func (p *Player) skipUnavailable(ctx context.Context, t provider.Track, catalogI
 		s.Error = "CONTENT_RESTRICTED: track unavailable"
 	}
 	s.SkippedID = skippedID
+	s.AdvanceOnSkip = func() error {
+		p.transport.Lock()
+		defer p.transport.Unlock()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return p.nextWithMix(true)
+	}
 	p.mu.Unlock()
 	p.bcast.SendLog(s, trackEvent("play", t, catalogID, stage, class))
 }
