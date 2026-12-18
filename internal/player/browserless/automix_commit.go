@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -19,6 +20,9 @@ const (
 	automixMinReadBytes = 16 << 10
 	automixChunkAUs     = 16
 	automixMaxGates     = 4
+	// automixCarryStageRetries bounds no-progress stage polls (20ms each
+	// in reserve) for a carried plan whose clock never advances.
+	automixCarryStageRetries = 50
 )
 
 type AutomixCommit struct {
@@ -57,35 +61,42 @@ const (
 )
 
 type AutomixGate struct {
-	server     *StreamServer
-	key        string
-	uri        string
-	generation uint64
-	from       remainderGrant
-	track      *trackStream
-	source     *automixSource
-	manifest   automixManifest
-	rate       int
-	origin     int64
-	clock      func(uint64) (time.Duration, bool)
-	paused     func() bool
-	stage      func(AutomixCommit) bool
-	ready      chan struct{}
-	done       chan struct{}
+	server        *StreamServer
+	key           string
+	uri           string
+	generation    uint64
+	from          remainderGrant
+	track         *trackStream
+	source        *automixSource
+	manifest      automixManifest
+	rate          int
+	origin        int64
+	startSeg      int
+	startSkip     int
+	baseSample    int64
+	seekRequested int64
+	carryWait     chan struct{}
+	carryStage    bool
+	clock         func(uint64) (time.Duration, bool)
+	paused        func() bool
+	stage         func(AutomixCommit) bool
+	ready         chan struct{}
+	done          chan struct{}
 
-	mu       sync.Mutex
-	owner    bool
-	retired  bool
-	readers  int
-	frontier int64
-	state    automixGateState
-	reason   automixFinish
-	plan     AutomixCommit
-	target   remainderGrant
-	observed segmentDigests
-	measured segmentDigests
-	runway   automixByteRunway
-	wav      []byte
+	mu           sync.Mutex
+	owner        bool
+	retired      bool
+	readers      int
+	frontier     int64
+	stageRetries int
+	state        automixGateState
+	reason       automixFinish
+	plan         AutomixCommit
+	target       remainderGrant
+	observed     segmentDigests
+	measured     segmentDigests
+	runway       automixByteRunway
+	wav          []byte
 }
 
 type automixByteRunway struct {
@@ -185,6 +196,12 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	return g, nil
 }
 
+func (g *AutomixGate) seekBase() int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.baseSample
+}
+
 func (g *AutomixGate) URI() string           { return g.uri }
 func (g *AutomixGate) Done() <-chan struct{} { return g.done }
 
@@ -195,6 +212,36 @@ func (g *AutomixGate) Committed() (AutomixCommit, bool) {
 		return AutomixCommit{}, false
 	}
 	return g.plan, true
+}
+
+func (g *AutomixGate) Published() (AutomixCommit, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.wav == nil || g.state == automixOrdinary {
+		return AutomixCommit{}, false
+	}
+	return g.plan, true
+}
+
+func (g *AutomixGate) publishedCarry() (AutomixCommit, []byte, segmentDigests, remainderGrant, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.wav == nil || g.state == automixOrdinary || len(g.wav) <= 44 ||
+		!bytes.Equal(g.wav[:44], automixWAVHeader(len(g.wav)-44, g.rate)) {
+		return AutomixCommit{}, nil, nil, remainderGrant{}, false
+	}
+	var digests segmentDigests
+	if g.measured != nil {
+		digests = make(segmentDigests, len(g.measured))
+		maps.Copy(digests, g.measured)
+	}
+	return g.plan, bytes.Clone(g.wav[44:]), digests, g.target, true
+}
+
+func (g *AutomixGate) sourceGrant() remainderGrant {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.from
 }
 
 func (g *AutomixGate) outcome() (automixFinish, bool) {
@@ -209,6 +256,51 @@ func (g *AutomixGate) Publish(cutAU int64, pcm []byte, b Remainder, recipe strin
 }
 
 func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, child *AutomixGate, recipe string, measured ...Window) bool {
+	if len(measured) > 1 {
+		return false
+	}
+	var digests segmentDigests
+	if len(measured) == 1 {
+		w := measured[0]
+		sample := cutAU*automixFramesPerAU - automixEncoderTrim
+		sourceURI, _, _ := strings.Cut(g.uri, "?")
+		if w.source != g.source || w.sourceURI != sourceURI || w.rate != g.rate ||
+			w.totalSamples != g.manifest.totalSamples || len(w.digests) == 0 ||
+			sample < w.startSample || sample-w.startSample >= int64(w.Frames()) {
+			return false
+		}
+		digests = w.digests
+	}
+	return g.publishPlan(cutAU, aEndSample, pcm, b, child, recipe, digests, len(measured) == 1)
+}
+
+func (g *AutomixGate) publishCarried(cutAU, aEndSample int64, pcm []byte, b Remainder, child *AutomixGate, recipe string, digests segmentDigests) bool {
+	g.mu.Lock()
+	if g.carryWait == nil {
+		g.carryWait = make(chan struct{})
+	}
+	g.carryStage = true
+	g.mu.Unlock()
+	if !g.publishPlan(cutAU, aEndSample, pcm, b, child, recipe, digests, len(digests) > 0) {
+		g.mu.Lock()
+		g.carryWait = nil
+		g.carryStage = false
+		g.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (g *AutomixGate) releaseCarryWait() {
+	g.mu.Lock()
+	if g.carryWait != nil {
+		close(g.carryWait)
+		g.carryWait = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *AutomixGate) publishPlan(cutAU, aEndSample int64, pcm []byte, b Remainder, child *AutomixGate, recipe string, digests segmentDigests, hasMeasured bool) bool {
 	select {
 	case <-g.done:
 		return false
@@ -220,8 +312,8 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 	if cutAU <= 0 || cutAU >= g.manifest.totalAU || cutAU*automixFramesPerAU <= g.origin ||
 		aEndSample <= cutAU*automixFramesPerAU-automixEncoderTrim || aEndSample > g.manifest.totalSamples ||
 		len(pcm) == 0 || len(pcm)%4 != 0 || len(pcm) > automixPCMLimit || recipe == "" || len(recipe) > 64 ||
-		b.rate != g.rate || !valid || len(measured) > 1 ||
-		(g.manifest.verifyTerminal && len(measured) != 1) {
+		b.rate != g.rate || !valid ||
+		(g.manifest.verifyTerminal && !hasMeasured) {
 		return false
 	}
 	var childID uint64
@@ -239,32 +331,20 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 		childID, b.uri = child.generation, child.uri
 		grant = remainderGrant{}
 	}
-	var digests segmentDigests
-	if len(measured) == 1 {
-		w := measured[0]
-		sample := cutAU*automixFramesPerAU - automixEncoderTrim
-		sourceURI, _, _ := strings.Cut(g.uri, "?")
-		if w.source != g.source || w.sourceURI != sourceURI || w.rate != g.rate ||
-			w.totalSamples != g.manifest.totalSamples || len(w.digests) == 0 ||
-			sample < w.startSample || sample-w.startSample >= int64(w.Frames()) {
+	if hasMeasured && g.manifest.verifyTerminal {
+		last := len(g.manifest.bounds) - 2
+		sum, ok := digests[last]
+		if !ok {
 			return false
 		}
-		if g.manifest.verifyTerminal {
-			last := len(g.manifest.bounds) - 2
-			sum, ok := w.digests[last]
-			if !ok {
+		if m := g.from.media; m != nil {
+			m.mu.Lock()
+			expected, pinned := m.served[last]
+			m.mu.Unlock()
+			if !pinned || expected != sum {
 				return false
 			}
-			if m := g.from.media; m != nil {
-				m.mu.Lock()
-				expected, pinned := m.served[last]
-				m.mu.Unlock()
-				if !pinned || expected != sum {
-					return false
-				}
-			}
 		}
-		digests = w.digests
 	}
 	wav := automixWAV(pcm, g.rate)
 	plan := AutomixCommit{
@@ -274,6 +354,9 @@ func (g *AutomixGate) publish(cutAU, aEndSample int64, pcm []byte, b Remainder, 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.state != automixOpen || g.wav != nil {
+		return false
+	}
+	if g.seekRequested > 0 && g.seekRequested >= cutAU*automixFramesPerAU-automixEncoderTrim {
 		return false
 	}
 	if cutAU < g.frontier {
@@ -304,7 +387,10 @@ func (g *AutomixGate) finishLocked(reason automixFinish) {
 		g.state, g.plan, g.wav, g.target = automixOrdinary, AutomixCommit{}, nil, remainderGrant{}
 	}
 	g.reason = reason
-	g.observed, g.measured = nil, nil
+	g.observed = nil
+	if reason != finishStage {
+		g.measured = nil
+	}
 	if g.server != nil {
 		g.server.debug.emitFinish(g.generation, reason, recipe)
 	}
@@ -326,7 +412,7 @@ func (g *AutomixGate) retireWithReason(reason automixFinish) bool {
 	defer g.mu.Unlock()
 	g.finishLocked(reason)
 	g.retired = true
-	g.wav, g.from, g.target = nil, remainderGrant{}, remainderGrant{}
+	g.wav, g.from, g.target, g.measured = nil, remainderGrant{}, remainderGrant{}, nil
 	return g.readers == 0 && !g.owner
 }
 
@@ -479,13 +565,27 @@ func (g *AutomixGate) tryReserve(ctx context.Context, segmentEnd int64, pos time
 	if !active || pos < 0 {
 		g.finishLocked(finishClockInactive)
 	}
+	if g.state == automixOpen && g.wav != nil && g.frontier == g.plan.CutAU && g.carryWait != nil {
+		return 0, g.carryWait, true
+	}
 	if g.state == automixOpen && g.wav != nil && g.frontier == g.plan.CutAU {
-		staged := g.stage(g.plan)
-		reason := finishStageRefused
-		if staged {
-			reason = finishStage
+		if g.carryStage && pos <= 0 {
+			if paused {
+				return 0, nil, true
+			}
+			g.stageRetries++
+			if g.stageRetries < automixCarryStageRetries {
+				return 0, nil, true
+			}
+			g.finishLocked(finishOrdinary)
+		} else {
+			staged := g.stage(g.plan)
+			reason := finishStageRefused
+			if staged {
+				reason = finishStage
+			}
+			g.finishLocked(reason)
 		}
-		g.finishLocked(reason)
 	}
 	if g.state != automixOpen {
 		return segmentEnd, nil, g.state == automixOrdinary
@@ -520,7 +620,7 @@ func (g *AutomixGate) reserve(ctx context.Context, segmentEnd int64) (int64, boo
 		default:
 		}
 		pos, active := g.clock(g.generation)
-		paused := g.paused != nil && g.runway.bytes < automixMinReadBytes && g.paused()
+		paused := g.paused != nil && g.paused()
 		end, published, ok := g.tryReserve(ctx, segmentEnd, pos, active, paused)
 		if end != 0 || !ok {
 			return end, ok

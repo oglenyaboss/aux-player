@@ -30,7 +30,7 @@ type Config struct {
 	Volume *float64 `json:"volume,omitempty"`
 	// AutoMix is an explicit opt-in for beat-matched transitions; default false.
 	AutoMix bool `json:"automix,omitempty"`
-	// AutoMixCacheDir overrides the directory for AutoMix metadata, not audio.
+	// AutoMixCacheDir overrides the directory for AutoMix metadata and encrypted transition audio.
 	AutoMixCacheDir string `json:"automix_cache_dir,omitempty"`
 	// Last.fm scrobbling. LastfmAPIKey and LastfmAPISecret are typically
 	// embedded in the binary at build time via ldflags; set them manually here
@@ -92,7 +92,8 @@ func (c *Config) SetAutoMixEnabled(on bool) {
 	c.AutoMix = on
 }
 
-// ResolvedAutoMixCacheDir is the configured metadata cache or ~/.cache/aux/automix.
+// ResolvedAutoMixCacheDir is the configured AutoMix cache (metadata and
+// encrypted transitions) or ~/.cache/aux/automix.
 func (c *Config) ResolvedAutoMixCacheDir() string {
 	if c.AutoMixCacheDir != "" {
 		return c.AutoMixCacheDir

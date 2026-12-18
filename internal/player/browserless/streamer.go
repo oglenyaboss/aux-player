@@ -547,6 +547,15 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var fallbackManifest automixManifest
+	var fallbackRate int
+	var hasFallback bool
+	if gate != nil && grant.media == nil {
+		gate.mu.Lock()
+		startSeg, skipAU = gate.startSeg, gate.startSkip
+		fallbackManifest, fallbackRate, hasFallback = gate.manifest, gate.rate, true
+		gate.mu.Unlock()
+	}
 
 	w.Header().Set("Content-Type", "audio/aac")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -636,7 +645,14 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			gate = nil
 		}
 		if i == startSeg && skipAU > 0 {
-			frames, err := grant.media.manifest.segmentFrames(i, aacData, grant.rate)
+			skipManifest, skipRate := fallbackManifest, fallbackRate
+			if grant.media != nil {
+				skipManifest, skipRate = grant.media.manifest, grant.rate
+			} else if !hasFallback {
+				fail(i, "prepared AU skip", errors.New("AU skip without a manifest"))
+				return
+			}
+			frames, err := skipManifest.segmentFrames(i, aacData, skipRate)
 			if err != nil || skipAU >= len(frames) {
 				fail(i, "prepared AU skip", fmt.Errorf("AU %d outside segment", skipAU))
 				return

@@ -5,6 +5,8 @@ package browserless
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -50,32 +52,58 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	if err != nil || head.source != whole.gate.source {
 		return fail("window_b", err)
 	}
+	tailSum, headSum := sha256.Sum256(tail.pcm), sha256.Sum256(head.pcm)
+	aIn, bIn := engineInput(tail, a), engineInput(head, b)
+	keyIn := replayKeyInput{
+		AID: stableID(a), BID: stableID(b), ARend: aIn.Rendition, BRend: bIn.Rendition, Rate: rate,
+		TailStart: tail.StartSample(), TailTotal: tail.TotalSamples(), TailFrame: tail.Frames(),
+		HeadTotal: head.TotalSamples(), HeadFrame: head.Frames(),
+		TailHash: hex.EncodeToString(tailSum[:]), HeadHash: hex.EncodeToString(headSum[:]),
+	}
+	var bridge []byte
+	var recipe string
+	var aStart, aEnd, bEntry, bResume int64
+	cached := false
+	if timing, body, ok := loadReplayTransition(p.mix.cacheDir, keyIn); ok {
+		bridge, recipe = body, timing.Recipe
+		aStart, aEnd, bEntry, bResume = timing.AStart, timing.AEnd, timing.BEntry, timing.BResume
+		cached = true
+		p.debug.emitf(gen, "render_done", "recipe=%s cache=hit elapsed_ms=%d bridge_frames=%d a_end=%d b_resume=%d",
+			safeRecipe(recipe), time.Since(start).Milliseconds(), timing.BridgeFrames, aEnd, bResume)
+	}
 	workerStart := time.Now()
-	result, err := p.mix.engine.render(ctx, automix.Req{A: engineInput(tail, a), B: engineInput(head, b), CacheDir: p.mix.cacheDir, History: history})
-	if err != nil {
-		return fail("render", err)
+	if !cached {
+		result, err := p.mix.engine.render(ctx, automix.Req{A: aIn, B: bIn, CacheDir: p.mix.cacheDir, History: history})
+		if err != nil {
+			return fail("render", err)
+		}
+		defer func() { _ = result.Cleanup() }()
+		if p.debug != nil {
+			p.debug.emitf(gen, "render_done", "recipe=%s elapsed_ms=%d windows_ms=%d worker_ms=%d bridge_frames=%d peak=%.4f a_end=%d b_resume=%d%s",
+				safeRecipe(result.Recipe), time.Since(start).Milliseconds(), workerStart.Sub(start).Milliseconds(), time.Since(workerStart).Milliseconds(),
+				result.BridgeFrames, result.DecodedPeak, result.AEndSample, result.BResumeSample, automixStageTimings(result.Timings))
+		}
+		if ctx.Err() != nil || result.SampleRate != rate {
+			return fail("validate", ctx.Err())
+		}
+		bridge = mixBridgePCM(result)
+		if bridge == nil {
+			return fail("bridge", ctx.Err())
+		}
+		recipe = result.Recipe
+		aStart, aEnd, bEntry, bResume = result.AStartSample, result.AEndSample, result.BEntrySample, result.BResumeSample
 	}
-	defer func() { _ = result.Cleanup() }()
-	if p.debug != nil {
-		p.debug.emitf(gen, "render_done", "recipe=%s elapsed_ms=%d windows_ms=%d worker_ms=%d bridge_frames=%d peak=%.4f a_end=%d b_resume=%d%s",
-			safeRecipe(result.Recipe), time.Since(start).Milliseconds(), workerStart.Sub(start).Milliseconds(), time.Since(workerStart).Milliseconds(),
-			result.BridgeFrames, result.DecodedPeak, result.AEndSample, result.BResumeSample, automixStageTimings(result.Timings))
-	}
-	if ctx.Err() != nil || result.SampleRate != rate || result.AStartSample < tail.StartSample() || result.AEndSample <= result.AStartSample || result.AEndSample > tail.TotalSamples() || result.BEntrySample < 0 || result.BResumeSample <= result.BEntrySample || result.BResumeSample > int64(head.Frames()) {
+	if ctx.Err() != nil || aStart < tail.StartSample() || aEnd <= aStart || aEnd > tail.TotalSamples() || bEntry < 0 || bResume <= bEntry || bResume > int64(head.Frames()) || len(bridge) == 0 || len(bridge)%4 != 0 || recipe == "" || len(recipe) > 64 {
 		return fail("validate", ctx.Err())
 	}
-	cut := (result.AStartSample + automixEncoderTrim) / automixFramesPerAU
+	cut := (aStart + automixEncoderTrim) / automixFramesPerAU
 	first := cut*automixFramesPerAU - automixEncoderTrim - tail.StartSample()
-	last := result.AStartSample - tail.StartSample()
+	last := aStart - tail.StartSample()
 	if first < 0 || last > int64(tail.Frames()) {
 		return fail("validate", nil)
 	}
-	bridge := mixBridgePCM(result)
-	if bridge == nil {
-		return fail("bridge", ctx.Err())
-	}
 	pcm := append(bytes.Clone(tail.pcm[first*4:last*4]), bridge...)
-	remainder, err := p.streamer.PrepareAutomixRemainder(ctx, bid, b.duration, result.BResumeSample, head, automixDefaultPrerollAUs)
+	remainder, err := p.streamer.PrepareAutomixRemainder(ctx, bid, b.duration, bResume, head, automixDefaultPrerollAUs)
 	if err != nil {
 		return fail("remainder", err)
 	}
@@ -84,9 +112,18 @@ func (p *Player) renderMix(ctx context.Context, m *mixPlayback, whole *mixInput,
 	if child == nil {
 		return fail("tail", ctx.Err())
 	}
-	published := g.publish(cut, result.AEndSample, pcm, remainder, child.gate, result.Recipe, tail)
+	published := g.publish(cut, aEnd, pcm, remainder, child.gate, recipe, tail)
 	if published {
-		p.debug.emitf(gen, "publish", "result=accepted recipe=%s elapsed_ms=%d", safeRecipe(result.Recipe), time.Since(start).Milliseconds())
+		p.debug.emitf(gen, "publish", "result=accepted recipe=%s elapsed_ms=%d", safeRecipe(recipe), time.Since(start).Milliseconds())
+		pair := replayPairKey(keyIn.AID, keyIn.BID)
+		if cached {
+			p.recordReplayHint(pair, replayCutSample(aStart))
+		} else if storeReplayTransition(p.mix.cacheDir, keyIn, replayTiming{
+			Recipe: recipe, AStart: aStart, AEnd: aEnd, BEntry: bEntry, BResume: bResume,
+			BridgeFrames: len(bridge) / 4,
+		}, bridge) {
+			p.recordReplayHint(pair, replayCutSample(aStart))
+		}
 	} else {
 		p.debug.emitf(gen, "publish", "result=rejected elapsed_ms=%d", time.Since(start).Milliseconds())
 	}

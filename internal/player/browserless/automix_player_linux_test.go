@@ -131,7 +131,6 @@ type mixFixture struct {
 
 func newMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
-	t.Setenv("AUX_NULL_AUDIO", "1")
 	return newNullMixFixture(t, rate)
 }
 
@@ -151,6 +150,9 @@ func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 
 func newConfiguredMixFixture(t *testing.T, rate int, enabled bool, groupsA, groupsB []int) *mixFixture {
 	t.Helper()
+	if os.Getenv("AUX_NULL_AUDIO") != "1" {
+		t.Setenv("AUX_NULL_AUDIO", "1")
+	}
 	a := newAutomixWindowFixture(t, rate, groupsA)
 	b := newAutomixToneFixture(t, a.server, rate, groupsB, 770)
 	c := newAutomixToneFixture(t, a.server, rate, []int{45}, 900)

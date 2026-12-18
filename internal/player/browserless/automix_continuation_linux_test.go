@@ -319,8 +319,13 @@ func TestAutoMixPlayerPlayedHistory(t *testing.T) {
 		t.Fatal("duplicate boundary or incorrect five-entry history")
 	}
 	_ = f.p.PlayQueueIndex(0)
-	if r := awaitCommit(t, f.requests); !slices.Equal(r.History, want) {
-		t.Fatalf("new request history %v", r.History)
+	bridge2 := awaitCommit(t, f.sink.marks)
+	f.p.handleMixBoundary(bridge2)
+	b2 := awaitCommit(t, f.sink.marks)
+	f.p.handleMixBoundary(b2)
+	wantReplay := append([]string{"echo_out_djm"}, want[:4]...)
+	if !slices.Equal(f.history(), wantReplay) || len(f.requests) != 0 {
+		t.Fatalf("same pair did not replay from cache: history %v requests=%d", f.history(), len(f.requests))
 	}
 }
 

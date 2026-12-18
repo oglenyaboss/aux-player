@@ -9,6 +9,7 @@ import (
 
 	"github.com/oglenyaboss/aux-player/internal/automix"
 	"github.com/oglenyaboss/aux-player/internal/player"
+	"github.com/oglenyaboss/aux-player/internal/provider"
 )
 
 type mixSink interface {
@@ -52,8 +53,22 @@ type mixBoundary struct {
 }
 
 type mixInput struct {
-	gate *AutomixGate
-	prep *preparedNext
+	gate             *AutomixGate
+	prep             *preparedNext
+	carried          *carriedMix
+	carriedChild     *mixInput
+	carriedRemainder Remainder
+}
+
+type carriedMix struct {
+	cutAU       int64
+	aEnd        int64
+	pcm         []byte
+	recipe      string
+	digests     segmentDigests
+	remainder   Remainder
+	prep        *preparedNext
+	releaseGate *AutomixGate
 }
 
 func (i *mixInput) release() {
@@ -87,6 +102,32 @@ type mixState struct {
 	generation  uint64
 	active      *mixPlayback
 	history     []string
+	replayHints map[string]int64
+}
+
+func (p *Player) recordReplayHint(pair string, cutSample int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mix.replayHints == nil {
+		p.mix.replayHints = make(map[string]int64)
+	}
+	if p.mix.replayHints[pair] < cutSample {
+		p.mix.replayHints[pair] = cutSample
+	}
+}
+
+func stableID(p *preparedNext) string {
+	if p == nil {
+		return ""
+	}
+	return stableTrackID(p.track)
+}
+
+func stableTrackID(t provider.Track) string {
+	if t.CatalogID != "" {
+		return t.CatalogID
+	}
+	return t.ID
 }
 
 func (p *Player) initMix(engine mixEngine) {
@@ -95,7 +136,8 @@ func (p *Player) initMix(engine mixEngine) {
 		p.debug.emitf(0, "sink", "supported=off enabled=%s ready=%s", automixEnabledName(p.cfg.AutoMixEnabled()), automixReadinessName(p.mix.readiness))
 		return
 	}
-	p.mix = mixState{sink: sink, engine: engine, cacheDir: p.cfg.ResolvedAutoMixCacheDir()}
+	cacheDir := p.cfg.ResolvedAutoMixCacheDir()
+	p.mix = mixState{sink: sink, engine: engine, cacheDir: cacheDir, replayHints: scanReplayHints(cacheDir)}
 	sink.onMixBoundary(p.handleMixBoundary)
 	on := p.cfg.AutoMixEnabled()
 	p.debug.emitf(0, "sink", "supported=on enabled=%s ready=unchecked", automixEnabledName(on))
@@ -172,14 +214,59 @@ func (p *Player) detachMixLocked() *mixPlayback {
 	return m
 }
 
-func (p *Player) retireLoserLocked(m *mixPlayback) bool {
+func (p *Player) prepStaleLocked(prep *preparedNext) bool {
+	if prep == nil {
+		return false
+	}
+	if prep.removed || prep.idx < 0 || prep.idx >= len(p.queue) || p.queue[prep.idx].ID != prep.track.ID {
+		return true
+	}
+	if p.state.ShuffleMode {
+		return false
+	}
+	idx, _, ok := p.candidateLocked(false)
+	return !ok || prep.idx != idx
+}
+
+func (p *Player) activeChildStaleLocked() bool {
+	m := p.mix.active
+	if m == nil {
+		return false
+	}
+	return p.prepStaleLocked(m.wholePrep()) || p.prepStaleLocked(m.tailPrep())
+}
+
+func (m *mixPlayback) wholePrep() *preparedNext {
+	if m == nil || m.whole == nil {
+		return nil
+	}
+	return m.whole.prep
+}
+
+func (m *mixPlayback) tailPrep() *preparedNext {
+	if m == nil || m.tail == nil {
+		return nil
+	}
+	return m.tail.prep
+}
+
+func (p *Player) retireLoserLocked(m *mixPlayback, fallback *preparedNext) bool {
 	if _, won := m.gate.Committed(); won {
 		m.whole.release()
 		m.whole = nil
 		return true
 	}
 	if m.tail != nil {
-		p.mix.sink.WithdrawAutoMixInput(m.gate.generation, m.tail.gate.generation, "")
+		uri := ""
+		if fallback != nil {
+			uri = fallback.streamURL
+		}
+		if p.mix.sink.WithdrawAutoMixInput(m.gate.generation, m.tail.gate.generation, uri) && fallback != nil {
+			p.rememberStagedLocked(fallback)
+			if p.sink != nil {
+				p.sink.SetNextURI(fallback.streamURL)
+			}
+		}
 		m.tail.release()
 		m.tail = nil
 	}
@@ -195,7 +282,11 @@ func (p *Player) disarmPairLocked(keepFallback bool) bool {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	if p.retireLoserLocked(m) {
+	var fallback *preparedNext
+	if keepFallback && m.whole == nil && m.tail != nil && !p.prepStaleLocked(m.tail.prep) {
+		fallback = m.tail.prep
+	}
+	if p.retireLoserLocked(m, fallback) {
 		if !p.canArmMixLocked() {
 			m.tail.gate.Disarm()
 		}
@@ -223,8 +314,15 @@ func (p *Player) disarmPairLocked(keepFallback bool) bool {
 }
 
 func (p *Player) refreshPairLocked() bool {
+	if p.mix.active == nil {
+		return true
+	}
+	if p.activeChildStaleLocked() {
+		p.disarmPairLocked(false)
+		return true
+	}
 	prep := p.prefetchPrep
-	if p.mix.active == nil || prep == nil {
+	if prep == nil {
 		return true
 	}
 	idx := prep.idx
@@ -271,7 +369,7 @@ func (p *Player) armMixLocked(prep *preparedNext, from Remainder) *mixInput {
 		return nil
 	}
 	p.debug.emitf(m.generation, "arm", "role=%s rate=%d", role, g.rate)
-	return &mixInput{g, prep}
+	return &mixInput{gate: g, prep: prep}
 }
 
 func (p *Player) openPrepared(prep preparedNext) {
@@ -310,7 +408,104 @@ func (p *Player) openPrepared(prep preparedNext) {
 
 func (p *Player) nextSlotFreeLocked() bool {
 	m := p.mix.active
-	return m == nil || m.whole == nil && !p.committedMixLocked()
+	if m == nil {
+		return true
+	}
+	_, published := m.gate.Published()
+	return m.whole == nil && !published && !p.committedMixLocked()
+}
+
+func (p *Player) captureCarriedLocked(old *mixPlayback, input *mixInput, nextID string, nextIdx int, requestedSample int64) {
+	if old == nil || old.gate == input.gate || old.gate.track != input.gate.track || old.gate.source != input.gate.source {
+		return
+	}
+	plan, pcm, digests, target, ok := old.gate.publishedCarry()
+	if !ok || plan.CutAU*automixFramesPerAU-automixEncoderTrim <= requestedSample {
+		return
+	}
+	var from remainderGrant
+	var bPrep *preparedNext
+	if old.tail != nil && old.tail.prep != nil {
+		from, bPrep = old.tail.gate.sourceGrant(), old.tail.prep
+	} else if target.media != nil && old.whole != nil {
+		from, bPrep = target, old.whole.prep
+	}
+	if from.media == nil || bPrep == nil || stableID(bPrep) != nextID || bPrep.removed ||
+		bPrep.idx != nextIdx || bPrep.idx < 0 || bPrep.idx >= len(p.queue) || p.queue[bPrep.idx].ID != bPrep.track.ID ||
+		from.streamID != streamIDFromURL(bPrep.streamURL) || from.rate != input.gate.rate ||
+		plan.Remainder.Rate() != input.gate.rate || plan.Remainder.StreamID() != from.streamID ||
+		input.gate.manifest.verifyTerminal && len(digests) == 0 {
+		return
+	}
+	fresh, ok := p.streamer.freshRemainderGrant(from)
+	if !ok {
+		return
+	}
+	carried := &carriedMix{
+		cutAU: plan.CutAU, aEnd: plan.AEndSample, pcm: pcm, recipe: plan.Recipe,
+		digests: digests, remainder: fresh, prep: bPrep,
+	}
+	if old.whole != nil {
+		carried.releaseGate = old.whole.gate
+	}
+	input.carried = carried
+}
+
+func (p *Player) prepareCarryLocked(active *mixPlayback, input *mixInput) {
+	c := input.carried
+	input.carried = nil
+	if c == nil {
+		return
+	}
+	fail := func(child *mixInput) {
+		if child != nil {
+			child.release()
+		}
+		p.streamer.RevokeAutomixRemainder(c.remainder)
+	}
+	if c.releaseGate != nil {
+		c.releaseGate.Release()
+	}
+	child := p.armMixLocked(c.prep, c.remainder)
+	if child == nil {
+		fail(nil)
+		return
+	}
+	if !input.gate.publishCarried(c.cutAU, c.aEnd, c.pcm, c.remainder, child.gate, c.recipe, c.digests) {
+		fail(child)
+		return
+	}
+	p.streamer.RevokeAutomixRemainder(c.remainder)
+	active.tail = child
+	input.carriedChild, input.carriedRemainder = child, c.remainder
+}
+
+func (p *Player) registerCarriedLocked(active *mixPlayback, input *mixInput) {
+	child := input.carriedChild
+	input.carriedChild = nil
+	if child == nil {
+		return
+	}
+	if active.tail != child {
+		input.gate.releaseCarryWait()
+		return
+	}
+	if !p.mix.sink.registerMixTail(input.gate.generation, child.gate, input.carriedRemainder) {
+		active.tail = nil
+		child.release()
+		input.gate.Disarm()
+		input.gate.releaseCarryWait()
+		return
+	}
+	input.gate.releaseCarryWait()
+	p.jobs.Go(func() {
+		<-input.gate.Done()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.mix.active == active {
+			p.retireLoserLocked(active, nil)
+		}
+	})
 }
 
 func (p *Player) stagePreparedLocked(prep *preparedNext) {
@@ -340,6 +535,9 @@ func (p *Player) startMixRenderLocked() {
 	if m == nil || m.whole == nil || m.cancel != nil || !p.canArmMixLocked() || p.mix.readiness != mixReady {
 		return
 	}
+	if _, published := m.gate.Published(); published {
+		return
+	}
 	w := m.whole
 	a, b := m.prep, w.prep
 	if a.track.CatalogID == b.track.CatalogID || a.streamURL == b.streamURL || m.gate.rate != w.gate.rate || p.curStreamURL != a.streamURL || p.nextPrep != b || b.removed || b.idx < 0 || b.idx >= len(p.queue) || p.queue[b.idx].ID != b.track.ID {
@@ -363,7 +561,7 @@ func (p *Player) startMixRenderLocked() {
 		p.debug.emitf(gen, "watch", "committed=%t reason=%s", committed, safeAutomixFinish(reason))
 		p.mu.Lock()
 		if p.mix.active == m {
-			p.retireLoserLocked(m)
+			p.retireLoserLocked(m, nil)
 		}
 		p.mu.Unlock()
 	})
@@ -432,13 +630,17 @@ func (p *Player) handleMixBoundary(e mixBoundary) {
 		p.mu.Unlock()
 		return
 	}
-	m.boundary = e
-	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, e.source, e.running.Milliseconds())
+	source := e.source
+	if e.phase == mixBridge {
+		source += m.gate.seekBase()
+	}
+	m.boundary = mixBoundary{generation: e.generation, phase: e.phase, source: source, running: e.running}
+	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, source, e.running.Milliseconds())
 	if e.phase == mixBridge {
 		p.state.AutoMixing = true
 		h := p.mix.history
 		p.mix.history = append([]string{c.Recipe}, h[:min(len(h), 4)]...)
-		p.state.Position = samplesDuration(e.source, m.gate.rate)
+		p.state.Position = samplesDuration(source, m.gate.rate)
 	} else {
 		p.promoteMixLocked(m.tail)
 	}
