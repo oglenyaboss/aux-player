@@ -347,6 +347,9 @@ func TestAUXExplicitRestrictedNotice(t *testing.T) {
 	if m.errMsg != want {
 		t.Fatalf("errMsg = %q, want %q", m.errMsg, want)
 	}
+	if m.vibeAIP.m.lastErr != want {
+		t.Errorf("lastErr = %q, want the routed notice %q so the generic tick does not duplicate it", m.vibeAIP.m.lastErr, want)
+	}
 	base := time.Now()
 	found := false
 	for i := 0; i < 40 && !found; i++ {
@@ -356,4 +359,63 @@ func TestAUXExplicitRestrictedNotice(t *testing.T) {
 	if !found {
 		t.Errorf("frame without the explicit notice:\n%s", auxFrame(m, 110, 32))
 	}
+}
+
+func TestWaitForStatePreservesExplicitSkip(t *testing.T) {
+	ch := make(chan player.State, 2)
+	ch <- player.State{Error: player.ExplicitRestrictedError, SkippedID: "1", Track: &provider.Track{ID: "1", Title: "One"}}
+	ch <- player.State{Loading: true, Track: &provider.Track{ID: "2", Title: "Two"}}
+	first, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || first.Error != player.ExplicitRestrictedError || first.SkippedID != "1" {
+		t.Fatalf("first delivered = %+v, want the explicit skip", first)
+	}
+	second, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || second.Track == nil || second.Track.ID != "2" || !second.Loading {
+		t.Fatalf("second delivered = %+v, want loading track 2 still available", second)
+	}
+}
+
+func TestAUXExplicitNoticeHeldUntilPlay(t *testing.T) {
+	m := auxModel(t, newMockPlayer(), nil, Options{})
+	vibeAITypeText(m, "jazz")
+	gen := m.vibeAI.gen
+	acceptPick(m, gen, "1", "A", "One")
+	start := time.Now()
+	tick := func(i int) { m.Update(stageTickMsg(start.Add(time.Duration(i) * 100 * time.Millisecond))) }
+	for i := 1; i <= 26; i++ {
+		tick(i)
+	}
+	m.Update(playerStateMsg{Error: player.ExplicitRestrictedError, SkippedID: "1", Track: &provider.Track{ID: "1", Title: "One"}})
+	tick(27)
+	m.handleVibeAIMsg(vibeAIDoneMsg{gen: gen, tracks: vibeTracks(), elapsed: time.Second})
+	want := stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+	st := m.vibeAIP.m.st
+	for i := 28; i < 500; i++ {
+		tick(i)
+		if st.Phase() == stage.PhPlay && strings.Contains(auxFrame(m, 110, 32), want) {
+			return
+		}
+	}
+	t.Fatal("explicit notice never became visible in play")
+}
+
+func TestAUXExplicitNoticeInMusicPalette(t *testing.T) {
+	m, _ := musicTestModel(t, newMusicProvider())
+	m.width, m.height = 110, 32
+	openFavorites(t, m)
+	musicFeed(t, m, press(m, "down"))
+	musicFeed(t, m, press(m, "enter"))
+	musicStep(m, 1)
+	if !m.vibeAIP.m.st.MusicOpen() {
+		t.Fatal("music palette must be open")
+	}
+	m.Update(playerStateMsg{Error: player.ExplicitRestrictedError, SkippedID: "i.2", Track: &provider.Track{ID: "i.2", Title: "Song", Artist: "Artist"}})
+	start := time.Now()
+	for i := 1; i <= 40; i++ {
+		m.Update(stageTickMsg(start.Add(time.Duration(i) * 100 * time.Millisecond)))
+		if strings.Contains(auxFrame(m, 110, 32), "music.apple.com") {
+			return
+		}
+	}
+	t.Error("explicit notice never became visible over the music palette")
 }

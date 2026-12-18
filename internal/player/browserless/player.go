@@ -488,6 +488,9 @@ func (p *Player) playTrack(t provider.Track) {
 				}
 				s.SkippedID = skippedID
 				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll || p.state.ShuffleMode)
+				if explicit && !hasMore {
+					p.ended = true
+				}
 				p.mu.Unlock()
 				p.bcast.SendLog(s, logMsg)
 				if hasMore {

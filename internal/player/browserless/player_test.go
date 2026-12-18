@@ -256,6 +256,7 @@ func unavailableTestPlayer(t *testing.T, body string, tracks []provider.Track) (
 	t.Cleanup(func() { _ = streamer.Close() })
 
 	p := &Player{cfg: cfg, licClient: lic, streamer: streamer, sink: noopSink{}, queue: tracks}
+	t.Cleanup(p.bcast.Close)
 	return p, p.Subscribe()
 }
 
@@ -322,6 +323,30 @@ func TestPlayTrack_GenericUnavailableHasNoExplicitDiagnostic(t *testing.T) {
 		case <-deadline:
 			t.Fatal("timed out waiting for generic SkippedID broadcast")
 		}
+	}
+}
+
+func TestPlayTrack_Explicit3082ExhaustedQueueEndsForAppend(t *testing.T) {
+	p, sub := unavailableTestPlayer(t, `{"failureType":"3082"}`, nil)
+	if err := p.SetQueue([]string{"1"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	skipped := false
+	for !skipped {
+		select {
+		case st := <-sub:
+			skipped = st.SkippedID == "1"
+		case <-deadline:
+			t.Fatal("timed out waiting for explicit skip broadcast")
+		}
+	}
+	if err := p.AppendQueue([]string{"2"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := p.GetState()
+	if st.Track == nil || st.Track.ID != "2" {
+		t.Errorf("after append to exhausted queue: Track = %+v, want track 2 started", st.Track)
 	}
 }
 
