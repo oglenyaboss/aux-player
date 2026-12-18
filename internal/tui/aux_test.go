@@ -329,3 +329,31 @@ func TestAUXRestrictedSkips(t *testing.T) {
 		t.Errorf("errMsg = %q, want none: a restricted track is skipped silently", m.errMsg)
 	}
 }
+
+func TestAUXExplicitRestrictedNotice(t *testing.T) {
+	mp := newMockPlayer()
+	m := auxModel(t, mp, nil, Options{})
+	stageIntoPlayer(m)
+	m.stateCh = nil
+	_, cmd := m.Update(playerStateMsg{
+		Error: player.ExplicitRestrictedError,
+		Track: &provider.Track{ID: "111", Title: "Explicit Song", Artist: "Artist"},
+	})
+	runAll(cmd)
+	if mp.nextCalled {
+		t.Error("explicit restriction must leave advancement to the browserless player: TUI Next must not be called")
+	}
+	want := stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+	if m.errMsg != want {
+		t.Fatalf("errMsg = %q, want %q", m.errMsg, want)
+	}
+	base := time.Now()
+	found := false
+	for i := 0; i < 40 && !found; i++ {
+		m.handleVibeAIMsg(stageTickMsg(base.Add(time.Duration(i+1) * 100 * time.Millisecond)))
+		found = strings.Contains(ansi.Strip(m.vibeAIP.m.Frame(110, 32)), want)
+	}
+	if !found {
+		t.Errorf("frame without the explicit notice:\n%s", auxFrame(m, 110, 32))
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/library"
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/tui/art"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
 )
@@ -251,7 +252,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					title = s.Track.Artist + " — " + s.Track.Title
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
-				if m.player != nil {
+				if s.Error == player.ExplicitRestrictedError {
+					m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+					m.errExpiry = time.Now().Add(4 * time.Second)
+				} else if m.player != nil {
 					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
 				}
 			} else {

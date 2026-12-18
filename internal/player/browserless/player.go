@@ -476,14 +476,20 @@ func (p *Player) playTrack(t provider.Track) {
 				if skippedID == "" {
 					skippedID = catalogID
 				}
+				explicit := errors.Is(err, license.ErrExplicitRestricted)
 				p.mu.Lock()
 				p.state.Loading = false
 				s := p.state
 				s.Error = "CONTENT_RESTRICTED: " + err.Error()
+				logMsg := "[skip] " + skippedID
+				if explicit {
+					s.Error = player.ExplicitRestrictedError
+					logMsg = "[skip] explicit restriction (failureType 3082): " + skippedID
+				}
 				s.SkippedID = skippedID
 				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll || p.state.ShuffleMode)
 				p.mu.Unlock()
-				p.bcast.SendLog(s, "[skip] "+skippedID)
+				p.bcast.SendLog(s, logMsg)
 				if hasMore {
 					_ = p.Next()
 				}
