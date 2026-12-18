@@ -14,6 +14,7 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/chatgpt"
 	"github.com/oglenyaboss/aux-player/internal/config"
 	"github.com/oglenyaboss/aux-player/internal/openurl"
+	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/vibeai"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
@@ -78,6 +79,14 @@ func (m *Model) signedIn() bool {
 	return err == nil && s.LoggedIn()
 }
 
+func (m *Model) autoMixController() player.AutoMixController {
+	c, ok := m.player.(player.AutoMixController)
+	if !ok || !c.AutoMixSupported() {
+		return nil
+	}
+	return c
+}
+
 func (m *Model) saveConfig() {
 	if err := m.cfg.Save(""); err != nil {
 		m.appendLog(fmt.Sprintf("[vibe] config save error: %v", err))
@@ -100,7 +109,12 @@ func (m *Model) settingsInfo() stage.SettingsInfo {
 		Apple:    cfg.AppleUserToken != "",
 		Lastfm:   cfg.LastfmSessionKey != "",
 		Discord:  cfg.DiscordRPCEnabled(),
+		AutoMix:  cfg.AutoMixEnabled(),
 		Error:    m.settingsErr,
+	}
+	if c, ok := m.player.(player.AutoMixController); ok {
+		info.AutoMixCapable = true
+		info.AutoMixSupported = c.AutoMixSupported()
 	}
 	if info.Lang == "" {
 		info.Lang = stage.DefaultLang()

@@ -39,12 +39,13 @@ type Result struct {
 }
 
 const (
-	fileVersion      = 1
-	countProbeWindow = 6 * time.Hour
-	recheckInterval  = 15 * time.Minute
-	catalogAlbumTTL  = 30 * 24 * time.Hour
-	ownerTTL         = 30 * 24 * time.Hour
-	hashLen          = 16
+	fileVersion            = 1
+	catalogPlaylistVersion = 2
+	countProbeWindow       = 6 * time.Hour
+	recheckInterval        = 15 * time.Minute
+	catalogAlbumTTL        = 30 * 24 * time.Hour
+	ownerTTL               = 30 * 24 * time.Hour
+	hashLen                = 16
 )
 
 // counter is the optional provider capability the store type-asserts.
@@ -147,6 +148,17 @@ func (s *Store) path(k Kind, id string) string {
 
 func entryKey(k Kind, id string) string {
 	return string(k) + "\x00" + id
+}
+
+func isCatalogPlaylist(k Kind, id string) bool {
+	return k == Playlist && strings.HasPrefix(id, "pl.")
+}
+
+func expectedVersion(k Kind, id string) int {
+	if isCatalogPlaylist(k, id) {
+		return catalogPlaylistVersion
+	}
+	return fileVersion
 }
 
 func validate(k Kind, id string) error {
@@ -287,7 +299,7 @@ func (s *Store) refresh(ctx context.Context, k Kind, id, key string, force bool)
 			songs, err = s.prov.GetAlbumTracks(ctx, id)
 		}
 	case Playlist:
-		if strings.HasPrefix(id, "pl.") {
+		if isCatalogPlaylist(k, id) {
 			songs, err = s.prov.GetCatalogPlaylistTracks(ctx, id)
 		} else {
 			songs, err = s.prov.GetPlaylistTracks(ctx, id)
@@ -325,7 +337,7 @@ func (s *Store) refresh(ctx context.Context, k Kind, id, key string, force bool)
 	}
 
 	e := &entry{
-		Version:   fileVersion,
+		Version:   expectedVersion(k, id),
 		Fetched:   now,
 		Checked:   now,
 		Songs:     songs,
@@ -463,7 +475,7 @@ func (s *Store) readDisk(k Kind, id string) *entry {
 		return nil
 	}
 	var e entry
-	if err := json.Unmarshal(data, &e); err != nil || e.Version != fileVersion {
+	if err := json.Unmarshal(data, &e); err != nil || e.Version != expectedVersion(k, id) {
 		return nil
 	}
 	return &e

@@ -14,6 +14,9 @@ typedef struct cdm_context cdm_context_t;
 // Returns NULL on failure.
 cdm_context_t* cdm_context_create(const char* library_path);
 
+// cdm_context_interface_version returns the CDM interface used by the context.
+int cdm_context_interface_version(const cdm_context_t* ctx);
+
 // cdm_context_set_server_certificate sets the Widevine server certificate.
 // Returns 0 on success, negative error code on failure.
 int cdm_context_set_server_certificate(cdm_context_t* ctx, const uint8_t* cert_data, uint32_t cert_size);

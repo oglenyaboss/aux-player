@@ -5,8 +5,8 @@
 #include <vector>
 #include <chrono>
 #include <cstring>
-#include <cstdio>
 #include <dlfcn.h>
+#include <map>
 #include <mutex>
 #include <condition_variable>
 #include <cstdlib>
@@ -82,6 +82,16 @@ public:
     }
 };
 
+struct ChallengeRequest {
+    uint32_t promiseId;
+    std::string sessionId;
+    std::map<std::string, std::vector<uint8_t>> messages;
+
+    bool ready() const {
+        return !sessionId.empty() && messages.count(sessionId) != 0;
+    }
+};
+
 class HostImpl : public cdm::Host_10, public cdm::Host_11 {
 public:
     std::mutex cv_m;
@@ -91,9 +101,9 @@ public:
 
     bool initialized = false;
     bool init_reported = false;
-    std::string sessionId;
-    std::vector<uint8_t> sessionMessage;
-    bool hasMessage = false;
+    uint32_t nextChallengePromise = 4;
+    ChallengeRequest* challenge = nullptr;
+    unsigned pendingPlatformChallenges = 0;
     bool updateResolved = false;
     bool updateFailed = false;
     bool certResolved = false;
@@ -121,7 +131,8 @@ public:
 
     void OnResolveNewSessionPromise(uint32_t promise_id, const char* session_id, uint32_t session_id_size) override {
         std::lock_guard<std::mutex> lk(cv_m);
-        sessionId = std::string(session_id, session_id_size);
+        if (!challenge || challenge->promiseId != promise_id || !challenge->sessionId.empty() || !session_id_size) return;
+        challenge->sessionId.assign(session_id, session_id_size);
         msg_cv.notify_all();
     }
 
@@ -137,9 +148,6 @@ public:
     }
 
     void OnRejectPromise(uint32_t promise_id, cdm::Exception exception, uint32_t system_code, const char* error_message, uint32_t error_message_size) override {
-        fprintf(stderr, "aux-cdm: OnRejectPromise promise=%u exception=%d system=%u msg=%.*s\n",
-                promise_id, static_cast<int>(exception), system_code,
-                static_cast<int>(error_message_size), error_message ? error_message : "");
         std::lock_guard<std::mutex> lk(cv_m);
         if (promise_id == 1) {
             certFailed = true;
@@ -152,8 +160,10 @@ public:
 
     void OnSessionMessage(const char* session_id, uint32_t session_id_size, cdm::MessageType message_type, const char* message, uint32_t message_size) override {
         std::lock_guard<std::mutex> lk(cv_m);
-        sessionMessage.assign(message, message + message_size);
-        hasMessage = true;
+        if (!challenge || message_type != cdm::kLicenseRequest || !session_id_size) return;
+        std::string id(session_id, session_id_size);
+        if (!challenge->sessionId.empty() && id != challenge->sessionId) return;
+        challenge->messages.emplace(id, std::vector<uint8_t>(message, message + message_size));
         msg_cv.notify_all();
     }
 
@@ -170,7 +180,11 @@ public:
 
     void OnSessionClosed(const char* session_id, uint32_t session_id_size) override {}
 
-    void SendPlatformChallenge(const char* service_id, uint32_t service_id_size, const char* challenge, uint32_t challenge_size) override {}
+    void SendPlatformChallenge(const char*, uint32_t, const char*, uint32_t) override {
+        std::lock_guard<std::mutex> lk(cv_m);
+        ++pendingPlatformChallenges;
+        msg_cv.notify_all();
+    }
 
     void EnableOutputProtection(uint32_t desired_protection_mask) override {}
 
@@ -214,7 +228,6 @@ cdm_context_t* cdm_context_create(const char* library_path) {
 
     void* handle = load_library(library_path);
     if (!handle) {
-        fprintf(stderr, "aux-cdm: dlopen(%s) failed: %s\n", library_path, dlerror());
         return nullptr;
     }
 
@@ -229,7 +242,6 @@ cdm_context_t* cdm_context_create(const char* library_path) {
     }
 
     if (!create_cdm) {
-        fprintf(stderr, "aux-cdm: CreateCdmInstance symbol missing in %s\n", library_path);
         unload_library(handle);
         return nullptr;
     }
@@ -247,10 +259,8 @@ cdm_context_t* cdm_context_create(const char* library_path) {
         ctx->cdm11 = static_cast<cdm::ContentDecryptionModule_11*>(raw);
     } else {
         // ARM64 Linux Widevine builds advertise CDM interface 10 only.
-        fprintf(stderr, "aux-cdm: CDM interface 11 unavailable for %s, trying 10\n", library_path);
         raw = create_cdm(10, key_system.data(), static_cast<uint32_t>(key_system.size()), GetCdmHostCallback, &ctx->host);
         if (!raw) {
-            fprintf(stderr, "aux-cdm: CreateCdmInstance returned NULL for interfaces 11 and 10 in %s\n", library_path);
             delete ctx;
             unload_library(handle);
             return nullptr;
@@ -276,8 +286,6 @@ cdm_context_t* cdm_context_create(const char* library_path) {
         init_ok = ctx->host.initialized;
     }
     if (!reported || !init_ok) {
-        if (!reported) fprintf(stderr, "aux-cdm: CDM did not call OnInitialized within 5s (%s)\n", library_path);
-        else fprintf(stderr, "aux-cdm: CDM reported initialization failure (%s)\n", library_path);
         if (ctx->cdm11) ctx->cdm11->Destroy();
         else ctx->cdm10->Destroy();
         delete ctx;
@@ -286,6 +294,11 @@ cdm_context_t* cdm_context_create(const char* library_path) {
     }
 
     return ctx;
+}
+
+int cdm_context_interface_version(const cdm_context_t* ctx) {
+    if (!ctx) return 0;
+    return ctx->cdm11 ? 11 : 10;
 }
 
 int cdm_context_set_server_certificate(cdm_context_t* ctx, const uint8_t* cert_data, uint32_t cert_size) {
@@ -319,14 +332,6 @@ int cdm_context_generate_challenge(
 ) {
     if (!ctx || (!ctx->cdm11 && !ctx->cdm10) || !kid || kid_size != 16) return -1;
 
-    // Reset host session state
-    {
-        std::lock_guard<std::mutex> lk(ctx->host.cv_m);
-        ctx->host.sessionId.clear();
-        ctx->host.sessionMessage.clear();
-        ctx->host.hasMessage = false;
-    }
-
     // Widevine PSSH header box (52 bytes) matching MusicKit v3 generatePSSH:
     //   [0..3]   size = 52 (32-byte box header + 4-byte protobuf prefix + 16-byte KID)
     //   [4..7]   "pssh"
@@ -346,15 +351,22 @@ int cdm_context_generate_challenge(
     };
     pssh.insert(pssh.end(), kid, kid + kid_size);
 
+    ChallengeRequest request{};
+    {
+        std::lock_guard<std::mutex> lk(ctx->host.cv_m);
+        if (ctx->host.challenge || !ctx->host.nextChallengePromise) return -1;
+        request.promiseId = ctx->host.nextChallengePromise++;
+        ctx->host.challenge = &request;
+    }
     if (ctx->cdm11) ctx->cdm11->CreateSessionAndGenerateRequest(
-        2,
+        request.promiseId,
         cdm::SessionType::kTemporary,
         cdm::InitDataType::kCenc,
         pssh.data(),
         static_cast<uint32_t>(pssh.size())
     );
     else ctx->cdm10->CreateSessionAndGenerateRequest(
-        2,
+        request.promiseId,
         cdm::SessionType::kTemporary,
         cdm::InitDataType::kCenc,
         pssh.data(),
@@ -363,25 +375,32 @@ int cdm_context_generate_challenge(
 
     {
         std::unique_lock<std::mutex> lk(ctx->host.cv_m);
-        bool ok = ctx->host.msg_cv.wait_for(lk, std::chrono::seconds(5), [&]{
-            return ctx->host.hasMessage && !ctx->host.sessionId.empty();
-        });
-        if (!ok) {
-            return -2;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ctx->host.msg_cv.wait_until(lk, deadline, [&]{
+            return ctx->host.pendingPlatformChallenges || request.ready();
+        })) {
+            if (!ctx->host.pendingPlatformChallenges || std::chrono::steady_clock::now() >= deadline) break;
+            --ctx->host.pendingPlatformChallenges;
+            lk.unlock();
+            const cdm::PlatformChallengeResponse unavailable{};
+            if (ctx->cdm11) ctx->cdm11->OnPlatformChallengeResponse(unavailable);
+            else ctx->cdm10->OnPlatformChallengeResponse(unavailable);
+            lk.lock();
         }
-    }
 
-    {
-        std::lock_guard<std::mutex> lk(ctx->host.cv_m);
-        *out_challenge_size = static_cast<uint32_t>(ctx->host.sessionMessage.size());
+        ctx->host.challenge = nullptr;
+        if (ctx->host.pendingPlatformChallenges || !request.ready()) return -2;
+
+        const auto& message = request.messages.at(request.sessionId);
+        *out_challenge_size = static_cast<uint32_t>(message.size());
         *out_challenge = static_cast<uint8_t*>(std::malloc(*out_challenge_size));
         if (!*out_challenge) {
             return -3;
         }
-        std::memcpy(*out_challenge, ctx->host.sessionMessage.data(), *out_challenge_size);
+        std::memcpy(*out_challenge, message.data(), *out_challenge_size);
 
-        *out_session_id = static_cast<char*>(std::malloc(ctx->host.sessionId.size() + 1));
-        if (*out_session_id) std::memcpy(*out_session_id, ctx->host.sessionId.c_str(), ctx->host.sessionId.size() + 1);
+        *out_session_id = static_cast<char*>(std::malloc(request.sessionId.size() + 1));
+        if (*out_session_id) std::memcpy(*out_session_id, request.sessionId.c_str(), request.sessionId.size() + 1);
         if (!*out_session_id) {
             std::free(*out_challenge);
             *out_challenge = nullptr;

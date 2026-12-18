@@ -34,6 +34,17 @@ const (
 // chose to repeat.
 var favoritesPageParams = url.Values{"limit": {"100"}, "extend": {"inFavorites"}, "sort": {"-dateAdded"}}
 
+// ErrNoCatalogMatch marks a library song Apple has no catalog copy for.
+var ErrNoCatalogMatch = errors.New("library song has no Apple Music catalog equivalent")
+
+// APIError is a non-2xx answer from the Apple Music API.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string { return e.Message }
+
 // resolveURL turns an endpoint into the URL to request. A relative endpoint
 // is joined to base. An absolute one, which is how Apple's "next" pagination
 // links may arrive, is accepted only on base's own scheme and host: every
@@ -143,9 +154,12 @@ func (a *AppleProvider) do(req *http.Request, dst any) error {
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s", formatAPIError(resp.StatusCode, resp.Status, body))
+		return &APIError{Status: resp.StatusCode, Message: formatAPIError(resp.StatusCode, resp.Status, body)}
+	}
+	if readErr != nil {
+		return fmt.Errorf("read response body: %w", readErr)
 	}
 	if dst == nil || len(body) == 0 {
 		return nil
@@ -206,6 +220,7 @@ type songAttributes struct {
 
 type songResource struct {
 	ID         string         `json:"id"`
+	Type       string         `json:"type"`
 	Attributes songAttributes `json:"attributes"`
 }
 
@@ -223,15 +238,20 @@ type albumResource struct {
 	Attributes albumAttributes `json:"attributes"`
 }
 
+type artistAttributes struct {
+	Name       string       `json:"name"`
+	Artwork    artworkAttrs `json:"artwork"`
+	GenreNames []string     `json:"genreNames"`
+}
+
 type artistResource struct {
-	ID         string `json:"id"`
-	Attributes struct {
-		Name string `json:"name"`
-	} `json:"attributes"`
+	ID         string           `json:"id"`
+	Attributes artistAttributes `json:"attributes"`
 }
 
 type playlistAttributes struct {
 	Name       string       `json:"name"`
+	Curator    string       `json:"curatorName"`
 	Artwork    artworkAttrs `json:"artwork"`
 	TrackCount int          `json:"trackCount"`
 }
@@ -357,6 +377,7 @@ func toPlaylist(r playlistResource) provider.Playlist {
 	return provider.Playlist{
 		ID:         r.ID,
 		Name:       provider.Clean(r.Attributes.Name),
+		Curator:    provider.Clean(r.Attributes.Curator),
 		ArtworkURL: r.Attributes.Artwork.formatted(300),
 		TrackCount: r.Attributes.TrackCount,
 	}
@@ -536,11 +557,11 @@ func (a *AppleProvider) Search(ctx context.Context, query string) (*provider.Sea
 		for _, r := range catColl.albums {
 			result.Albums = append(result.Albums, toAlbum(r))
 		}
-		// The search limit applies to every type at once. An artist is a way
-		// into their albums rather than a result in itself, so a short list
-		// is enough.
+		// The search limit applies to every type at once. Artists are real
+		// results and carry their own detail view, but five is enough for the
+		// picker to choose one.
 		for _, r := range catColl.artists[:min(len(catColl.artists), searchArtistLimit)] {
-			result.Artists = append(result.Artists, provider.Artist{ID: r.ID, Name: provider.Clean(r.Attributes.Name)})
+			result.Artists = append(result.Artists, toArtist(r.ID, r.Attributes))
 		}
 
 		seenPlaylists := make(map[string]bool, len(result.Playlists))
@@ -1080,7 +1101,20 @@ func (a *AppleProvider) GetCatalogPlaylistTracks(ctx context.Context, playlistID
 		return nil, fmt.Errorf("GetCatalogPlaylistTracks: %w", err)
 	}
 	endpoint := fmt.Sprintf("/catalog/%s/playlists/%s/tracks?limit=100", sf, url.PathEscape(playlistID))
-	return a.fetchSongsPaginated(ctx, endpoint)
+	resources, err := a.fetchSongResources(ctx, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Catalog playlists can hold music videos alongside songs. Filter after
+	// every page has been fetched so the paging offsets still line up, and
+	// keep Apple's order and ID spelling for the audio that remains.
+	audio := make([]songResource, 0, len(resources))
+	for _, r := range resources {
+		if isAudioResource(r) {
+			audio = append(audio, r)
+		}
+	}
+	return toTracks(audio), nil
 }
 
 // getFavoriteTracks returns the library songs Apple Music marks as Favorites,
@@ -1242,7 +1276,7 @@ func (a *AppleProvider) resolveCatalogSongID(ctx context.Context, libraryID stri
 		return "", err
 	}
 	if len(resp.Data) == 0 || resp.Data[0].Attributes.PlayParams == nil || resp.Data[0].Attributes.PlayParams.CatalogID == "" {
-		return "", fmt.Errorf("library song %q has no Apple Music catalog equivalent", libraryID)
+		return "", fmt.Errorf("%w: %q", ErrNoCatalogMatch, libraryID)
 	}
 	return resp.Data[0].Attributes.PlayParams.CatalogID, nil
 }

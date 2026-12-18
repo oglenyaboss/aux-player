@@ -330,6 +330,31 @@ func TestAUXRestrictedSkips(t *testing.T) {
 	}
 }
 
+func TestAUXRestrictedShowsNotice(t *testing.T) {
+	mp := newMockPlayer()
+	m := auxModel(t, mp, nil, Options{})
+	stageIntoPlayer(m)
+	m.stateCh = nil // no blocking waitForState in the batch under test
+	_, cmd := m.Update(playerStateMsg{
+		Error: "CONTENT_RESTRICTED: track unavailable",
+		Track: &provider.Track{ID: "111", Title: "Lost Song", Artist: "Artist"},
+	})
+	runAll(cmd)
+	if !mp.nextCalled {
+		t.Fatal("CONTENT_RESTRICTED must skip to the next track")
+	}
+	if mp.nextCalls != 1 {
+		t.Fatalf("Next calls = %d, want exactly 1", mp.nextCalls)
+	}
+	for range 30 {
+		m.vibeAIP.m.st.Step(1.0 / 30)
+	}
+	frame := ansi.Strip(m.vibeAIP.m.Frame(120, 40))
+	if !strings.Contains(frame, "unavailable — skipped") || !strings.Contains(frame, "Lost Song") {
+		t.Errorf("the restricted skip notice is missing:\n%s", frame)
+	}
+}
+
 func TestAUXExplicitRestrictedNotice(t *testing.T) {
 	mp := newMockPlayer()
 	m := auxModel(t, mp, nil, Options{})
@@ -372,6 +397,20 @@ func TestWaitForStatePreservesExplicitSkip(t *testing.T) {
 	second, ok := waitForState(ch)().(playerStateMsg)
 	if !ok || second.Track == nil || second.Track.ID != "2" || !second.Loading {
 		t.Fatalf("second delivered = %+v, want loading track 2 still available", second)
+	}
+}
+
+func TestWaitForStatePreservesRestrictedSkip(t *testing.T) {
+	ch := make(chan player.State, 2)
+	ch <- player.State{Error: "CONTENT_RESTRICTED: track unavailable", SkippedID: "1", Track: &provider.Track{ID: "1", Title: "One"}}
+	ch <- player.State{Volume: 0.7}
+	first, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || first.Error != "CONTENT_RESTRICTED: track unavailable" || first.SkippedID != "1" {
+		t.Fatalf("first delivered = %+v, want the restricted skip", first)
+	}
+	second, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || second.Volume != 0.7 {
+		t.Fatalf("second delivered = %+v, want the pending volume state", second)
 	}
 }
 

@@ -314,8 +314,7 @@ func stripFeat(s string) string {
 var warmLight = col{0.36, 0.15, 0.04}
 
 // eggWarmth: after the beat switch a warm glow rises from the bottom of the screen; v is 0 at the top.
-func (m *Model) eggWarmth(v float64) float64 {
-	e := m.eggOf(*m.curTrack())
+func (m *Model) eggWarmth(e *egg, v float64) float64 {
 	if e == nil || e.switchAt == 0 || m.pos < e.switchAt {
 		return 0
 	}
@@ -324,8 +323,7 @@ func (m *Model) eggWarmth(v float64) float64 {
 }
 
 // eggBackdrop shifts one backdrop cell for the current egg.
-func (m *Model) eggBackdrop(bg col, x, y int, v float64) col {
-	e := m.eggOf(*m.curTrack())
+func (m *Model) eggBackdrop(e *egg, bg col, x, y int, v float64) col {
 	if e == nil {
 		return bg
 	}
@@ -338,15 +336,15 @@ func (m *Model) eggBackdrop(bg col, x, y int, v float64) col {
 	if e.grain {
 		bg = bg.mul(1 + 0.16*(hash(x, y, int(m.t*8))-0.5))
 	}
-	if w := m.eggWarmth(v); w > 0 {
+	if w := m.eggWarmth(e, v); w > 0 {
 		bg = bg.lerp(warmLight, w*(0.4+0.6*v))
 	}
 	return bg
 }
 
 // eggCover grades a cover pixel: after the beat switch the cover turns warm, bottom first.
-func (m *Model) eggCover(c col, v float64) col {
-	if w := m.eggWarmth(v); w > 0 {
+func (m *Model) eggCover(e *egg, c col, v float64) col {
+	if w := m.eggWarmth(e, v); w > 0 {
 		duo := hex(0x1e0a04).lerp(hex(0xffc58f), smooth(c.lum()*1.2))
 		c = c.lerp(duo, 0.6*w/0.85)
 	}

@@ -49,8 +49,28 @@ type Album struct {
 }
 
 type Artist struct {
-	ID   string
-	Name string
+	ID         string
+	Name       string
+	ArtworkURL string
+	Genres     []string
+}
+
+// ArtistDetail is a catalog artist with the shelves Apple returns for them.
+// The slices keep Apple's order; an available view with no items stays empty.
+type ArtistDetail struct {
+	Artist
+	FeaturedPlaylists []Playlist
+	FeaturedAlbums    []Album
+	LatestRelease     []Album
+	TopSongs          []Track
+	Albums            []Album
+	Singles           []Album
+}
+
+// ArtistDetailProvider is implemented by providers that can fetch a real
+// catalog artist. It is optional so library-only providers need no stub.
+type ArtistDetailProvider interface {
+	GetArtist(ctx context.Context, id string) (*ArtistDetail, error)
 }
 
 // FavoritesPlaylistID addresses the user's Apple Music Favorites as a playlist:
@@ -61,6 +81,7 @@ const FavoritesPlaylistID = "aux:favorites"
 type Playlist struct {
 	ID         string
 	Name       string
+	Curator    string
 	TrackCount int
 	ArtworkURL string
 	// ReadOnly playlists are browsable system playlists but must not appear in add-to-playlist pickers.

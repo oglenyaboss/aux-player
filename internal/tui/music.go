@@ -49,8 +49,12 @@ type musicRowsMsg struct {
 	gen       int
 	songs     []provider.Track
 	albums    []provider.Album
+	artists   []provider.Artist
 	playlists []provider.Playlist
 	err       error
+
+	artistDetail *provider.ArtistDetail // the artist scene's shelves
+	artistID     string                 // the Apple ID the artist load opened
 
 	check *musicTarget           // the stored rows are due a background refresh
 	query string                 // the search found, to remember
@@ -125,6 +129,9 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 	st := m.vibeAIP.m.st
 	switch msg := msg.(type) {
 	case musicLoadMsg:
+		if parent := msg.parent; parent != nil && parent.Kind == stage.MusicArtist {
+			return m.musicArtistLoad(msg.gen, parent)
+		}
 		store := m.musicLibrary()
 		if store == nil {
 			st.MusicRows(msg.gen, nil, stage.Tr("Apple Music не подключён", "Apple Music is not connected"))
@@ -158,7 +165,7 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 		if hit, ok := m.musicFound[query]; ok && time.Since(hit.at) < musicSearchTTL {
 			res := hit.res
 			return func() tea.Msg {
-				return musicRowsMsg{gen: gen, songs: res.Tracks, albums: res.Albums, playlists: res.Playlists}
+				return musicRowsMsg{gen: gen, songs: res.Tracks, albums: res.Albums, artists: res.Artists, playlists: res.Playlists}
 			}
 		}
 		prov := m.provider
@@ -172,7 +179,7 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 			if res == nil {
 				res = &provider.SearchResult{}
 			}
-			return musicRowsMsg{gen: gen, songs: res.Tracks, albums: res.Albums, playlists: res.Playlists, query: query, found: res}
+			return musicRowsMsg{gen: gen, songs: res.Tracks, albums: res.Albums, artists: res.Artists, playlists: res.Playlists, query: query, found: res}
 		}
 	case musicRowsMsg:
 		if msg.err != nil {
@@ -182,7 +189,14 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 		if msg.found != nil {
 			m.musicRememberSearch(msg.query, msg.found)
 		}
-		st.MusicRows(msg.gen, m.musicItems(msg.songs, msg.albums, msg.playlists), "")
+		items := m.musicItems(msg.songs, msg.albums, msg.playlists)
+		switch {
+		case msg.artistDetail != nil:
+			items = m.musicArtistDetailRows(msg.artistDetail, msg.artistID)
+		case len(msg.artists) > 0:
+			items = append(items, m.musicArtistSearchRows(msg.artists)...)
+		}
+		st.MusicRows(msg.gen, items, "")
 		if msg.check != nil {
 			return m.musicCheck(*msg.check, false)
 		}
@@ -438,13 +452,18 @@ func musicStageTrack(t provider.Track) stage.Track {
 }
 
 // musicTrackFor is the provider track behind a row: the one its load brought, or a
-// bare one rebuilt from the row when it is no longer remembered.
+// bare one rebuilt from the row when it is no longer remembered. A rebuilt
+// library row leaves CatalogID empty: its catalog copy is unknown until resolved.
 func (m *Model) musicTrackFor(it stage.MusicItem) provider.Track {
 	if t, ok := m.musicTracks[it.ID]; ok {
 		return t
 	}
-	return provider.Track{ID: it.ID, CatalogID: it.ID, Title: it.Title, Artist: it.Artist,
+	t := provider.Track{ID: it.ID, Title: it.Title, Artist: it.Artist,
 		Album: it.Album, Duration: time.Duration(it.Dur * float64(time.Second))}
+	if !strings.HasPrefix(it.ID, "i.") {
+		t.CatalogID = it.ID
+	}
+	return t
 }
 
 func (m *Model) musicRemember(t provider.Track) {

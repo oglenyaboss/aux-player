@@ -40,6 +40,7 @@ type Model struct {
 	player   player.Player
 
 	width, height int
+	blurred       bool // the terminal reported lost focus; without a report the scene stays animated
 
 	playerState player.State
 	stateCh     <-chan player.State
@@ -190,7 +191,7 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 		// loop and starves glowTick, causing the animation to freeze. Collapsing
 		// the burst into a single Update cycle keeps the UI responsive.
 		for {
-			if s.Error == player.ExplicitRestrictedError {
+			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				return playerStateMsg(s)
 			}
 			select {
@@ -213,6 +214,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 
+	case tea.FocusMsg:
+		if m.blurred && m.logW != nil {
+			m.appendLog("[render] focus gained")
+		}
+		m.blurred = false
+		m.syncStageNow()
+		m.vibeAIP.m.cache.redraw()
+
+	case tea.BlurMsg:
+		if !m.blurred && m.logW != nil {
+			m.appendLog("[render] focus lost")
+		}
+		m.blurred = true
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -231,6 +246,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		if m.errMsg != "" && time.Now().After(m.errExpiry) {
 			m.errMsg = ""
+			m.vibeAIP.m.cache.invalidate()
 		}
 		cmds = append(cmds, tick())
 
@@ -240,7 +256,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case playerStateMsg:
 		wasPlaying := m.playerState.Playing
+		prevTrack := m.playerState.Track
+		prevLoading := m.playerState.Loading
+		prevErr := m.errMsg
 		s := player.State(msg)
+		stateErr := s.Error != ""
 		for _, line := range s.Logs {
 			m.appendLog(line)
 		}
@@ -248,11 +268,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if s.Error != "" {
 			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				// Track is region-locked or unavailable in this storefront.
-				// Log it silently and skip to the next track — same behaviour
-				// as any streaming app encountering a restricted title.
+				// Skip to the next track and say which one was skipped.
 				title := "track"
 				if s.Track != nil {
-					title = s.Track.Artist + " — " + s.Track.Title
+					if s.Track.Artist != "" && s.Track.Title != "" {
+						title = s.Track.Artist + " — " + s.Track.Title
+					} else if s.Track.Title != "" {
+						title = s.Track.Title
+					}
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
 				if s.Error == player.ExplicitRestrictedError {
@@ -266,7 +289,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.vibeAIP.m.lastErr = m.errMsg
 					}
 				} else if m.player != nil {
-					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
+					m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
+					advance := s.AdvanceOnSkip
+					s.AdvanceOnSkip = nil
+					if advance == nil {
+						advance = m.player.Next
+					}
+					cmds = append(cmds, m.playerCmd(func(player.Player) error { return advance() }))
 				}
 			} else {
 				m.appendLog("[error] " + s.Error)
@@ -298,6 +327,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if wasPlaying && !m.playerState.Playing && !m.playerState.Loading {
 			m.appendLog("[player] paused")
 		}
+		if stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
+			m.vibeAIP.m.cache.invalidate()
+		}
 		if m.stateCh != nil {
 			cmds = append(cmds, waitForState(m.stateCh))
 		}
@@ -318,6 +350,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, waitForState(m.stateCh))
 		cmds = append(cmds, m.vibeAIFlushPending())
 		cmds = append(cmds, m.restoreAudioSettings()...)
+		if _, ok := msg.Player.(player.AutoMixController); ok && m.vibeAIP.m.st.SettingsOpen() {
+			m.vibeAIP.m.refreshSettings()
+		}
 
 	case InitErrMsg:
 		m.appendLog("[init error] " + msg.Err.Error())
@@ -348,7 +383,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.vibeAIP.m.Paste(msg.Content))
 	}
 
+	if !stageQuiet(msg) {
+		m.vibeAIP.m.cache.invalidate()
+	}
 	return m, tea.Batch(cmds...)
+}
+
+// stageQuiet reports messages whose scene changes the cache tracks itself.
+func stageQuiet(msg tea.Msg) bool {
+	switch msg.(type) {
+	case glowTickMsg, tickMsg, playerStateMsg, stageTickMsg, DebugLogMsg, tea.FocusMsg, tea.BlurMsg, tea.WindowSizeMsg, tea.KeyPressMsg, tea.PasteMsg:
+		return true
+	}
+	return false
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -422,12 +469,31 @@ func (m *Model) playerCmd(fn func(player.Player) error) tea.Cmd {
 // ── View ──────────────────────────────────────────────────────────────────
 
 func (m *Model) View() tea.View {
-	v := tea.View{AltScreen: true}
+	v := tea.View{AltScreen: true, ReportFocus: true}
 	if m.width == 0 || m.height == 0 {
 		return v
 	}
-	v.SetContent(m.vibeAIP.m.Frame(m.width, m.height))
+	v.SetContent(m.vibeAIP.m.frame(m.width, m.height, m.blurred, m.stageStill()))
 	return v
+}
+
+// stageStill reports a settled paused player: the scene may keep its last
+// frame until the host or the agent changes something visible.
+func (m *Model) stageStill() bool {
+	return m.stageSettledPaused() && !m.vibeAIP.m.st.Animating()
+}
+
+// syncStageNow moves the scene to the player's current track and position;
+// focus gain calls it so the first frame after blur is not stale.
+func (m *Model) syncStageNow() bool {
+	st, s := m.vibeAIP.m.st, m.playerState
+	if s.Track == nil {
+		return st.SetAutoMixing(false)
+	}
+	key := PlaybackID(*s.Track)
+	changed := st.Now(key, s.Position.Seconds(), s.Playing)
+	mixChanged := st.SetAutoMixing(s.AutoMixing && s.Playing && !s.Loading && st.OnTrack(key))
+	return changed || mixChanged
 }
 
 // appendLog adds a timestamped entry to the debug log, capped at 500 lines.

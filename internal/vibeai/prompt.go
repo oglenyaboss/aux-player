@@ -1,5 +1,11 @@
 package vibeai
 
+import (
+	"fmt"
+	"math"
+	"strconv"
+)
+
 const promptRules = `You are the music picker for AUX. The listener writes a request in free text; you serve portions of tracks (5 in a stream) they really want to hear. You will be asked for the next portion while the current one is playing.
 
 This is one conversation for the whole stream. Later turns bring only what changed since the last one: the portions served with their numbers as on the listener's screen, play-throughs and skips, ▲/▼ ratings, saves, replies, answers to your questions and a summary of the Window (the last 20 served tracks). Remember what you already planned, tried and served. When the conversation grows long, the code replaces older turns with a state block: request, plan, served tracks with outcomes, replies and questions asked.
@@ -58,3 +64,26 @@ Reactions and memory:
 - If a similar entry already exists — memory_replace, not memory_add. Do not delete or rewrite entries without a new signal from the listener.
 - Memory is limited. When it is full — memory_consolidate: merge similar entries, lose nothing important.
 `
+
+func formatHintNumber(v float64) string {
+	return strconv.FormatFloat(math.Round(v*10)/10, 'f', -1, 64)
+}
+
+// automixTurnGuidance is added only to an enabled turn whose current track has a
+// cached tempo. It never edits the shared system prompt or earlier messages.
+func automixTurnGuidance(am AutoMixContext, meta *trackMetaLookup) string {
+	if !am.Enabled || am.CurrentCatalogID == "" || meta == nil {
+		return ""
+	}
+	m, ok := meta.get(am.CurrentCatalogID)
+	if !ok || m.BPM <= 0 {
+		return ""
+	}
+	bpm := formatHintNumber(m.BPM)
+	return fmt.Sprintf("AutoMix transition context: the current track is %s BPM. "+
+		"In submit_candidates, when the listener's request and your taste allow, cluster compatible tempos: "+
+		"1:1 near %s BPM, or 2:1/1:2 near %s and %s BPM, within ~7%% of the target, for smooth joins. "+
+		"For a deliberate change of vibe, an intentional tempo shift suits a reset that starts B at 0.0s; the planner chooses the recipe. "+
+		"Taste and the listener's request take priority; you decide the submitted order.",
+		bpm, bpm, formatHintNumber(m.BPM/2), formatHintNumber(m.BPM*2))
+}

@@ -79,25 +79,42 @@ func (m *Model) backdrop(f *fb) {
 	if m.ph == phScan || m.ph == phDone {
 		cutKey, cutPrev, cutWipe = m.labelKeys()
 	}
+	var curGrid, prevGrid, cutGrid, cutPrevGrid *pixgrid
+	var e *egg
+	if f.w > 0 && f.h > 0 {
+		if m.ph == phPlay && m.queue != nil {
+			curGrid = m.cover(m.queue[m.cur].Key(), 6, 6)
+			if m.prev != m.cur {
+				prevGrid = m.cover(m.queue[m.prev].Key(), 6, 6)
+			}
+			e = m.eggOf(*m.curTrack())
+		}
+		if cutKey != "" {
+			cutGrid = m.cover(cutKey, 6, 6)
+			if cutPrev != "" {
+				cutPrevGrid = m.cover(cutPrev, 6, 6)
+			}
+		}
+	}
 	for y := 0; y < f.h; y++ {
 		for x := 0; x < f.w; x++ {
 			fx, fy := float64(x), float64(y)*2
 			var bg col
 			if m.ph == phPlay && m.queue != nil {
 				u, v := fx/float64(f.w), fy/float64(f.h*2)
-				bg = m.coverField(m.queue[m.cur].Key(), u, v)
-				if m.prev != m.cur {
-					bg = m.coverField(m.queue[m.prev].Key(), u, v).lerp(bg, easeInOut(prog(m.trackT, 0, 1.4)))
+				bg = m.coverField(curGrid, u, v)
+				if prevGrid != nil {
+					bg = m.coverField(prevGrid, u, v).lerp(bg, easeInOut(prog(m.trackT, 0, 1.4)))
 				}
-				bg = m.eggBackdrop(bg, x, y, float64(y)/float64(f.h)).mul(1 - m.pause)
+				bg = m.eggBackdrop(e, bg, x, y, float64(y)/float64(f.h)).mul(1 - m.pause)
 			} else {
 				n := math.Sin(fx*0.035+m.t*0.08) + math.Sin(fy*0.05-m.t*0.06) + math.Sin((fx+fy)*0.025+m.t*0.04)
 				bg = th.bg.lerp(th.a1, smooth((n+1)/4)*0.07)
-				if cutKey != "" {
+				if cutGrid != nil {
 					u, v := fx/float64(f.w), fy/float64(f.h*2)
-					cf := m.coverField(cutKey, u, v)
-					if cutPrev != "" {
-						cf = m.coverField(cutPrev, u, v).lerp(cf, cutWipe)
+					cf := m.coverField(cutGrid, u, v)
+					if cutPrevGrid != nil {
+						cf = m.coverField(cutPrevGrid, u, v).lerp(cf, cutWipe)
 					} else {
 						cf = bg.lerp(cf, cutWipe)
 					}
@@ -116,8 +133,7 @@ func (m *Model) backdrop(f *fb) {
 
 // coverField: one bilinear sample of a small cover grid, warped slowly over time,
 // tone-capped and blended into the theme background.
-func (m *Model) coverField(key string, u, v float64) col {
-	g := m.cover(key, 6, 6)
+func (m *Model) coverField(g *pixgrid, u, v float64) col {
 	uu := u + 0.06*math.Sin(m.t*0.11+v*4.0)
 	vv := v + 0.06*math.Cos(m.t*0.09+u*3.5)
 	fx, fy := uu*float64(g.w-1), vv*float64(g.h-1)
@@ -578,6 +594,19 @@ func (m *Model) baseGeom() playGeom {
 	return playGeom{cx: 3, cy: 3, cw: ch * 2, ch: ch, px: 3, py: 3 + ch + 1, pw: w - 6}
 }
 
+func (m *Model) drawMixCue(f *fb, x, y int, label string) {
+	frames := [...]string{"▂▄▆", "▄▆▃", "▆▃▂", "▃▂▄"}
+	age := max(0, m.t-m.mixAt)
+	alpha := 0.7 + 0.3*easeOut(prog(age, 0, 0.18))
+	for i, glyph := range []rune(frames[int(age/0.16)%len(frames)]) {
+		tint := m.th.a1.lerp(m.th.a2, float64(i)/2)
+		if c := f.at(x+i, y); c != nil {
+			f.put(x+i, y, glyph, c.bg.lerp(tint, alpha))
+		}
+	}
+	f.fade(x+4, y, label, m.th.text.lerp(m.th.a2, 0.3), alpha, true)
+}
+
 func (m *Model) drawPlay(f *fb) {
 	tk := m.curTrack()
 	g := m.geom()
@@ -612,8 +641,19 @@ func (m *Model) drawPlay(f *fb) {
 		gap = 0
 	}
 	y += rows + gap
-	an := f.fade(x, y, trunc(tk.Artist, pw), m.th.text, easeOut(prog(m.trackT, 0.35, 0.5)), true)
-	if e != nil && e.credit != "" {
+	artistWidth := pw
+	mixLabel := ""
+	if m.mixing {
+		label := tr("Микс", "Mix")
+		if cueWidth := 6 + len([]rune(label)); pw > cueWidth {
+			artistWidth -= cueWidth
+			mixLabel = label
+		}
+	}
+	an := f.fade(x, y, trunc(tk.Artist, artistWidth), m.th.text, easeOut(prog(m.trackT, 0.35, 0.5)), true)
+	if mixLabel != "" {
+		m.drawMixCue(f, x+an+2, y, mixLabel)
+	} else if e != nil && e.credit != "" {
 		m.drawTag(f, x+an+3, y, pw-an-3, e)
 	}
 	y += 1 + gap
@@ -884,7 +924,7 @@ func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) 
 			} else {
 				c = prev.at(px, py).mul(0.6)
 			}
-			f.pixel(g.cx+px, g.cy*2+py, m.eggCover(c, float64(py)/float64(g.ch*2)).mul((1-0.75*skip)*(1-0.7*m.pause)))
+			f.pixel(g.cx+px, g.cy*2+py, m.eggCover(e, c, float64(py)/float64(g.ch*2)).mul((1-0.75*skip)*(1-0.7*m.pause)))
 		}
 	}
 }

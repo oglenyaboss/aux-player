@@ -138,6 +138,10 @@ type LastfmDisconnect struct{}
 // DiscordSet switches Discord Rich Presence.
 type DiscordSet struct{ On bool }
 
+// AutoMixSet switches the AutoMix preference; the host ignores it when the
+// active player backend cannot run AutoMix.
+type AutoMixSet struct{ On bool }
+
 // LoadMemory is enter on the memory row of the settings: the host reads the picker
 // agent's memory and answers with SetMemory.
 type LoadMemory struct{}
@@ -316,6 +320,8 @@ type Model struct {
 	trackT   float64
 	pos      float64
 	playing  bool
+	mixing   bool
+	mixAt    float64
 	pause    float64 // 0 playing … 1 paused: the play screen fades to black
 	idleT    float64 // seconds the player has not been playing; a gap between tracks stays lit
 	nowKey   string
@@ -775,6 +781,74 @@ func (m *Model) Phase() Phase { return m.ph }
 // PhaseTime is the time since the phase started.
 func (m *Model) PhaseTime() float64 { return m.pt }
 
+// pauseSettle is how long the paused fade takes before the play screen can
+// hold a single frame.
+const pauseSettle = 2.0
+
+// moving reports whether the spring is still on its way to its target.
+func (s spring) moving() bool { return math.Abs(s.x-s.to) > 1e-3 || math.Abs(s.v) > 1e-3 }
+
+// near reports whether two colours are close enough that a frame would not
+// tell them apart.
+func (c col) near(o col) bool {
+	const eps = 0.01
+	return math.Abs(c.r-o.r) < eps && math.Abs(c.g-o.g) < eps && math.Abs(c.b-o.b) < eps
+}
+
+// near reports whether the theme fade has reached its target closely enough
+// that another frame would look the same.
+func (t theme) near(o theme) bool {
+	return t.bg.near(o.bg) && t.a1.near(o.a1) && t.a2.near(o.a2) && t.a3.near(o.a3) &&
+		t.text.near(o.text) && t.dim.near(o.dim) && t.bad.near(o.bad)
+}
+
+// Animating reports whether the scene still changes on its own at this tick:
+// a playing or starting screen, the pause fade, a transition, a toast, or an
+// overlay. The host reuses the last frame only while it is false.
+func (m *Model) Animating() bool {
+	if m.ph != PhPlay || m.playing || len(m.queue) == 0 {
+		return true
+	}
+	if m.idleT < pauseSettle || m.pause < 0.999 {
+		return true
+	}
+	if m.trackT < 1.6 || !m.th.near(m.to) {
+		return true
+	}
+	if len(m.toasts) > 0 || m.snap != nil || len(m.parts) > 0 || m.bloom > 0.005 {
+		return true
+	}
+	if m.sel.moving() || m.knob.moving() || m.dim.moving() {
+		return true
+	}
+	if m.settings != nil || m.mu.open || m.mu.shut || m.recentOpen || m.help {
+		return true
+	}
+	switch m.next.state {
+	case nextGathering:
+		return true
+	case nextReady:
+		if m.t-m.next.at < 0.6 {
+			return true
+		}
+		for _, born := range m.next.born {
+			if m.t-born < 0.6 {
+				return true
+			}
+		}
+	case nextFailed:
+		if m.t-m.next.at < 6 {
+			return true
+		}
+	}
+	return false
+}
+
+// OnTrack reports whether key is the track the player screen draws.
+func (m *Model) OnTrack(key string) bool {
+	return m.ph == PhPlay && len(m.queue) > 0 && m.curTrack().Key() == key
+}
+
 // Input is the current line typed.
 func (m *Model) Input() string { return string(m.input) }
 
@@ -1083,6 +1157,7 @@ func (m *Model) startTrack(i int) {
 	m.prev = m.cur
 	m.cur = i % len(m.queue)
 	m.trackT, m.pos, m.eggDone = 0, 0, false
+	m.mixing = false
 	m.to = m.themeFor(*m.curTrack())
 }
 
@@ -1146,26 +1221,44 @@ func (m *Model) like(up bool) {
 }
 
 // Now is the state of the real player: the stage follows its track, corrects its own
-// position when the player reports drift and freezes while it is paused.
-func (m *Model) Now(key string, pos float64, playing bool) {
+// position when the player reports drift and freezes while it is paused. It reports
+// whether anything visible changed.
+func (m *Model) Now(key string, pos float64, playing bool) bool {
+	changed := m.playing != playing
 	m.playing = playing
 	if m.ph != PhPlay {
+		if m.nowKey != key || m.nowPos != pos {
+			changed = true
+		}
 		m.nowKey, m.nowPos = key, pos
-		return
+		return changed
+	}
+	if len(m.queue) == 0 {
+		return changed
 	}
 	if key == m.curTrack().Key() {
 		if math.Abs(pos-m.pos) > 1.5 {
 			m.pos = pos
+			changed = true
 		}
-		return
+		return changed
 	}
 	for i, tk := range m.queue {
 		if tk.Key() == key {
 			m.startTrack(i)
 			m.pos = pos
-			return
+			return true
 		}
 	}
+	return changed
+}
+
+func (m *Model) SetAutoMixing(on bool) bool {
+	if m.mixing == on {
+		return false
+	}
+	m.mixing, m.mixAt = on, m.t
+	return true
 }
 
 // Fail reports a host-side failure: in the player it becomes a toast, anywhere else

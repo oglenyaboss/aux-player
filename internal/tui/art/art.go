@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -26,6 +27,15 @@ const (
 	MaxArtworkPixels = 16_000_000
 )
 
+var (
+	// ErrDecode marks artwork bytes that do not decode.
+	ErrDecode = errors.New("decode artwork")
+	// ErrInvalid marks a fetch request that cannot be attempted.
+	ErrInvalid = errors.New("invalid artwork request")
+	// ErrTooLarge marks a body over the caller's byte cap.
+	ErrTooLarge = errors.New("exceeds max bytes")
+)
+
 // SupportsColor reports whether the terminal has enough colours for album art
 // to look reasonable (at least 256). Colours are emitted through lipgloss, so
 // truecolor output is down-sampled to the terminal's profile automatically;
@@ -37,42 +47,42 @@ func SupportsColor() bool {
 
 func Decode(r io.Reader) (image.Image, error) {
 	if r == nil {
-		return nil, fmt.Errorf("decode artwork: nil reader")
+		return nil, fmt.Errorf("%w: nil reader", ErrInvalid)
 	}
 	img, _, err := image.Decode(r)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrDecode, err)
 	}
 	return img, nil
 }
 
 func FetchAndDecode(ctx context.Context, client *http.Client, url string, maxBytes int64) (image.Image, error) {
 	if ctx == nil {
-		return nil, fmt.Errorf("fetch artwork: nil context")
+		return nil, fmt.Errorf("%w: nil context", ErrInvalid)
 	}
 	if url == "" {
-		return nil, fmt.Errorf("fetch artwork: empty url")
+		return nil, fmt.Errorf("%w: empty url", ErrInvalid)
 	}
 	if maxBytes <= 0 {
-		return nil, fmt.Errorf("fetch artwork: non-positive max bytes %d", maxBytes)
+		return nil, fmt.Errorf("%w: non-positive max bytes %d", ErrInvalid, maxBytes)
 	}
 
 	parsed, err := urlpkg.Parse(url)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	switch parsed.Scheme {
 	case "http", "https":
 	case "data":
 		return decodeDataURL(url, maxBytes)
 	case "":
-		return nil, fmt.Errorf("fetch artwork: missing URL scheme")
+		return nil, fmt.Errorf("%w: missing URL scheme", ErrInvalid)
 	default:
-		return nil, fmt.Errorf("fetch artwork: unsupported URL scheme %q", parsed.Scheme)
+		return nil, fmt.Errorf("%w: unsupported URL scheme %q", ErrInvalid, parsed.Scheme)
 	}
 
 	if client == nil {
-		return nil, fmt.Errorf("fetch artwork: nil http client")
+		return nil, fmt.Errorf("%w: nil http client", ErrInvalid)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // G107: URL scheme is explicitly limited to http/https above before fetching artwork
 	if err != nil {
@@ -90,7 +100,7 @@ func FetchAndDecode(ctx context.Context, client *http.Client, url string, maxByt
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("fetch artwork: status %d", resp.StatusCode)
+		return nil, &HTTPStatusError{Code: resp.StatusCode}
 	}
 	return decodeBounded(resp.Body, maxBytes)
 }
@@ -128,44 +138,44 @@ func Shrink(img image.Image, side int) image.Image {
 func decodeDataURL(raw string, maxBytes int64) (image.Image, error) {
 	meta, payload, ok := strings.Cut(raw, ",")
 	if !ok {
-		return nil, fmt.Errorf("decode artwork: invalid data URL")
+		return nil, fmt.Errorf("%w: invalid data URL", ErrInvalid)
 	}
 	mediaType := strings.ToLower(strings.TrimPrefix(meta, "data:"))
 	if !strings.HasPrefix(mediaType, "image/png;") && !strings.HasPrefix(mediaType, "image/jpeg;") {
-		return nil, fmt.Errorf("decode artwork: unsupported data media type %q", mediaType)
+		return nil, fmt.Errorf("%w: unsupported data media type %q", ErrInvalid, mediaType)
 	}
 	if !strings.Contains(mediaType, ";base64") {
-		return nil, fmt.Errorf("decode artwork: unsupported data encoding")
+		return nil, fmt.Errorf("%w: unsupported data encoding", ErrInvalid)
 	}
 	return decodeBounded(base64.NewDecoder(base64.StdEncoding, strings.NewReader(payload)), maxBytes)
 }
 
 func decodeBounded(r io.Reader, maxBytes int64) (image.Image, error) {
 	if r == nil {
-		return nil, fmt.Errorf("decode artwork: nil reader")
+		return nil, fmt.Errorf("%w: nil reader", ErrInvalid)
 	}
 	if maxBytes <= 0 {
-		return nil, fmt.Errorf("decode artwork: non-positive max bytes %d", maxBytes)
+		return nil, fmt.Errorf("%w: non-positive max bytes %d", ErrInvalid, maxBytes)
 	}
 	buf, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(buf)) > maxBytes {
-		return nil, fmt.Errorf("decode artwork: exceeds max bytes %d", maxBytes)
+		return nil, fmt.Errorf("%w %d", ErrTooLarge, maxBytes)
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(buf))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrDecode, err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, fmt.Errorf("decode artwork: invalid dimensions %dx%d", cfg.Width, cfg.Height)
+		return nil, fmt.Errorf("%w: invalid dimensions %dx%d", ErrDecode, cfg.Width, cfg.Height)
 	}
 	if cfg.Width > MaxArtworkWidth || cfg.Height > MaxArtworkHeight {
-		return nil, fmt.Errorf("decode artwork: dimensions %dx%d exceed max %dx%d", cfg.Width, cfg.Height, MaxArtworkWidth, MaxArtworkHeight)
+		return nil, fmt.Errorf("%w: dimensions %dx%d exceed max %dx%d", ErrDecode, cfg.Width, cfg.Height, MaxArtworkWidth, MaxArtworkHeight)
 	}
 	if cfg.Width > MaxArtworkPixels/cfg.Height {
-		return nil, fmt.Errorf("decode artwork: pixels %dx%d exceed max %d", cfg.Width, cfg.Height, MaxArtworkPixels)
+		return nil, fmt.Errorf("%w: pixels %dx%d exceed max %d", ErrDecode, cfg.Width, cfg.Height, MaxArtworkPixels)
 	}
 	return Decode(bytes.NewReader(buf))
 }

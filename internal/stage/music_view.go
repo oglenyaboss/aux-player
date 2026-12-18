@@ -61,15 +61,19 @@ func (m *Model) musicWipe(f *fb) {
 	if it, ok := m.musicPreviewItem(); ok {
 		key = it.Key()
 	}
+	var grid *pixgrid
+	if key != "" && f.w > 0 && f.h > 0 {
+		grid = m.cover(key, 6, 6)
+	}
 	for y := range f.h {
 		for x := range f.w {
 			c := &f.c[y*f.w+x]
 			c.ch, c.pix, c.bold, c.ital = ' ', false, false, false
 			c.bg = m.th.bg
-			if key == "" {
+			if grid == nil {
 				continue
 			}
-			field := m.coverField(key, float64(x)/float64(f.w), float64(y*2)/float64(f.h*2))
+			field := m.coverField(grid, float64(x)/float64(f.w), float64(y*2)/float64(f.h*2))
 			c.bg = m.th.bg.lerp(field, 0.9)
 		}
 	}

@@ -19,6 +19,10 @@ func New(_ string) (*CDM, error) {
 	return nil, errNoCgo
 }
 
+func (c *CDM) InterfaceVersion() int {
+	return 0
+}
+
 func (c *CDM) SetServerCertificate(_ []byte) error {
 	return errNoCgo
 }

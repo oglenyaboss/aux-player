@@ -5,7 +5,6 @@ package gst
 import (
 	"bytes"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -47,11 +46,12 @@ func TestEmbeddedGoodPluginsFallback(t *testing.T) {
 	defer p.Destroy()
 
 	adts := buildTestADTSStream()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "audio/aac")
-		_, _ = w.Write(adts)
-	}))
-	defer srv.Close()
+	first := gateAAC(adts, len(adts)-1)
+	defer first.release()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/track1.aac", first.handler)
+	mux.HandleFunc("/track2.aac", body("audio/aac", adts))
+	url := serve(t, mux)
 
 	startedCh := make(chan string, 1)
 	eosCh := make(chan struct{}, 1)
@@ -79,10 +79,11 @@ func TestEmbeddedGoodPluginsFallback(t *testing.T) {
 	p.SetVolume(0.8)
 	p.SetEqualizer([]float64{6, 4, 2, 0, -2, -2, 0, 2, 4, 6})
 
-	u1 := srv.URL + "/track1.aac"
-	u2 := srv.URL + "/track2.aac"
+	u1 := url + "/track1.aac"
+	u2 := url + "/track2.aac"
 	p.PlayURI(u1)
 	p.SetNextURI(u2)
+	first.release()
 
 	select {
 	case got := <-startedCh:

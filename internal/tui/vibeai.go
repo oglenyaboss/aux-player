@@ -92,31 +92,32 @@ type vibeAIRun struct {
 	refill  bool
 	fresh   bool
 
-	tracks       []vibeai.Track
-	feed         *vibeFeed
-	staged       *vibeAIStaged
-	dropStaged   bool
-	served       map[string]vibeai.Track
-	pending      []vibeai.Outcome
-	pendingIDs   []string
-	savedSongs   []vibeAISavedSong
-	heardID      string
-	heardPos     time.Duration
-	heardTrack   provider.Track
-	portion      int
-	playlist     *vibeai.PlaylistPlan
-	playlistID   string
-	playlistName string
-	savedPortion int
-	autoplay     bool
-	autoplayID   string
-	later        *vibeai.Question
-	laterAnswers []vibeaiLaterAnswer
-	stream       bool
-	streamForID  string
-	follow       bool          // the session continues a manual selection: its first portion waits behind it
-	followSongs  []vibeai.Song // the selection, handed to the next fresh session as served
-	followName   string        // the selection's title, naming the next fresh session
+	tracks        []vibeai.Track
+	feed          *vibeFeed
+	staged        *vibeAIStaged
+	dropStaged    bool
+	served        map[string]vibeai.Track
+	pending       []vibeai.Outcome
+	pendingIDs    []string
+	pendingTracks []provider.Track
+	savedSongs    []vibeAISavedSong
+	heardID       string
+	heardPos      time.Duration
+	heardTrack    provider.Track
+	portion       int
+	playlist      *vibeai.PlaylistPlan
+	playlistID    string
+	playlistName  string
+	savedPortion  int
+	autoplay      bool
+	autoplayID    string
+	later         *vibeai.Question
+	laterAnswers  []vibeaiLaterAnswer
+	stream        bool
+	streamForID   string
+	follow        bool          // the session continues a manual selection: its first portion waits behind it
+	followSongs   []vibeai.Song // the selection, handed to the next fresh session as served
+	followName    string        // the selection's title, naming the next fresh session
 }
 
 type vibeaiLaterAnswer struct {
@@ -237,6 +238,32 @@ func vibeAIConfig(cfg *config.Config) vibeai.Config {
 	}
 }
 
+func (m *Model) vibeAIAutoMixContext() vibeai.AutoMixContext {
+	return m.vibeAIAutoMixContextFor(nil)
+}
+
+func (m *Model) vibeAIAutoMixContextFor(track *provider.Track) vibeai.AutoMixContext {
+	if !m.cfg.AutoMixEnabled() || m.autoMixController() == nil {
+		return vibeai.AutoMixContext{}
+	}
+	if track == nil {
+		track = m.playerState.Track
+	}
+	id := ""
+	if track != nil {
+		if track.CatalogID != "" {
+			id = track.CatalogID
+		} else if !strings.HasPrefix(track.ID, "i.") {
+			id = track.ID
+		}
+	}
+	return vibeai.AutoMixContext{
+		Enabled:          true,
+		CurrentCatalogID: id,
+		CacheDir:         m.cfg.ResolvedAutoMixCacheDir(),
+	}
+}
+
 // vibeAITurnCmd runs one agent turn. fresh closes the previous session and
 // starts a new one for a new request (and arms one-shot autoplay of the first
 // accepted candidate); text "" continues the flow; refill marks a stream
@@ -247,6 +274,10 @@ func vibeAIConfig(cfg *config.Config) vibeai.Config {
 // goroutine forget that portion in the engine first; a fresh turn throws the
 // staged portion away altogether.
 func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
+	return m.vibeAITurnForTrack(text, fresh, refill, nil)
+}
+
+func (m *Model) vibeAITurnForTrack(text string, fresh, refill bool, track *provider.Track) tea.Cmd {
 	r := m.vibeAI
 	if r.cancel != nil {
 		r.cancel()
@@ -264,6 +295,8 @@ func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
 	r.savedSongs = nil
 	cfg := m.agentConfig()
 	cfg.LoadLibrary = m.vibeAILibrary()
+	cfg.AutoMixDebug = m.logW
+	autoMix := m.vibeAIAutoMixContextFor(track)
 	if fresh {
 		r.tracks, r.portion = nil, 0
 		r.feed.reset()
@@ -319,7 +352,7 @@ func (m *Model) vibeAITurnCmd(text string, fresh, refill bool) tea.Cmd {
 		for _, a := range answers {
 			r.engine.Answer(a.q, a.raw)
 		}
-		p, err := r.engine.Turn(ctx, text)
+		p, err := r.engine.TurnWithAutoMix(ctx, text, autoMix)
 		r.undelivered = err == nil && !fresh
 		return vibeAIDoneMsg{gen: gen, tracks: p.Tracks, note: p.Note, later: p.Later, playlist: p.Playlist, err: err, elapsed: time.Since(start), refill: refill}
 	}
@@ -399,12 +432,16 @@ func (m *Model) cancelVibeAI() {
 func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 	r := m.vibeAI
 	v := m.vibeAIP.m
+	if _, tick := msg.(stageTickMsg); !tick {
+		v.cache.invalidate()
+	}
 	switch msg := msg.(type) {
 	case stageTickMsg:
 		now := time.Time(msg)
 		if v.quit {
 			return nil
 		}
+		v.cache.tick(now)
 		dt := min(now.Sub(v.last), 100*time.Millisecond)
 		v.last = now
 		if e := v.initErr; e != "" {
@@ -429,10 +466,12 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 				v.st.Toast(m.errMsg)
 			}
 		}
-		if m.playerState.Track != nil {
-			v.st.Now(PlaybackID(*m.playerState.Track), m.playerState.Position.Seconds(), m.playerState.Playing)
-		}
+		changed := m.syncStageNow()
+		moving := v.st.Animating()
 		v.st.Step(dt.Seconds())
+		if changed || moving || v.st.Animating() || !m.stageSettledPaused() {
+			v.cache.invalidate()
+		}
 		v.drainWanted()
 		return tea.Batch(v.flush(), v.coverCmds(m.artHTTP), stageTick())
 
@@ -440,9 +479,15 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		if v.inflight > 0 {
 			v.inflight--
 		}
+		delete(v.pendingArt, msg.key)
 		if msg.err == nil && msg.img != nil {
 			v.st.SetCover(msg.key, msg.img)
+			delete(v.artTries, msg.key)
+		} else if msg.err != nil {
+			v.coverFailed(msg.key)
 		}
+		m.logCover(msg)
+		v.cache.redraw()
 		return nil
 
 	case stageStepMsg:
@@ -743,6 +788,7 @@ func (m *Model) vibeAIHandoff(s player.State) tea.Cmd {
 	}
 	st := r.staged
 	r.staged = nil
+	m.vibeAIP.m.cache.invalidate()
 	if m.musicLast != nil {
 		st.tracks = m.vibeAINotQueued(st.tracks)
 		m.musicLast = nil
@@ -823,8 +869,10 @@ func (m *Model) vibeAIStreamTick(s player.State) tea.Cmd {
 		return nil
 	}
 	r.streamForID = s.Track.ID
+	trigger := *s.Track
+	m.vibeAIP.m.cache.invalidate()
 	m.vibeAIP.m.NextGathering("")
-	return m.vibeAITurnCmd("", false, true)
+	return m.vibeAITurnForTrack("", false, true, &trigger)
 }
 
 const vibeAIPortion = 5
@@ -928,9 +976,10 @@ func (m *Model) setQueue(tracks []provider.Track) tea.Cmd {
 	m.musicLast = nil
 	if m.player == nil {
 		m.vibeAI.pendingIDs = ids
+		m.vibeAI.pendingTracks = tracks
 		return nil
 	}
-	return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
 }
 
 // appendQueue puts tracks at the end of the player queue.
@@ -943,19 +992,36 @@ func (m *Model) appendQueue(tracks []provider.Track) tea.Cmd {
 	m.queueIDs = append(m.queueIDs, ids...)
 	if m.player == nil {
 		m.vibeAI.pendingIDs = append(m.vibeAI.pendingIDs, ids...)
+		m.vibeAI.pendingTracks = append(m.vibeAI.pendingTracks, tracks...)
 		return nil
 	}
-	return m.playerCmd(func(p player.Player) error { return p.AppendQueue(ids) })
+	return m.playerCmd(func(p player.Player) error { return appendPlayerQueue(p, tracks, ids) })
+}
+
+// setPlayerQueue hands a whole track list to players that keep both IDs, and
+// the playback IDs to the ID-only engines.
+func setPlayerQueue(p player.Player, tracks []provider.Track, ids []string) error {
+	if q, ok := p.(player.TrackQueuer); ok {
+		return q.SetQueueTracks(tracks)
+	}
+	return p.SetQueue(ids)
+}
+
+func appendPlayerQueue(p player.Player, tracks []provider.Track, ids []string) error {
+	if q, ok := p.(player.TrackQueuer); ok {
+		return q.AppendQueueTracks(tracks)
+	}
+	return p.AppendQueue(ids)
 }
 
 // vibeAIFlushPending hands the player the queue that arrived before it was ready.
 func (m *Model) vibeAIFlushPending() tea.Cmd {
-	ids := m.vibeAI.pendingIDs
+	ids, tracks := m.vibeAI.pendingIDs, m.vibeAI.pendingTracks
 	if len(ids) == 0 || m.player == nil {
 		return nil
 	}
-	m.vibeAI.pendingIDs = nil
-	return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+	m.vibeAI.pendingIDs, m.vibeAI.pendingTracks = nil, nil
+	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
 }
 
 func (m *Model) vibeAISaveCmd() tea.Cmd {

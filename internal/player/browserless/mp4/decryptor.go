@@ -166,6 +166,10 @@ func DecryptSegment(
 	cfg AudioConfig,
 	decryptFn DecryptFunc,
 ) ([]byte, error) {
+	return DecryptSegmentBounded(segData, kid, cfg, 0, decryptFn)
+}
+
+func DecryptSegmentBounded(segData, kid []byte, cfg AudioConfig, limit int, decryptFn DecryptFunc) ([]byte, error) {
 	// Find moof box
 	moofIdx := bytes.Index(segData, []byte("moof"))
 	if moofIdx < 4 {
@@ -345,6 +349,9 @@ func DecryptSegment(
 		if sSize < 0 || currMdatOffset+sSize > len(mdatData) {
 			return nil, fmt.Errorf("sample %d exceeds mdat data bounds (size %d, remaining %d)", i, sSize, len(mdatData)-currMdatOffset)
 		}
+		if limit > 0 && (sSize > 8191-7 || sSize+7 > limit-outBuf.Len()) {
+			return nil, fmt.Errorf("sample %d exceeds ADTS output bound", i)
+		}
 		sampleBytes := mdatData[currMdatOffset : currMdatOffset+sSize]
 		currMdatOffset += sSize
 
@@ -352,6 +359,10 @@ func DecryptSegment(
 		decryptedSample, err := decryptFn(kid, encInfo.IV, sampleBytes, encInfo.Subsamples)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decrypt sample %d: %w", i, err)
+		}
+
+		if limit > 0 && len(decryptedSample) != sSize {
+			return nil, fmt.Errorf("sample %d changed size", i)
 		}
 
 		// Prepend ADTS header
