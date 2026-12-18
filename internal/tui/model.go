@@ -15,6 +15,7 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/library"
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/tui/art"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
 )
@@ -189,6 +190,9 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 		// loop and starves glowTick, causing the animation to freeze. Collapsing
 		// the burst into a single Update cycle keeps the UI responsive.
 		for {
+			if s.Error == player.ExplicitRestrictedError {
+				return playerStateMsg(s)
+			}
 			select {
 			case newer, ok := <-ch:
 				if !ok {
@@ -251,7 +255,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					title = s.Track.Artist + " — " + s.Track.Title
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
-				if m.player != nil {
+				if s.Error == player.ExplicitRestrictedError {
+					m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+					m.errExpiry = time.Now().Add(4 * time.Second)
+					if m.vibeAIP != nil && m.vibeAIP.m != nil && m.vibeAIP.m.st != nil && m.vibeAIP.m.lastErr != m.errMsg {
+						m.vibeAIP.m.st.Toast(m.errMsg)
+						if m.vibeAIP.m.st.MusicOpen() {
+							m.vibeAIP.m.st.MusicNotice(m.errMsg)
+						}
+						m.vibeAIP.m.lastErr = m.errMsg
+					}
+				} else if m.player != nil {
 					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
 				}
 			} else {

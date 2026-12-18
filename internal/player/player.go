@@ -16,6 +16,8 @@ const (
 
 var ErrAudioBitrateSavedPreferenceOnly = errors.New("audio bitrate saved as preference; backend cannot change bitrate at runtime")
 
+const ExplicitRestrictedError = "CONTENT_RESTRICTED: explicit restriction (failureType 3082)"
+
 // EQBand describes a single parametric equalizer band.
 // Gain is in dB (-12.0 to +12.0). Frequency is in Hz. Q is the quality factor.
 type EQBand struct {
