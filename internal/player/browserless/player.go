@@ -1047,6 +1047,71 @@ func (p *Player) Seek(position time.Duration) error {
 	return p.seek(position)
 }
 
+func (p *Player) seekRearmLocked(streamID, baseURL string, startSeg int, position time.Duration) (*mixInput, int64) {
+	if !p.canArmMixLocked() || p.state.Track == nil {
+		return nil, 0
+	}
+	curID := stableTrackID(*p.state.Track)
+	nextID := ""
+	if p.nextPrep != nil && !p.nextPrep.removed {
+		nextID = stableID(p.nextPrep)
+	} else if _, nt, ok := p.nextCandidateLocked(); ok {
+		nextID = stableTrackID(nt)
+	}
+	if curID == "" || nextID == "" {
+		return nil, 0
+	}
+	cutSample := p.mix.replayHints[replayPairKey(curID, nextID)]
+	if cutSample <= 0 {
+		return nil, 0
+	}
+	var manifest automixManifest
+	var rate int
+	var prep *preparedNext
+	if m := p.mix.active; m != nil && m.prep != nil && streamIDFromURL(m.prep.streamURL) == streamID {
+		manifest, rate, prep = m.gate.manifest, m.gate.rate, m.prep
+	} else {
+		st, err := p.streamer.automixStream(streamID)
+		if err != nil {
+			return nil, 0
+		}
+		r, err := st.nativeAutomixRate()
+		if err != nil {
+			return nil, 0
+		}
+		mf, err := automixManifestFor(st.segments, st.totalDur, r)
+		if err != nil {
+			return nil, 0
+		}
+		manifest, rate = mf, r
+		prep = &preparedNext{track: *p.state.Track, streamURL: baseURL, duration: st.totalDur, bitrate: p.state.Bitrate, idx: p.idx}
+	}
+	if startSeg < 0 || startSeg >= len(manifest.bounds)-1 {
+		return nil, 0
+	}
+	requestedSample := int64(position) * int64(rate) / int64(time.Second)
+	if requestedSample >= cutSample {
+		return nil, 0
+	}
+	startAU := max(int64(0), manifest.bounds[startSeg]-2)
+	segIdx, err := automixSegmentForAU(manifest, startAU)
+	if err != nil {
+		return nil, 0
+	}
+	input := p.armMixLocked(prep, Remainder{})
+	if input == nil {
+		return nil, 0
+	}
+	input.gate.mu.Lock()
+	input.gate.frontier = startAU
+	input.gate.origin = startAU*automixFramesPerAU + automixEncoderTrim
+	input.gate.startSeg = segIdx
+	input.gate.startSkip = int(startAU - manifest.bounds[segIdx]) //nolint:gosec // bounded by one segment
+	input.gate.baseSample = startAU * automixFramesPerAU
+	input.gate.mu.Unlock()
+	return input, startAU * automixFramesPerAU
+}
+
 func (p *Player) seek(position time.Duration) error {
 	p.mu.Lock()
 	if p.closed {
@@ -1078,19 +1143,49 @@ func (p *Player) seek(position time.Duration) error {
 		return nil
 	}
 
+	var rearmInput *mixInput
+	var resumeSample int64
+	baseURL, _, _ := strings.Cut(streamURL, "?")
+	if wasPlaying {
+		rearmInput, resumeSample = p.seekRearmLocked(streamID, baseURL, startSeg, position)
+	}
+
 	defer p.detachMixLocked().release()
+	if rearmInput != nil {
+		p.mix.active = &mixPlayback{mixInput: rearmInput}
+		p.setStreamLocked(baseURL, rearmInput.gate.track)
+	}
 	p.stagedPreps = nil
-	p.seekOffset = segOffset
+	if rearmInput != nil {
+		p.seekOffset = samplesDuration(resumeSample, rearmInput.gate.rate)
+	} else {
+		p.seekOffset = segOffset
+	}
 	p.ended = false
-	p.state.Position = segOffset
+	p.state.Position = p.seekOffset
 	s := p.state
 	p.mu.Unlock()
 
-	if p.sink != nil {
-		seekURI := fmt.Sprintf("%s?start_seg=%d", streamURL, startSeg)
-		p.sink.PlayURI(seekURI)
-		if !wasPlaying {
-			p.sink.Pause()
+	if rearmInput != nil && p.mix.sink.PlayAutoMixA(rearmInput.gate.uri, rearmInput.gate.generation) {
+		p.debug.emitf(rearmInput.gate.generation, "dispatch", "phase=a")
+	} else {
+		if rearmInput != nil {
+			p.mu.Lock()
+			if p.mix.active != nil && p.mix.active.mixInput == rearmInput {
+				p.detachMixLocked().release()
+			}
+			p.seekOffset = segOffset
+			p.state.Position = segOffset
+			s = p.state
+			p.mu.Unlock()
+			rearmInput = nil
+		}
+		if p.sink != nil {
+			seekURI := fmt.Sprintf("%s?start_seg=%d", streamURL, startSeg)
+			p.sink.PlayURI(seekURI)
+			if !wasPlaying {
+				p.sink.Pause()
+			}
 		}
 	}
 	p.bcast.Send(s)

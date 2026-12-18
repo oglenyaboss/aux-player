@@ -67,6 +67,9 @@ type AutomixGate struct {
 	manifest   automixManifest
 	rate       int
 	origin     int64
+	startSeg   int
+	startSkip  int
+	baseSample int64
 	clock      func(uint64) (time.Duration, bool)
 	paused     func() bool
 	stage      func(AutomixCommit) bool
@@ -183,6 +186,12 @@ func (s *StreamServer) ArmAutomix(streamID string, generation uint64, duration t
 	}
 	s.gates.byKey[key] = g
 	return g, nil
+}
+
+func (g *AutomixGate) seekBase() int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.baseSample
 }
 
 func (g *AutomixGate) URI() string           { return g.uri }

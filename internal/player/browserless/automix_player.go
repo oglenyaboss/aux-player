@@ -9,6 +9,7 @@ import (
 
 	"github.com/oglenyaboss/aux-player/internal/automix"
 	"github.com/oglenyaboss/aux-player/internal/player"
+	"github.com/oglenyaboss/aux-player/internal/provider"
 )
 
 type mixSink interface {
@@ -87,6 +88,32 @@ type mixState struct {
 	generation  uint64
 	active      *mixPlayback
 	history     []string
+	replayHints map[string]int64
+}
+
+func (p *Player) recordReplayHint(pair string, cutSample int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mix.replayHints == nil {
+		p.mix.replayHints = make(map[string]int64)
+	}
+	if p.mix.replayHints[pair] < cutSample {
+		p.mix.replayHints[pair] = cutSample
+	}
+}
+
+func stableID(p *preparedNext) string {
+	if p == nil {
+		return ""
+	}
+	return stableTrackID(p.track)
+}
+
+func stableTrackID(t provider.Track) string {
+	if t.CatalogID != "" {
+		return t.CatalogID
+	}
+	return t.ID
 }
 
 func (p *Player) initMix(engine mixEngine) {
@@ -95,7 +122,8 @@ func (p *Player) initMix(engine mixEngine) {
 		p.debug.emitf(0, "sink", "supported=off enabled=%s ready=%s", automixEnabledName(p.cfg.AutoMixEnabled()), automixReadinessName(p.mix.readiness))
 		return
 	}
-	p.mix = mixState{sink: sink, engine: engine, cacheDir: p.cfg.ResolvedAutoMixCacheDir()}
+	cacheDir := p.cfg.ResolvedAutoMixCacheDir()
+	p.mix = mixState{sink: sink, engine: engine, cacheDir: cacheDir, replayHints: scanReplayHints(cacheDir)}
 	sink.onMixBoundary(p.handleMixBoundary)
 	on := p.cfg.AutoMixEnabled()
 	p.debug.emitf(0, "sink", "supported=on enabled=%s ready=unchecked", automixEnabledName(on))
@@ -432,13 +460,17 @@ func (p *Player) handleMixBoundary(e mixBoundary) {
 		p.mu.Unlock()
 		return
 	}
-	m.boundary = e
-	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, e.source, e.running.Milliseconds())
+	source := e.source
+	if e.phase == mixBridge {
+		source += m.gate.seekBase()
+	}
+	m.boundary = mixBoundary{generation: e.generation, phase: e.phase, source: source, running: e.running}
+	p.debug.emitf(e.generation, "present", "phase=%s child_gen=%d source_frame=%d running_ms=%d", automixPhaseName(e.phase), c.ChildGeneration, source, e.running.Milliseconds())
 	if e.phase == mixBridge {
 		p.state.AutoMixing = true
 		h := p.mix.history
 		p.mix.history = append([]string{c.Recipe}, h[:min(len(h), 4)]...)
-		p.state.Position = samplesDuration(e.source, m.gate.rate)
+		p.state.Position = samplesDuration(source, m.gate.rate)
 	} else {
 		p.promoteMixLocked(m.tail)
 	}

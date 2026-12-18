@@ -547,6 +547,11 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if gate != nil && grant.media == nil {
+		gate.mu.Lock()
+		startSeg, skipAU = gate.startSeg, gate.startSkip
+		gate.mu.Unlock()
+	}
 
 	w.Header().Set("Content-Type", "audio/aac")
 	w.Header().Set("Cache-Control", "no-cache")
