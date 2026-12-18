@@ -129,20 +129,13 @@ type mixFixture struct {
 	bridge           []byte
 }
 
-func nullAudioEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("AUX_NULL_AUDIO", "1")
-}
-
 func newMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
-	t.Setenv("AUX_NULL_AUDIO", "1")
 	return newNullMixFixture(t, rate)
 }
 
 func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
-	nullAudioEnv(t)
 	f := newConfiguredMixFixture(t, rate, false, []int{50, 55, 59}, []int{33, 47})
 	f.bridge = automixFixturePCM(rate/3, rate, 550)
 	path := filepath.Join(t.TempDir(), "bridge.wav")
@@ -157,7 +150,9 @@ func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 
 func newConfiguredMixFixture(t *testing.T, rate int, enabled bool, groupsA, groupsB []int) *mixFixture {
 	t.Helper()
-	nullAudioEnv(t)
+	if os.Getenv("AUX_NULL_AUDIO") != "1" {
+		t.Setenv("AUX_NULL_AUDIO", "1")
+	}
 	a := newAutomixWindowFixture(t, rate, groupsA)
 	b := newAutomixToneFixture(t, a.server, rate, groupsB, 770)
 	c := newAutomixToneFixture(t, a.server, rate, []int{45}, 900)
