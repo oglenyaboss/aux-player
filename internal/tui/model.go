@@ -259,10 +259,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
 					m.errExpiry = time.Now().Add(4 * time.Second)
 					if m.vibeAIP != nil && m.vibeAIP.m != nil && m.vibeAIP.m.st != nil && m.vibeAIP.m.lastErr != m.errMsg {
+						m.vibeAIP.m.st.Toast(m.errMsg)
 						if m.vibeAIP.m.st.MusicOpen() {
 							m.vibeAIP.m.st.MusicNotice(m.errMsg)
-						} else {
-							m.vibeAIP.m.st.Toast(m.errMsg)
 						}
 						m.vibeAIP.m.lastErr = m.errMsg
 					}

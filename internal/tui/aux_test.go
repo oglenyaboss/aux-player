@@ -410,12 +410,28 @@ func TestAUXExplicitNoticeInMusicPalette(t *testing.T) {
 		t.Fatal("music palette must be open")
 	}
 	m.Update(playerStateMsg{Error: player.ExplicitRestrictedError, SkippedID: "i.2", Track: &provider.Track{ID: "i.2", Title: "Song", Artist: "Artist"}})
+	want := stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+	m.width, m.height = 80, 24
 	start := time.Now()
-	for i := 1; i <= 40; i++ {
+	visible := false
+	for i := 1; i <= 40 && !visible; i++ {
 		m.Update(stageTickMsg(start.Add(time.Duration(i) * 100 * time.Millisecond)))
-		if strings.Contains(auxFrame(m, 110, 32), "music.apple.com") {
-			return
-		}
+		visible = strings.Contains(auxFrame(m, 80, 24), want)
 	}
-	t.Error("explicit notice never became visible over the music palette")
+	if !visible {
+		t.Fatal("explicit notice never became fully visible in the narrow music palette")
+	}
+	press(m, "esc")
+	press(m, "esc")
+	if m.vibeAIP.m.st.MusicOpen() {
+		t.Fatal("music palette must be closed")
+	}
+	visible = false
+	for i := 41; i <= 80 && !visible; i++ {
+		m.Update(stageTickMsg(start.Add(time.Duration(i) * 100 * time.Millisecond)))
+		visible = strings.Contains(auxFrame(m, 80, 24), want)
+	}
+	if !visible {
+		t.Error("explicit notice was lost when the music palette closed")
+	}
 }
