@@ -878,6 +878,55 @@ func TestPrepareFailureIsSanitized(t *testing.T) {
 	}
 }
 
+type delayedNoMatch struct {
+	at, release chan struct{}
+	once        sync.Once
+}
+
+func (*delayedNoMatch) Error() string { return "no match" }
+
+func (d *delayedNoMatch) Unwrap() error {
+	d.once.Do(func() { close(d.at); <-d.release })
+	return apple.ErrNoCatalogMatch
+}
+
+func TestLateResolveDoesNotSkipReplacement(t *testing.T) {
+	e := &delayedNoMatch{at: make(chan struct{}), release: make(chan struct{})}
+	p := &Player{sink: noopSink{}, provider: &fakeCatalog{resolveErr: e}, streamer: &StreamServer{}}
+	p.prepare = func(_ context.Context, id string, _ bool) (string, time.Duration, error) {
+		return "http://127.0.0.1:8080/stream/" + id + "/file.aac", time.Minute, nil
+	}
+	defer p.bcast.Close()
+	sub := p.Subscribe()
+	if err := p.SetQueueTracks([]provider.Track{{ID: "i.old", Title: "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	<-e.at
+	if err := p.SetQueueTracks([]provider.Track{{ID: "1", Title: "chosen"}, {ID: "2", Title: "following"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, sub, func(s player.State) bool { return s.Playing && s.Track != nil && s.Track.ID == "1" })
+	close(e.release)
+	p.jobs.Wait()
+	for {
+		select {
+		case s := <-sub:
+			if s.SkippedID != "" {
+				id := ""
+				if s.Track != nil {
+					id = s.Track.ID
+				}
+				t.Fatalf("late skip=%q attributed to track=%q playing=%t; index=%d, want no skip on the replacement", s.SkippedID, id, s.Playing, p.QueueIndex())
+			}
+		case <-time.After(300 * time.Millisecond):
+			if got := p.QueueIndex(); got != 0 {
+				t.Fatalf("index=%d, want 0: the replacement queue must not advance", got)
+			}
+			return
+		}
+	}
+}
+
 // R1: the player leaves the skip to the host, which owns Next for every engine.
 func TestSkipUnavailableLeavesAdvanceToHost(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

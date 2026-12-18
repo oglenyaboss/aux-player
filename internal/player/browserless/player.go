@@ -594,12 +594,16 @@ func (p *Player) failPlayback(ctx context.Context, t provider.Track, catalogID, 
 // skipUnavailable reports a track the storefront cannot play: the skipped ID
 // travels on the state, the reason stays a safe stage and class. The owner of
 // the skip is the host, which calls Next once for every restricted state.
-func (p *Player) skipUnavailable(t provider.Track, catalogID, stage, class string) {
+func (p *Player) skipUnavailable(ctx context.Context, t provider.Track, catalogID, stage, class string) {
 	skippedID := t.ID
 	if skippedID == "" {
 		skippedID = catalogID
 	}
 	p.mu.Lock()
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return
+	}
 	p.state.Loading = false
 	s := p.state
 	if stage == "resolve" {
@@ -743,7 +747,7 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 				return
 			}
 			if errors.Is(err, errNoCatalogMatch) || errors.Is(err, apple.ErrNoCatalogMatch) {
-				p.skipUnavailable(t, "", "resolve", "unresolved")
+				p.skipUnavailable(ctx, t, "", "resolve", "unresolved")
 				return
 			}
 			p.failPlayback(ctx, t, "", "resolve", err)
@@ -805,14 +809,20 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 			}
 			if errors.Is(err, license.ErrTrackUnavailable) {
 				if !errors.Is(err, license.ErrExplicitRestricted) {
-					p.skipUnavailable(t, catalogID, "prepare", "unavailable")
+					p.skipUnavailable(ctx, t, catalogID, "prepare", "unavailable")
 					return
 				}
 				skippedID := t.ID
 				if skippedID == "" {
 					skippedID = catalogID
 				}
+				p.transport.Lock()
 				p.mu.Lock()
+				if ctx.Err() != nil {
+					p.mu.Unlock()
+					p.transport.Unlock()
+					return
+				}
 				p.state.Loading = false
 				s := p.state
 				s.Error = player.ExplicitRestrictedError
@@ -823,9 +833,10 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 				}
 				p.mu.Unlock()
 				p.bcast.SendLog(s, "[skip] explicit restriction (failureType 3082): "+skippedID)
-				if hasMore {
-					_ = p.Next()
+				if hasMore && ctx.Err() == nil {
+					_ = p.nextWithMix(true)
 				}
+				p.transport.Unlock()
 				return
 			}
 			p.failPlayback(ctx, t, catalogID, "prepare", err)
@@ -958,7 +969,9 @@ func (p *Player) Next() error {
 	return p.next()
 }
 
-func (p *Player) next() error {
+func (p *Player) next() error { return p.nextWithMix(false) }
+
+func (p *Player) nextWithMix(allowMix bool) error {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1031,7 +1044,7 @@ func (p *Player) next() error {
 		return nil
 	}
 	p.mu.Unlock()
-	p.prepareSource(t, false)
+	p.prepareSource(t, allowMix)
 	return nil
 }
 

@@ -400,6 +400,20 @@ func TestWaitForStatePreservesExplicitSkip(t *testing.T) {
 	}
 }
 
+func TestWaitForStatePreservesRestrictedSkip(t *testing.T) {
+	ch := make(chan player.State, 2)
+	ch <- player.State{Error: "CONTENT_RESTRICTED: track unavailable", SkippedID: "1", Track: &provider.Track{ID: "1", Title: "One"}}
+	ch <- player.State{Volume: 0.7}
+	first, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || first.Error != "CONTENT_RESTRICTED: track unavailable" || first.SkippedID != "1" {
+		t.Fatalf("first delivered = %+v, want the restricted skip", first)
+	}
+	second, ok := waitForState(ch)().(playerStateMsg)
+	if !ok || second.Volume != 0.7 {
+		t.Fatalf("second delivered = %+v, want the pending volume state", second)
+	}
+}
+
 func TestAUXExplicitNoticeHeldUntilPlay(t *testing.T) {
 	m := auxModel(t, newMockPlayer(), nil, Options{})
 	vibeAITypeText(m, "jazz")

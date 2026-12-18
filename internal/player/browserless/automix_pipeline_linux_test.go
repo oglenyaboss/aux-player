@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/automix"
+	"github.com/oglenyaboss/aux-player/internal/player"
+	"github.com/oglenyaboss/aux-player/internal/player/browserless/license"
 	"github.com/oglenyaboss/aux-player/internal/provider"
 	"github.com/oglenyaboss/aux-player/internal/vibeai"
 	"github.com/oglenyaboss/aux-player/internal/vibeai/llm"
@@ -366,6 +368,27 @@ func TestAutoMixPlayerRenderedPipeline(t *testing.T) {
 		}
 	}
 	checkWorkers()
+}
+
+func TestExplicitSkipArmsNextPairForAutoMix(t *testing.T) {
+	f := newMixFixture(t, 44100)
+	f.tracks = append([]provider.Track{{ID: "X", Title: "X", CatalogID: "X"}}, f.tracks...)
+	f.prepare = func(_ context.Context, id string) error {
+		if id == "X" {
+			return errors.Join(license.ErrExplicitRestricted, license.ErrTrackUnavailable)
+		}
+		return nil
+	}
+	f.play(t, true)
+	waitState(t, f.states, func(s player.State) bool { return s.SkippedID == "X" })
+	f.waitTrack(t, "A")
+	if got := f.p.QueueIndex(); got != 1 {
+		t.Fatalf("index=%d, want 1: exactly one advance past X", got)
+	}
+	req := awaitCommit(t, f.requests)
+	if req.A.CatalogID != "A" || req.B.CatalogID != "B" {
+		t.Fatalf("pair=%s->%s, want A->B eligible after the explicit skip", req.A.CatalogID, req.B.CatalogID)
+	}
 }
 
 func verifyPipelinePCM(t *testing.T, rate int, files fs.FS, refs [][]byte) {

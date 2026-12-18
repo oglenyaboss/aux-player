@@ -191,7 +191,7 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 		// loop and starves glowTick, causing the animation to freeze. Collapsing
 		// the burst into a single Update cycle keeps the UI responsive.
 		for {
-			if s.Error == player.ExplicitRestrictedError {
+			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				return playerStateMsg(s)
 			}
 			select {
