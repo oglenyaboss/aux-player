@@ -20,6 +20,9 @@ const (
 	automixMinReadBytes = 16 << 10
 	automixChunkAUs     = 16
 	automixMaxGates     = 4
+	// automixCarryStageRetries bounds no-progress stage polls (20ms each
+	// in reserve) for a carried plan whose clock never advances.
+	automixCarryStageRetries = 50
 )
 
 type AutomixCommit struct {
@@ -73,7 +76,6 @@ type AutomixGate struct {
 	baseSample    int64
 	seekRequested int64
 	carryWait     chan struct{}
-	stageWait     chan struct{}
 	carryStage    bool
 	clock         func(uint64) (time.Duration, bool)
 	paused        func() bool
@@ -81,19 +83,20 @@ type AutomixGate struct {
 	ready         chan struct{}
 	done          chan struct{}
 
-	mu       sync.Mutex
-	owner    bool
-	retired  bool
-	readers  int
-	frontier int64
-	state    automixGateState
-	reason   automixFinish
-	plan     AutomixCommit
-	target   remainderGrant
-	observed segmentDigests
-	measured segmentDigests
-	runway   automixByteRunway
-	wav      []byte
+	mu           sync.Mutex
+	owner        bool
+	retired      bool
+	readers      int
+	frontier     int64
+	stageRetries int
+	state        automixGateState
+	reason       automixFinish
+	plan         AutomixCommit
+	target       remainderGrant
+	observed     segmentDigests
+	measured     segmentDigests
+	runway       automixByteRunway
+	wav          []byte
 }
 
 type automixByteRunway struct {
@@ -384,7 +387,10 @@ func (g *AutomixGate) finishLocked(reason automixFinish) {
 		g.state, g.plan, g.wav, g.target = automixOrdinary, AutomixCommit{}, nil, remainderGrant{}
 	}
 	g.reason = reason
-	g.observed, g.measured = nil, nil
+	g.observed = nil
+	if reason != finishStage {
+		g.measured = nil
+	}
 	if g.server != nil {
 		g.server.debug.emitFinish(g.generation, reason, recipe)
 	}
@@ -406,7 +412,7 @@ func (g *AutomixGate) retireWithReason(reason automixFinish) bool {
 	defer g.mu.Unlock()
 	g.finishLocked(reason)
 	g.retired = true
-	g.wav, g.from, g.target = nil, remainderGrant{}, remainderGrant{}
+	g.wav, g.from, g.target, g.measured = nil, remainderGrant{}, remainderGrant{}, nil
 	return g.readers == 0 && !g.owner
 }
 
@@ -544,13 +550,6 @@ func (g *AutomixGate) segmentFrames(segment int, data []byte) []adtsFrame {
 	return frames
 }
 
-func (g *AutomixGate) stageRetry() <-chan struct{} {
-	if g.stageWait == nil {
-		g.stageWait = make(chan struct{})
-	}
-	return g.stageWait
-}
-
 func (g *AutomixGate) elapsedAt(au int64) time.Duration {
 	frames := max(int64(0), au*automixFramesPerAU-g.origin)
 	rate := int64(g.rate)
@@ -571,14 +570,22 @@ func (g *AutomixGate) tryReserve(ctx context.Context, segmentEnd int64, pos time
 	}
 	if g.state == automixOpen && g.wav != nil && g.frontier == g.plan.CutAU {
 		if g.carryStage && pos <= 0 {
-			return 0, g.stageRetry(), true
+			if paused {
+				return 0, nil, true
+			}
+			g.stageRetries++
+			if g.stageRetries < automixCarryStageRetries {
+				return 0, nil, true
+			}
+			g.finishLocked(finishOrdinary)
+		} else {
+			staged := g.stage(g.plan)
+			reason := finishStageRefused
+			if staged {
+				reason = finishStage
+			}
+			g.finishLocked(reason)
 		}
-		staged := g.stage(g.plan)
-		reason := finishStageRefused
-		if staged {
-			reason = finishStage
-		}
-		g.finishLocked(reason)
 	}
 	if g.state != automixOpen {
 		return segmentEnd, nil, g.state == automixOrdinary
@@ -613,7 +620,7 @@ func (g *AutomixGate) reserve(ctx context.Context, segmentEnd int64) (int64, boo
 		default:
 		}
 		pos, active := g.clock(g.generation)
-		paused := g.paused != nil && g.runway.bytes < automixMinReadBytes && g.paused()
+		paused := g.paused != nil && g.paused()
 		end, published, ok := g.tryReserve(ctx, segmentEnd, pos, active, paused)
 		if end != 0 || !ok {
 			return end, ok

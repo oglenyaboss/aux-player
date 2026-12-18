@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,10 +129,9 @@ type mixFixture struct {
 	bridge           []byte
 }
 
-var nullAudioOnce sync.Once
-
-func nullAudioEnv() {
-	nullAudioOnce.Do(func() { _ = os.Setenv("AUX_NULL_AUDIO", "1") })
+func nullAudioEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("AUX_NULL_AUDIO", "1")
 }
 
 func newMixFixture(t *testing.T, rate int) *mixFixture {
@@ -144,7 +142,7 @@ func newMixFixture(t *testing.T, rate int) *mixFixture {
 
 func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 	t.Helper()
-	nullAudioEnv()
+	nullAudioEnv(t)
 	f := newConfiguredMixFixture(t, rate, false, []int{50, 55, 59}, []int{33, 47})
 	f.bridge = automixFixturePCM(rate/3, rate, 550)
 	path := filepath.Join(t.TempDir(), "bridge.wav")
@@ -159,7 +157,7 @@ func newNullMixFixture(t *testing.T, rate int) *mixFixture {
 
 func newConfiguredMixFixture(t *testing.T, rate int, enabled bool, groupsA, groupsB []int) *mixFixture {
 	t.Helper()
-	nullAudioEnv()
+	nullAudioEnv(t)
 	a := newAutomixWindowFixture(t, rate, groupsA)
 	b := newAutomixToneFixture(t, a.server, rate, groupsB, 770)
 	c := newAutomixToneFixture(t, a.server, rate, []int{45}, 900)

@@ -1057,10 +1057,13 @@ func (p *Player) seekRearmLocked(streamID, baseURL string, startSeg int, positio
 	}
 	curID := stableTrackID(*p.state.Track)
 	nextID := ""
+	nextIdx := -1
 	if p.nextPrep != nil && !p.nextPrep.removed {
 		nextID = stableID(p.nextPrep)
-	} else if _, nt, ok := p.candidateLocked(false); ok {
+		nextIdx = p.nextPrep.idx
+	} else if idx, nt, ok := p.candidateLocked(false); ok {
 		nextID = stableTrackID(nt)
+		nextIdx = idx
 	}
 	if curID == "" || nextID == "" {
 		return nil, 0
@@ -1115,7 +1118,7 @@ func (p *Player) seekRearmLocked(streamID, baseURL string, startSeg int, positio
 	input.gate.baseSample = startAU * automixFramesPerAU
 	input.gate.seekRequested = requestedSample
 	input.gate.mu.Unlock()
-	p.captureCarriedLocked(old, input, nextID, requestedSample)
+	p.captureCarriedLocked(old, input, nextID, nextIdx, requestedSample)
 	return input, startAU * automixFramesPerAU
 }
 

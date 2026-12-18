@@ -214,14 +214,59 @@ func (p *Player) detachMixLocked() *mixPlayback {
 	return m
 }
 
-func (p *Player) retireLoserLocked(m *mixPlayback) bool {
+func (p *Player) prepStaleLocked(prep *preparedNext) bool {
+	if prep == nil {
+		return false
+	}
+	if prep.removed || prep.idx < 0 || prep.idx >= len(p.queue) || p.queue[prep.idx].ID != prep.track.ID {
+		return true
+	}
+	if p.state.ShuffleMode {
+		return false
+	}
+	idx, _, ok := p.candidateLocked(false)
+	return !ok || prep.idx != idx
+}
+
+func (p *Player) activeChildStaleLocked() bool {
+	m := p.mix.active
+	if m == nil {
+		return false
+	}
+	return p.prepStaleLocked(m.wholePrep()) || p.prepStaleLocked(m.tailPrep())
+}
+
+func (m *mixPlayback) wholePrep() *preparedNext {
+	if m == nil || m.whole == nil {
+		return nil
+	}
+	return m.whole.prep
+}
+
+func (m *mixPlayback) tailPrep() *preparedNext {
+	if m == nil || m.tail == nil {
+		return nil
+	}
+	return m.tail.prep
+}
+
+func (p *Player) retireLoserLocked(m *mixPlayback, fallback *preparedNext) bool {
 	if _, won := m.gate.Committed(); won {
 		m.whole.release()
 		m.whole = nil
 		return true
 	}
 	if m.tail != nil {
-		p.mix.sink.WithdrawAutoMixInput(m.gate.generation, m.tail.gate.generation, "")
+		uri := ""
+		if fallback != nil {
+			uri = fallback.streamURL
+		}
+		if p.mix.sink.WithdrawAutoMixInput(m.gate.generation, m.tail.gate.generation, uri) && fallback != nil {
+			p.rememberStagedLocked(fallback)
+			if p.sink != nil {
+				p.sink.SetNextURI(fallback.streamURL)
+			}
+		}
 		m.tail.release()
 		m.tail = nil
 	}
@@ -237,7 +282,11 @@ func (p *Player) disarmPairLocked(keepFallback bool) bool {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	if p.retireLoserLocked(m) {
+	var fallback *preparedNext
+	if keepFallback && m.whole == nil && m.tail != nil && !p.prepStaleLocked(m.tail.prep) {
+		fallback = m.tail.prep
+	}
+	if p.retireLoserLocked(m, fallback) {
 		if !p.canArmMixLocked() {
 			m.tail.gate.Disarm()
 		}
@@ -265,8 +314,15 @@ func (p *Player) disarmPairLocked(keepFallback bool) bool {
 }
 
 func (p *Player) refreshPairLocked() bool {
+	if p.mix.active == nil {
+		return true
+	}
+	if p.activeChildStaleLocked() {
+		p.disarmPairLocked(false)
+		return true
+	}
 	prep := p.prefetchPrep
-	if p.mix.active == nil || prep == nil {
+	if prep == nil {
 		return true
 	}
 	idx := prep.idx
@@ -359,7 +415,7 @@ func (p *Player) nextSlotFreeLocked() bool {
 	return m.whole == nil && !published && !p.committedMixLocked()
 }
 
-func (p *Player) captureCarriedLocked(old *mixPlayback, input *mixInput, nextID string, requestedSample int64) {
+func (p *Player) captureCarriedLocked(old *mixPlayback, input *mixInput, nextID string, nextIdx int, requestedSample int64) {
 	if old == nil || old.gate == input.gate || old.gate.track != input.gate.track || old.gate.source != input.gate.source {
 		return
 	}
@@ -374,7 +430,8 @@ func (p *Player) captureCarriedLocked(old *mixPlayback, input *mixInput, nextID 
 	} else if target.media != nil && old.whole != nil {
 		from, bPrep = target, old.whole.prep
 	}
-	if from.media == nil || bPrep == nil || stableID(bPrep) != nextID ||
+	if from.media == nil || bPrep == nil || stableID(bPrep) != nextID || bPrep.removed ||
+		bPrep.idx != nextIdx || bPrep.idx < 0 || bPrep.idx >= len(p.queue) || p.queue[bPrep.idx].ID != bPrep.track.ID ||
 		from.streamID != streamIDFromURL(bPrep.streamURL) || from.rate != input.gate.rate ||
 		plan.Remainder.Rate() != input.gate.rate || plan.Remainder.StreamID() != from.streamID ||
 		input.gate.manifest.verifyTerminal && len(digests) == 0 {
@@ -446,7 +503,7 @@ func (p *Player) registerCarriedLocked(active *mixPlayback, input *mixInput) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.mix.active == active {
-			p.retireLoserLocked(active)
+			p.retireLoserLocked(active, nil)
 		}
 	})
 }
@@ -504,7 +561,7 @@ func (p *Player) startMixRenderLocked() {
 		p.debug.emitf(gen, "watch", "committed=%t reason=%s", committed, safeAutomixFinish(reason))
 		p.mu.Lock()
 		if p.mix.active == m {
-			p.retireLoserLocked(m)
+			p.retireLoserLocked(m, nil)
 		}
 		p.mu.Unlock()
 	})
