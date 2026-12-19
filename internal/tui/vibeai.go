@@ -659,6 +659,7 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		if msg.Rating == -1 && t.ID == r.heardID {
 			r.heardID, r.heardPos, r.heardTrack = "", 0, provider.Track{}
 			m.appendLog("[player] next")
+			m.seek.reset()
 			m.playerState.Loading = true
 			return m.playerCmd(func(p player.Player) error { return p.Next() })
 		}
@@ -969,6 +970,7 @@ func (m *Model) setQueue(tracks []provider.Track) tea.Cmd {
 	m.queueIDs = ids
 	first := tracks[0]
 	m.playerState.Track = &first
+	m.seek.reset()
 	m.playerState.Loading = true
 	m.playerState.Playing = false
 	m.playerState.Position = 0

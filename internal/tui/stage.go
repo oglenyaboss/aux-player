@@ -218,21 +218,16 @@ func (s *stageScreen) Paste(text string) tea.Cmd {
 // the player, not the screen), and the host forwards them to the active panel.
 func (s *stageScreen) seekCmd(right bool) tea.Cmd {
 	h := s.host
-	if h.playerState.Track == nil {
+	pos, seq, ok := h.nextSeekTarget(right)
+	if !ok {
 		return nil
 	}
-	step, dir := -10*time.Second, "←"
+	dir := "←"
 	if right {
-		step, dir = 10*time.Second, "→"
-	}
-	pos := max(0, h.playerState.Position+step)
-	if right {
-		if dur := h.playerState.Track.Duration; dur > 0 && pos > dur {
-			pos = dur
-		}
+		dir = "→"
 	}
 	h.appendLog(fmt.Sprintf("[player] seek %s %s", dir, FormatDuration(pos)))
-	return h.playerCmd(func(p player.Player) error { return p.Seek(pos) })
+	return h.seekPlayerCmd(pos, seq)
 }
 
 // ── actions → messages ────────────────────────────────────────────────────

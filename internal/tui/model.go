@@ -44,6 +44,7 @@ type Model struct {
 
 	playerState player.State
 	stateCh     <-chan player.State
+	seek        seekState
 
 	queueIDs     []string                  // current playback queue IDs
 	queueTracks  []provider.Track          // full track objects for the agent's stream top-up
@@ -322,6 +323,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vibeAIOnState(s)
 		cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
 		m.playerState = s
+		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading {
+			m.seek.reset()
+		}
 		if !wasPlaying && m.playerState.Playing {
 			m.appendLog("[player] playing")
 		} else if wasPlaying && !m.playerState.Playing && !m.playerState.Loading {
@@ -342,6 +346,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vibeAIP.m.notice = &msg
 
 	case EngineReadyMsg:
+		m.seek.reset()
 		m.player = msg.Player
 		m.provider = msg.Provider
 		m.library = nil
@@ -422,10 +427,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.togglePlayPause()
 	case "n":
 		m.appendLog("[player] next")
+		m.seek.reset()
 		m.playerState.Loading = true
 		return m.playerCmd(func(p player.Player) error { return p.Next() })
 	case "p":
 		m.appendLog("[player] previous")
+		m.seek.reset()
 		m.playerState.Loading = true
 		return m.playerCmd(func(p player.Player) error { return p.Previous() })
 	case "left", "right":

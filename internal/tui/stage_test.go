@@ -349,8 +349,8 @@ func TestStageSeekPassesThrough(t *testing.T) {
 		t.Fatal("right: the scene declines it, the host must keep seeking")
 	}
 	_ = cmd()
-	if !plyr.seekCalled || plyr.seekPos != 40*time.Second {
-		t.Errorf("seek: called=%v pos=%v, want 40s forward", plyr.seekCalled, plyr.seekPos)
+	if !plyr.seekCalled || plyr.seekPos != 30*time.Second {
+		t.Errorf("seek: called=%v pos=%v, want 30s forward", plyr.seekCalled, plyr.seekPos)
 	}
 }
 
