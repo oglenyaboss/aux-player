@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/vibeai"
 )
 
 type seekRecorder struct {
@@ -165,6 +166,57 @@ func TestRapidSeekStaleStateBetweenPresses(t *testing.T) {
 	pressSeek(t, m, "right")
 	if mp.seekPos != 179*time.Second {
 		t.Fatalf("right after stale state: pos=%v, want 179s", mp.seekPos)
+	}
+}
+
+func TestRapidSeekReplay(t *testing.T) {
+	mp := newMockPlayer()
+	m := seekModel(t, mp, "1", time.Minute, 3*time.Minute)
+	pressSeek(t, m, "right")
+	tr := *m.playerState.Track
+	runAll(m.musicPlayTracks([]provider.Track{tr}, nil))
+	if !m.playerState.Loading {
+		t.Fatal("not loading")
+	}
+	mp.stateCh <- player.State{Track: &tr, Loading: true}
+	mp.stateCh <- player.State{Track: &tr, Playing: true}
+	m.Update(waitForState(mp.stateCh)())
+	if m.playerState.Position != 0 || m.playerState.Loading {
+		t.Fatal("not restarted")
+	}
+	pressSeek(t, m, "right")
+	if mp.seekPos != 10*time.Second {
+		t.Errorf("replayed 1 from zero, right: got %v, want 10s", mp.seekPos)
+	}
+}
+
+func TestRapidSeekDislike(t *testing.T) {
+	mp := newMockPlayer()
+	m := seekModel(t, mp, "1", time.Minute, 3*time.Minute)
+	m.vibeAI.feed.tracks = []vibeai.Track{{ID: "1"}, {ID: "2"}}
+	m.vibeAI.heardID = "1"
+	old := auxPress(m, "right")
+	_, next := m.Update(VibeAIRateMsg{Index: 0, Rating: -1})
+	runAll(next)
+	if !mp.nextCalled || !m.playerState.Loading {
+		t.Fatal("not skipped")
+	}
+	runAll(old)
+	if mp.seekCalled {
+		t.Errorf("delayed seek after dislike/Next: got %v, want no seek", mp.seekPos)
+	}
+}
+
+func TestRapidSeekLoadingToReady(t *testing.T) {
+	mp := newMockPlayer()
+	m := seekModel(t, mp, "1", 0, 3*time.Minute)
+	tr := m.playerState.Track
+	m.Update(playerStateMsg{Track: tr, Loading: true})
+	pressSeek(t, m, "right")
+	m.Update(playerStateMsg{Track: tr, Playing: true})
+	pressSeek(t, m, "right")
+	if mp.seekPos != 10*time.Second {
+		t.Errorf("right while loading, then ready at zero, right: got %v, want 10s", mp.seekPos)
 	}
 }
 

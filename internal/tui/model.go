@@ -323,7 +323,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vibeAIOnState(s)
 		cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
 		m.playerState = s
-		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading {
+		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading {
 			m.seek.reset()
 		}
 		if !wasPlaying && m.playerState.Playing {
