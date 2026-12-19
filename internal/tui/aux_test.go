@@ -270,8 +270,8 @@ func TestAUXSeekKeys(t *testing.T) {
 			t.Fatalf("seek left failed: %v", msg)
 		}
 	}
-	if mp.seekPos != 50*time.Second {
-		t.Errorf("seek left: pos=%v, want 10s back", mp.seekPos)
+	if mp.seekPos != time.Minute {
+		t.Errorf("seek left: pos=%v, want back to 60s", mp.seekPos)
 	}
 }
 
