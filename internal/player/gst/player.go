@@ -584,6 +584,31 @@ gboolean aux_uri_is_whole_track(const gchar* uri) {
     return uri && g_str_has_prefix(uri, "http://127.0.0.1:") && !strstr(uri, "start_seg=");
 }
 
+gboolean aux_uri_is_loopback_stream(const gchar* uri) {
+    const gchar* prefix = "http://127.0.0.1:";
+    const gchar* p = uri;
+    if (!p || strncmp(p, prefix, strlen(prefix)) != 0) return FALSE;
+    p += strlen(prefix);
+    int port = 0, digits = 0;
+    while (g_ascii_isdigit(*p)) {
+        port = port * 10 + (*p - '0');
+        if (port > 65535) return FALSE;
+        p++;
+        digits++;
+    }
+    return digits > 0 && port > 0 && strncmp(p, "/stream/", 8) == 0;
+}
+
+static void aux_source_setup(GstElement* playbin, GstElement* src, gpointer data) {
+    (void)playbin;
+    (void)data;
+    GstElementFactory* f = gst_element_get_factory(src);
+    if (!f || strcmp(gst_plugin_feature_get_name(f), "souphttpsrc") || !GST_IS_URI_HANDLER(src)) return;
+    gchar* uri = gst_uri_handler_get_uri(GST_URI_HANDLER(src));
+    if (aux_uri_is_loopback_stream(uri)) g_object_set(src, "timeout", (guint)0, NULL);
+    g_free(uri);
+}
+
 // on_filter_event moves each whole-track stream's segment start past the
 // priming, so the sink drops those samples. Runs on the streaming thread.
 static GstPadProbeReturn on_filter_event(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
@@ -808,6 +833,8 @@ static GstElement* aux_gst_new(GstElement** eqOut, AuxGstState* st) {
     if (!p) p = gst_element_factory_make("playbin", "aux-audio");
     if (p) {
         g_signal_connect(p, "about-to-finish", G_CALLBACK(on_about_to_finish), (gpointer)st);
+        if (g_signal_lookup("source-setup", G_OBJECT_TYPE(p)))
+            g_signal_connect(p, "source-setup", G_CALLBACK(aux_source_setup), NULL);
         const char* null_env = getenv("AUX_NULL_AUDIO");
         if (null_env && strcmp(null_env, "1") == 0) {
             GstElement* fake = gst_element_factory_make("fakesink", "aux-nullsink");
@@ -1170,6 +1197,12 @@ func uriIsWholeTrack(uri string) bool {
 	cs := C.CString(uri)
 	defer C.free(unsafe.Pointer(cs))
 	return C.aux_uri_is_whole_track(cs) != 0
+}
+
+func uriIsLoopbackStream(uri string) bool {
+	cs := C.CString(uri)
+	defer C.free(unsafe.Pointer(cs))
+	return C.aux_uri_is_loopback_stream(cs) != 0
 }
 
 // OnEOS registers a callback fired (in a goroutine) when the stream ends.
