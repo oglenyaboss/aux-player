@@ -3,6 +3,14 @@
 AUX started as a fork of [vibez](https://github.com/simonepelosi/vibez) by Simone Pelosi.
 The vibez history up to the fork is in git.
 
+## [1.5.0] — 2026-12-19
+
+- Turn on AutoMix in Settings to hear beat-matched transitions between Apple Music tracks on Linux with the browserless player. It’s off by default. The player shows an animated cue while a mix is playing.
+- Open an artist from Music search to browse top songs, albums, singles and featured playlists.
+- A long pause no longer makes the player restart the track when you resume. Rapid presses of `←` and `→` now add up, even if the progress bar hasn’t caught up yet.
+- AUX explains when Apple Music skips a track because explicit content is restricted.
+- AUX redraws less often in the background and reuses the last frame when playback is paused.
+
 ## [1.4.2] — 2026-11-26
 
 - Press `Enter` on an album in search to play it from the first track. If you pick something else while the album loads, the late response no longer replaces your newer choice. An album with no playable tracks now says so and leaves the queue alone.
