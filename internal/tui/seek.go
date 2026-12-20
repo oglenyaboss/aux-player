@@ -92,12 +92,19 @@ func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64
 // through the player's precise line seek, under the same execution lock and
 // latest-sequence check as the arrow seeks: a superseded command never
 // dispatches, and a failure clears the burst so a retry rebases on reality.
-func (m *Model) seekLinePlayerCmd(pos time.Duration, seq, gen uint64) tea.Cmd {
+func (m *Model) seekLinePlayerCmd(key string, sgen, sseq uint64, pos time.Duration, seq, gen uint64) tea.Cmd {
 	s := &m.seek
-	return m.playerCmd(func(p player.Player) error {
+	p := m.player
+	return func() tea.Msg {
+		done := func(ok bool) tea.Msg {
+			return lyricsJumpDoneMsg{key: key, gen: sgen, seq: sseq, ok: ok}
+		}
+		if p == nil {
+			return done(false)
+		}
 		ls, ok := p.(player.LineSeeker)
 		if !ok {
-			return nil
+			return done(false)
 		}
 		s.execMu.Lock()
 		defer s.execMu.Unlock()
@@ -114,10 +121,10 @@ func (m *Model) seekLinePlayerCmd(pos time.Duration, seq, gen uint64) tea.Cmd {
 				s.seq++
 			}
 			s.mu.Unlock()
-			return err
+			return done(false)
 		}
-		return nil
-	})
+		return done(true)
+	}
 }
 
 func (m *Model) seekPlayerCmd(pos time.Duration, seq uint64) tea.Cmd {

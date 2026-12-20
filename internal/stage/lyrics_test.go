@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/oglenyaboss/aux-player/internal/lyrics"
 )
 
@@ -153,9 +154,9 @@ func TestLyricsFollowActiveLine(t *testing.T) {
 	if para, _ := m.lyricsActive(); para != 1 {
 		t.Fatalf("13.9 + 0.2s of play: active=%d, want the second line", para)
 	}
-	m.Now(tr[0].Key(), 13.9, true)
+	m.Now(tr[0].Key(), 13.95, true)
 	if para, _ := m.lyricsActive(); para != 0 {
-		t.Fatalf("corrected to 13.9: active=%d, want the first line", para)
+		t.Fatalf("corrected to 13.95: active=%d, want the first line", para)
 	}
 
 	m.Now(tr[0].Key(), 14.2, false)
@@ -251,7 +252,12 @@ func TestLyricsBrowseAndJump(t *testing.T) {
 		t.Error("pending jump survived a discontinuity to 20s")
 	}
 	m.Key("enter", "")
+	jumps = recorded[LyricsJump](r)
 	m.Now(tr[0].Key(), 102, true)
+	if !m.ly.browse {
+		t.Fatal("follow returned before the host confirmed the jump")
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, jumps[len(jumps)-1].Seq, true)
 	if m.ly.browse {
 		t.Error("confirmed playhead at 102s did not return to follow")
 	}
@@ -557,6 +563,9 @@ func TestLyricsSanitizeAndResize(t *testing.T) {
 		if n := len([]rune(line)); n > 60 {
 			t.Errorf("row %d overflows 60 columns (%d runes): %q", i, n, line)
 		}
+		if w := ansi.StringWidth(line); w > 60 {
+			t.Errorf("row %d overflows 60 columns (%d cells): %q", i, w, line)
+		}
 	}
 	hints := lyLines(m)[m.h-1]
 	if !strings.Contains(hints, "Enter") {
@@ -566,5 +575,104 @@ func TestLyricsSanitizeAndResize(t *testing.T) {
 	m.SetCover(tr[0].Key(), plainCover())
 	if m.ly.sel != sel || m.ly.doc != docBefore {
 		t.Errorf("cover arrival reset the view: sel %d->%d doc changed=%v", sel, m.ly.sel, m.ly.doc != docBefore)
+	}
+}
+
+// F5: repeated syncs of the same player sample must not re-anchor the
+// vocals; interpolation runs on between fresh samples.
+func TestLyricsRepeatedSyncDoesNotResetAnchor(t *testing.T) {
+	lyLang(t, "en")
+	tr := lyTracks()
+	m, _, gen := lyOpen(t, tr, 10.0, true)
+	m.SetLyrics(gen, lyDoc(t, `<tt><body><div>`+
+		`<p begin="10s" end="11s"><span begin="10s" end="10.1s">aa</span><span begin="10.1s" end="10.5s">bb</span></p>`+
+		`</div></body></tt>`, 200*time.Second))
+	for range 6 {
+		m.Now(tr[0].Key(), 10.0, true)
+		m.Step(eventDT)
+	}
+	if pos := m.lyricsPos(); pos < 10.19 || pos > 10.21 {
+		t.Fatalf("after six ticks on one sample pos=%v, want ~10.20", pos)
+	}
+	if _, frag := m.lyricsActive(); frag != 1 {
+		t.Fatalf("at ~10.20 frag=%d, want the second fragment", frag)
+	}
+	m.Now(tr[0].Key(), 10.05, true)
+	if pos := m.lyricsPos(); pos < 10.04 || pos > 10.06 {
+		t.Fatalf("fresh correction sample pos=%v, want ~10.05", pos)
+	}
+	if _, frag := m.lyricsActive(); frag != 0 {
+		t.Fatalf("after correction to 10.05 frag=%d, want the first fragment", frag)
+	}
+}
+
+// F6: a jump follows only after the host confirms it; a refusal keeps the
+// selection, clears the pending jump and shows a localized failure.
+func TestLyricsJumpRefusedKeepsBrowse(t *testing.T) {
+	lyLang(t, "en")
+	tr := lyTracks()
+	m, r, gen := lyOpen(t, tr, 13.5, true)
+	m.SetLyricsSeekPrecise(true)
+	m.SetLyrics(gen, lyDoc(t, lyCuesTTML, 200*time.Second))
+	m.Key("down", "")
+	if got, _ := m.lyricsTarget(m.ly.sel); got != 14*time.Second {
+		t.Fatalf("selected=%v, want 14s", got)
+	}
+	m.Key("enter", "")
+	jumps := recorded[LyricsJump](r)
+	if len(jumps) != 1 || jumps[0].Seq == 0 {
+		t.Fatalf("jumps=%+v, want one sequenced jump", jumps)
+	}
+	seq := jumps[0].Seq
+	m.Now(tr[0].Key(), 13.5, true)
+	m.Now(tr[0].Key(), 13.9, true)
+	if !m.ly.browse {
+		t.Fatal("follow returned before the host confirmed the jump")
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, seq+9, false)
+	if !m.ly.hasPend || m.ly.jumpErr {
+		t.Fatal("a stale jump result settled the pending jump")
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, seq, false)
+	if m.ly.hasPend {
+		t.Error("pending jump survived its refusal")
+	}
+	if !m.ly.browse {
+		t.Fatal("refusal dropped the browse selection")
+	}
+	if got, _ := m.lyricsTarget(m.ly.sel); got != 14*time.Second {
+		t.Errorf("selection after refusal=%v, want 14s retained", got)
+	}
+	if frame := lyFrame(m); !strings.Contains(frame, "jump refused") {
+		t.Errorf("frame lacks the localized refusal:\n%s", frame)
+	}
+	m.Key("enter", "")
+	jumps = recorded[LyricsJump](r)
+	if len(jumps) != 2 {
+		t.Fatalf("retry jumps=%d, want a second dispatch", len(jumps))
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, jumps[1].Seq, true)
+	if m.ly.browse {
+		t.Error("confirmed retry did not return to follow")
+	}
+}
+
+// F11: wide runes wrap and paint by display cells, so no rendered row is
+// wider than the terminal.
+func TestLyricsWideRunesWrapByCells(t *testing.T) {
+	lyLang(t, "en")
+	tr := lyTracks()
+	m, _, gen := lyOpen(t, tr, 10.5, true)
+	long := strings.Repeat("世界", 30)
+	m.SetLyrics(gen, lyDoc(t, `<tt><body><div><p begin="10s" end="20s">`+long+`</p></div></body></tt>`, 200*time.Second))
+	m.SetSize(60, 16)
+	frame := lyFrame(m)
+	if !strings.Contains(frame, "世界") {
+		t.Fatalf("wide words missing from the frame:\n%s", frame)
+	}
+	for i, line := range lyLines(m) {
+		if w := ansi.StringWidth(line); w > 60 {
+			t.Errorf("row %d width=%d cells, want <=60: %q", i, w, line)
+		}
 	}
 }

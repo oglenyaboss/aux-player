@@ -137,7 +137,7 @@ func driveLyricsCmd(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
 	for _, msg := range stageMsgs(t, cmd) {
 		switch msg.(type) {
-		case lyricsDoneMsg, errMsg:
+		case lyricsDoneMsg, lyricsJumpDoneMsg, errMsg:
 			_, next := m.Update(msg)
 			driveLyricsCmd(t, m, next)
 		}
@@ -505,8 +505,15 @@ func TestLyricsJumpFailureIsHonestAndRetryable(t *testing.T) {
 
 	pressLyricsKey(t, m, "down")
 	pressLyricsKey(t, m, "enter") // refused
-	if m.errMsg == "" {
-		t.Fatal("a refused jump must surface the failure, not a fabricated success")
+	if m.errMsg != "" {
+		t.Fatalf("a refused jump surfaced the raw host error %q, want the localized stage failure", m.errMsg)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "jump refused") {
+		t.Errorf("frame lacks the localized refusal:\n%s", frame)
+	}
+	if !strings.Contains(frame, "›") {
+		t.Errorf("refusal dropped the browse cursor:\n%s", frame)
 	}
 	if m.playerState.Position != 12*time.Second {
 		t.Errorf("position shows %v after a refused jump, want the real 12s", m.playerState.Position)
@@ -741,4 +748,92 @@ func TestLyricsInstrumentalDeliveredKind(t *testing.T) {
 		t.Fatalf("explicit instrumental evidence not shown:\n%s", frame)
 	}
 	close(fake.gate)
+}
+
+// F7: a repeat generation invalidates a loaded, browsed view at once and
+// refetches, instead of relabelling the old cursor with the new occurrence.
+func TestLyricsRepeatGenerationClearsLoadedBrowse(t *testing.T) {
+	fake := &fakeLyricsProvider{doc: chorusDoc}
+	m := newLyricsModel(t, fake, newMockPlayer())
+	stageIntoPlayer(m)
+	m.playerState = lyricsPlayState("1", 12*time.Second, 7)
+	m.vibeAIP.m.st.Now("1", 12, true)
+
+	pressLyricsKey(t, m, "t")
+	pressLyricsKey(t, m, "down")
+	if frame := auxFrame(m, 110, 32); !strings.Contains(frame, "0:14") {
+		t.Fatalf("browse selection missing before repeat:\n%s", frame)
+	}
+
+	fake.mu.Lock()
+	fake.gate = make(chan struct{})
+	fake.started = make(chan provider.Track, 4)
+	fake.mu.Unlock()
+
+	_, cmd := m.Update(playerStateMsg(lyricsPlayState("1", 0, 8)))
+	ch := runFetchAsync(cmd)
+	if got := waitStarted(t, fake); got.ID != "1" {
+		t.Fatalf("refetch after repeat = %q, want track 1", got.ID)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !m.vibeAIP.m.st.LyricsOpen() {
+		t.Fatal("lyrics view closed across the repeat")
+	}
+	if strings.Contains(frame, "chorus words") {
+		t.Errorf("loaded words survived the repeat generation:\n%s", frame)
+	}
+	if strings.Contains(frame, "bridge words") {
+		t.Errorf("loaded words survived the repeat generation:\n%s", frame)
+	}
+
+	close(fake.gate)
+	m.Update(recvLyricsDone(t, ch))
+	frame = auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "chorus words") {
+		t.Fatalf("restarted occurrence does not show the words:\n%s", frame)
+	}
+	if strings.Contains(frame, "›") {
+		t.Errorf("cursor came back with the restarted occurrence:\n%s", frame)
+	}
+	if got := fake.calls(); len(got) != 2 {
+		t.Errorf("fetches = %d, want the first load plus the repeat refetch", len(got))
+	}
+}
+
+// F7: losing the track mid-lookup cancels it, and the same track returning
+// restarts the lookup instead of leaving the view loading forever.
+func TestLyricsNilTrackThenReturnRestartsLookup(t *testing.T) {
+	fake := &fakeLyricsProvider{
+		doc:     lyricsTestDoc(lyricCue{10 * time.Second, "alpha words"}),
+		gate:    make(chan struct{}),
+		started: make(chan provider.Track, 4),
+	}
+	m := newLyricsModel(t, fake, newMockPlayer())
+	stageIntoPlayer(m)
+	m.playerState = lyricsPlayState("1", 12*time.Second, 7)
+
+	chA := runFetchAsync(auxPress(m, "t"))
+	waitStarted(t, fake)
+
+	m.Update(playerStateMsg(player.State{Generation: 8}))
+	if frame := auxFrame(m, 110, 32); strings.Contains(frame, "alpha words") {
+		t.Fatalf("words shown with no track:\n%s", frame)
+	}
+
+	_, cmdBack := m.Update(playerStateMsg(lyricsPlayState("1", 12*time.Second, 9)))
+	chB := runFetchAsync(cmdBack)
+	if got := waitStarted(t, fake); got.ID != "1" {
+		t.Fatalf("restarted fetch = %q, want track 1", got.ID)
+	}
+
+	close(fake.gate)
+	m.Update(recvLyricsDone(t, chA))
+	m.Update(recvLyricsDone(t, chB))
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "alpha words") {
+		t.Fatalf("view stuck after the track returned:\n%s", frame)
+	}
+	if got := fake.calls(); len(got) != 2 {
+		t.Errorf("fetches = %d, want the cancelled one plus the restarted one", len(got))
+	}
 }
