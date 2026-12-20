@@ -320,3 +320,115 @@ func TestLyricsSlowResponseTimesOutAsTemporary(t *testing.T) {
 		t.Fatalf("err = %v, want ErrLyricsTemporary", err)
 	}
 }
+
+func TestLyricsPrerequisiteRedirectDoesNotForwardToken(t *testing.T) {
+	cases := []struct {
+		name    string
+		trackID string
+		storeFr string
+	}{
+		{"bare library id resolves before AMP", "i.dummy", "us"},
+		{"numeric id without cached storefront", "123", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var forwarded atomic.Int32
+			var forwardedToken atomic.Value
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwarded.Add(1)
+				forwardedToken.Store(r.Header.Get("Music-User-Token"))
+				writeLyricsEnvelope(t, w, syntheticLyricsTTML)
+			}))
+			defer target.Close()
+
+			var firstHits atomic.Int32
+			var ampCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				firstHits.Add(1)
+				if strings.HasSuffix(r.URL.Path, "/syllable-lyrics") {
+					ampCalls.Add(1)
+				}
+				http.Redirect(w, r, target.URL+"/syllable-lyrics", http.StatusFound)
+			}))
+			defer srv.Close()
+
+			var p *apple.AppleProvider
+			if tc.storeFr != "" {
+				p = newTestProvider(t, srv)
+			} else {
+				cfg := &config.Config{ //nolint:gosec // G101: dummy test credentials
+					AppleDeveloperToken: "dev-dummy",
+					AppleUserToken:      "user-dummy",
+				}
+				p = apple.New(cfg)
+				p.SetBaseURL(srv.URL)
+			}
+			doc, err := p.Lyrics(context.Background(), provider.Track{ID: tc.trackID, Duration: 60 * time.Second})
+			if !errors.Is(err, apple.ErrLyricsInaccessible) {
+				t.Fatalf("err = %v, want ErrLyricsInaccessible for a rejected prerequisite redirect", err)
+			}
+			if doc != nil {
+				t.Errorf("doc = %+v, want nil", doc)
+			}
+			if got := forwarded.Load(); got != 0 {
+				t.Errorf("cross-origin forwarded requests = %d, want 0 (user token must not follow a prerequisite redirect)", got)
+			}
+			if tok, _ := forwardedToken.Load().(string); tok != "" {
+				t.Errorf("forwarded Music-User-Token = %q, want none", tok)
+			}
+			if got := firstHits.Load(); got != 1 {
+				t.Errorf("prerequisite hits = %d, want exactly 1 with no follow-up", got)
+			}
+			if got := ampCalls.Load(); got != 0 {
+				t.Errorf("AMP lyrics calls = %d, want 0 after a refused prerequisite redirect", got)
+			}
+		})
+	}
+}
+
+func TestLyricsPrerequisiteErrorsAreTypedWithoutAMPCall(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"404 missing", http.StatusNotFound, apple.ErrLyricsMissing},
+		{"401 inaccessible", http.StatusUnauthorized, apple.ErrLyricsInaccessible},
+		{"503 temporary", http.StatusServiceUnavailable, apple.ErrLyricsTemporary},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ampCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/syllable-lyrics") {
+					ampCalls.Add(1)
+					writeLyricsEnvelope(t, w, syntheticLyricsTTML)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"errors":[{"title":"user-dummy-secret"}]}`))
+			}))
+			defer srv.Close()
+
+			p := newTestProvider(t, srv)
+			doc, err := p.Lyrics(context.Background(), provider.Track{ID: "i.dummy", Duration: 60 * time.Second})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			for _, other := range []error{apple.ErrLyricsMissing, apple.ErrLyricsInaccessible, apple.ErrLyricsTemporary} {
+				if other != tc.want && errors.Is(err, other) {
+					t.Errorf("err %v also matches %v", err, other)
+				}
+			}
+			if doc != nil {
+				t.Errorf("doc = %+v, want nil", doc)
+			}
+			if got := ampCalls.Load(); got != 0 {
+				t.Errorf("AMP lyrics calls = %d, want 0 after failed prerequisite lookup", got)
+			}
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Errorf("error leaks prerequisite body: %v", err)
+			}
+		})
+	}
+}

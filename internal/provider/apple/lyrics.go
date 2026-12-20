@@ -42,13 +42,14 @@ func (a *AppleProvider) Lyrics(ctx context.Context, track provider.Track) (*lyri
 	ctx, cancel := context.WithTimeout(ctx, lyricsTimeout)
 	defer cancel()
 
-	catalogID, err := a.lyricsCatalogID(ctx, track)
+	client := a.lyricsClient()
+	catalogID, err := a.lyricsCatalogID(ctx, client, track)
 	if err != nil {
 		return nil, err
 	}
-	storefront, err := a.storefront(ctx)
+	storefront, err := a.lyricsStorefront(ctx, client)
 	if err != nil {
-		return nil, classifyLyricsProviderError(err)
+		return nil, err
 	}
 	endpoint, err := a.lyricsEndpoint(storefront, catalogID)
 	if err != nil {
@@ -62,16 +63,6 @@ func (a *AppleProvider) Lyrics(ctx context.Context, track provider.Track) (*lyri
 	req.Header.Set("Music-User-Token", a.cfg.AppleUserToken)
 	req.Header.Set("Origin", "https://music.apple.com")
 
-	client := http.Client{
-		Timeout: lyricsTimeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	if a.client != nil {
-		client.Transport = a.client.Transport
-		client.Jar = a.client.Jar
-	}
 	resp, err := client.Do(req) //nolint:gosec // G704: URL is built from validated components on a fixed or test-only origin
 	if err != nil {
 		return nil, fmt.Errorf("%w: request failed", ErrLyricsTemporary)
@@ -103,16 +94,30 @@ func (a *AppleProvider) Lyrics(ctx context.Context, track provider.Track) (*lyri
 	return doc, nil
 }
 
-func (a *AppleProvider) lyricsCatalogID(ctx context.Context, track provider.Track) (string, error) {
+func (a *AppleProvider) lyricsClient() *http.Client {
+	client := &http.Client{
+		Timeout: lyricsTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	if a.client != nil {
+		client.Transport = a.client.Transport
+		client.Jar = a.client.Jar
+	}
+	return client
+}
+
+func (a *AppleProvider) lyricsCatalogID(ctx context.Context, client *http.Client, track provider.Track) (string, error) {
 	switch {
 	case isNumericSongID(track.CatalogID):
 		return track.CatalogID, nil
 	case isNumericSongID(track.ID):
 		return track.ID, nil
 	case strings.HasPrefix(track.ID, "i."):
-		catalogID, err := a.ResolveCatalogSongID(ctx, track.ID)
+		catalogID, err := a.lyricsResolveCatalogID(ctx, client, track.ID)
 		if err != nil {
-			return "", classifyLyricsProviderError(err)
+			return "", err
 		}
 		if !isNumericSongID(catalogID) {
 			return "", fmt.Errorf("%w: no catalog song for this recording", ErrLyricsMissing)
@@ -123,18 +128,77 @@ func (a *AppleProvider) lyricsCatalogID(ctx context.Context, track provider.Trac
 	}
 }
 
-func classifyLyricsProviderError(err error) error {
-	if errors.Is(err, ErrNoCatalogMatch) {
-		return fmt.Errorf("%w: no catalog song for this recording", ErrLyricsMissing)
+func (a *AppleProvider) lyricsResolveCatalogID(ctx context.Context, client *http.Client, libraryID string) (string, error) {
+	endpoint := a.baseURL + "/me/library/songs/" + url.PathEscape(libraryID)
+	status, body, err := a.lyricsGet(ctx, client, endpoint, maxResponseBody)
+	if err != nil {
+		return "", err
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%w: request failed", ErrLyricsTemporary)
+	if status != http.StatusOK {
+		return "", lyricsHTTPError(status)
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return lyricsHTTPError(apiErr.Status)
+	var resp stationTracksResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("%w: invalid response", ErrLyricsTemporary)
 	}
-	return fmt.Errorf("%w: request failed", ErrLyricsTemporary)
+	if len(resp.Data) == 0 || resp.Data[0].Attributes.PlayParams == nil || resp.Data[0].Attributes.PlayParams.CatalogID == "" {
+		return "", fmt.Errorf("%w: no catalog song for this recording", ErrLyricsMissing)
+	}
+	return resp.Data[0].Attributes.PlayParams.CatalogID, nil
+}
+
+func (a *AppleProvider) lyricsStorefront(ctx context.Context, client *http.Client) (string, error) {
+	if a.cfg.StoreFront != "" {
+		return a.cfg.StoreFront, nil
+	}
+	if a.sf != "" {
+		return a.sf, nil
+	}
+	endpoint, err := resolveURL(a.baseURL, "/me/storefront")
+	if err != nil {
+		return "", fmt.Errorf("%w: request failed", ErrLyricsTemporary)
+	}
+	status, body, err := a.lyricsGet(ctx, client, endpoint, maxResponseBody)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", lyricsHTTPError(status)
+	}
+	var resp storefrontResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("%w: invalid response", ErrLyricsTemporary)
+	}
+	if len(resp.Data) == 0 || resp.Data[0].ID == "" {
+		return "", fmt.Errorf("%w: invalid response", ErrLyricsTemporary)
+	}
+	a.sf = resp.Data[0].ID
+	return a.sf, nil
+}
+
+func (a *AppleProvider) lyricsGet(ctx context.Context, client *http.Client, endpoint string, limit int64) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) //nolint:gosec // G107: URL is built from the provider base URL and validated components
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: invalid request", ErrLyricsTemporary)
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.AppleDeveloperToken)
+	req.Header.Set("Origin", "https://music.apple.com")
+	req.Header.Set("Music-User-Token", a.cfg.AppleUserToken)
+	resp, err := client.Do(req) //nolint:gosec // G704: URL is built from the provider base URL and validated components
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: request failed", ErrLyricsTemporary)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("%w: reading response failed", ErrLyricsTemporary)
+	}
+	if int64(len(body)) > limit {
+		return resp.StatusCode, nil, fmt.Errorf("%w: response too large", ErrLyricsTemporary)
+	}
+	return resp.StatusCode, body, nil
 }
 
 func lyricsHTTPError(status int) error {
