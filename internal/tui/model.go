@@ -358,6 +358,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case lyricsDoneMsg:
 		m.handleLyricsDone(msg)
 
+	case lyricsJumpDoneMsg:
+		m.handleLyricsJumpDone(msg)
+
 	case EngineReadyMsg:
 		m.seek.reset()
 		m.player = msg.Player
@@ -512,6 +515,7 @@ func (m *Model) stageStill() bool {
 func (m *Model) syncStageNow() bool {
 	st, s := m.vibeAIP.m.st, m.playerState
 	if s.Track == nil {
+		st.ClearLyricsOccurrence()
 		return st.SetAutoMixing(false)
 	}
 	key := PlaybackID(*s.Track)

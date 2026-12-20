@@ -28,6 +28,22 @@ type lyricsState struct {
 	pgen     uint64
 	cancel   context.CancelFunc
 	inflight bool
+	settled  bool
+	awaiting bool
+}
+
+type lyricsJumpDoneMsg struct {
+	key string
+	gen uint64
+	seq uint64
+	ok  bool
+}
+
+func (m *Model) lyricsStage() *stage.Model {
+	if m.vibeAIP == nil || m.vibeAIP.m == nil {
+		return nil
+	}
+	return m.vibeAIP.m.st
 }
 
 // lyricsDoneMsg carries a finished lookup back to Update, where stale
@@ -77,10 +93,15 @@ func (m *Model) startLyricsLookup(req stage.LyricsRequest) tea.Cmd {
 	if m.lyrics.inflight && m.lyrics.key == req.Key && m.lyrics.gen == req.Gen && m.lyrics.pgen == pgen {
 		return nil
 	}
+	if m.lyrics.settled && m.lyrics.key == req.Key && m.lyrics.gen == req.Gen && m.lyrics.pgen == pgen {
+		return nil
+	}
 	m.cancelLyrics()
 	m.lyrics.seq++
 	seq := m.lyrics.seq
 	m.lyrics.key, m.lyrics.gen, m.lyrics.pgen = req.Key, req.Gen, pgen
+	m.lyrics.settled = false
+	m.lyrics.awaiting = false
 
 	fail := func(kind stage.LyricsErrorKind) tea.Cmd {
 		m.lyrics.inflight = true
@@ -94,7 +115,8 @@ func (m *Model) startLyricsLookup(req stage.LyricsRequest) tea.Cmd {
 	}
 	track, ok := m.currentLyricsTrack(req.Key)
 	if !ok {
-		return fail(stage.LyricsErrTemporary)
+		m.lyrics.awaiting = true
+		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118: cancel is stored on the lookup and called by cancelLyrics
 	m.lyrics.cancel = cancel
@@ -120,6 +142,8 @@ func (m *Model) cancelLyricsLookup(key string, gen uint64) {
 	}
 	m.cancelLyrics()
 	m.lyrics.seq++
+	m.lyrics.settled = false
+	m.lyrics.awaiting = false
 }
 
 func (m *Model) cancelLyrics() {
@@ -152,6 +176,8 @@ func (m *Model) handleLyricsDone(msg lyricsDoneMsg) {
 		return
 	}
 	m.cancelLyrics()
+	m.lyrics.settled = msg.doc != nil
+	m.lyrics.awaiting = false
 	if !lyricsTrackMatches(msg.key, m.playerState.Track) {
 		return
 	}
@@ -168,20 +194,54 @@ func (m *Model) handleLyricsDone(msg lyricsDoneMsg) {
 // a new occurrence of the same recording (repeat, restart) starts over
 // under the stage generation that is still open.
 func (m *Model) lyricsOnState(s player.State) tea.Cmd {
-	if !m.lyrics.inflight {
+	if m.lyrics.key == "" {
 		return nil
 	}
+	st := m.lyricsStage()
+	open := st != nil && st.LyricsOpen()
 	if !lyricsTrackMatches(m.lyrics.key, s.Track) {
 		m.cancelLyrics()
 		m.lyrics.seq++
+		m.lyrics.settled = false
+		m.lyrics.awaiting = open
+		if st != nil {
+			st.ClearLyricsOccurrence()
+		}
+		if s.Generation != 0 {
+			m.lyrics.pgen = s.Generation
+		}
 		return nil
 	}
-	if s.Generation != 0 && s.Generation != m.lyrics.pgen {
-		if m.vibeAIP.m.st.LyricsOpen() {
-			return m.startLyricsLookup(stage.LyricsRequest{Key: m.lyrics.key, Gen: m.lyrics.gen})
+	if !open {
+		if m.lyrics.inflight {
+			m.cancelLyrics()
+			m.lyrics.seq++
+			m.lyrics.settled = false
+			m.lyrics.awaiting = false
+			return nil
 		}
+		if s.Generation != 0 && s.Generation != m.lyrics.pgen {
+			m.lyrics.settled = false
+			m.lyrics.awaiting = false
+			m.lyrics.pgen = s.Generation
+			if st != nil {
+				st.ClearLyricsOccurrence()
+			}
+		}
+		return nil
+	}
+	if m.lyrics.awaiting && !m.lyrics.inflight {
+		return m.startLyricsLookup(stage.LyricsRequest{Key: m.lyrics.key, Gen: m.lyrics.gen})
+	}
+	if s.Generation != 0 && s.Generation != m.lyrics.pgen {
 		m.cancelLyrics()
 		m.lyrics.seq++
+		m.lyrics.settled = false
+		m.lyrics.awaiting = true
+		if st != nil {
+			st.ClearLyricsOccurrence()
+		}
+		return m.startLyricsLookup(stage.LyricsRequest{Key: m.lyrics.key, Gen: m.lyrics.gen})
 	}
 	return nil
 }
@@ -189,17 +249,30 @@ func (m *Model) lyricsOnState(s player.State) tea.Cmd {
 // lyricsOnEngineReady restarts an in-flight lookup on the new engine's
 // playback generation when the view is still open on the same recording.
 func (m *Model) lyricsOnEngineReady() tea.Cmd {
-	if !m.lyrics.inflight {
+	if m.lyrics.key == "" {
 		return nil
 	}
 	req := stage.LyricsRequest{Key: m.lyrics.key, Gen: m.lyrics.gen}
-	open := m.vibeAIP.m.st.LyricsOpen()
+	st := m.lyricsStage()
+	open := st != nil && st.LyricsOpen()
 	m.cancelLyrics()
 	m.lyrics.seq++
+	m.lyrics.settled = false
+	if st != nil {
+		st.ClearLyricsOccurrence()
+	}
 	if !open {
+		m.lyrics.awaiting = false
 		return nil
 	}
+	m.lyrics.awaiting = true
 	return m.startLyricsLookup(req)
+}
+
+func (m *Model) handleLyricsJumpDone(msg lyricsJumpDoneMsg) {
+	if st := m.lyricsStage(); st != nil {
+		st.LyricsJumpDone(msg.key, msg.gen, msg.seq, msg.ok)
+	}
 }
 
 // lyricsJumpCmd submits the browsed line's absolute start through the same
@@ -212,9 +285,11 @@ func (m *Model) lyricsJumpCmd(j stage.LyricsJump) tea.Cmd {
 		return nil
 	}
 	if _, ok := m.player.(player.LineSeeker); !ok {
-		return nil
+		return func() tea.Msg {
+			return lyricsJumpDoneMsg{key: j.Key, gen: j.Gen, seq: j.Seq, ok: false}
+		}
 	}
 	pos := clampSeek(j.Pos, track.Duration)
 	seq := m.registerLyricsSeek(PlaybackID(track), pos, m.playerState.Generation)
-	return m.seekLinePlayerCmd(pos, seq, m.playerState.Generation)
+	return m.seekLinePlayerCmd(j.Key, j.Gen, j.Seq, pos, seq, m.playerState.Generation)
 }

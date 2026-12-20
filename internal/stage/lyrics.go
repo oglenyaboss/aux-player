@@ -33,6 +33,7 @@ type LyricsClosed struct {
 type LyricsJump struct {
 	Key string
 	Gen uint64
+	Seq uint64
 	Pos time.Duration
 }
 
@@ -72,8 +73,15 @@ type lyricsView struct {
 	anchorSet bool
 	playing   bool
 
+	samplePos     float64
+	samplePlaying bool
+	sampleSet     bool
+
 	pendPos time.Duration
+	pendSeq uint64
+	pendOK  bool
 	hasPend bool
+	jumpErr bool
 }
 
 func (m *Model) LyricsOpen() bool { return m.ly.open }
@@ -102,7 +110,50 @@ func (m *Model) SetLyrics(gen uint64, doc *lyrics.Document) {
 	m.ly.doc = clean
 	m.ly.browse = false
 	m.ly.sel = -1
+	m.ly.jumpErr = false
 	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
+}
+
+func (m *Model) LyricsJumpDone(key string, gen, seq uint64, ok bool) {
+	if !m.ly.open || !m.ly.hasPend || key != m.ly.key || gen != m.ly.gen || seq != m.ly.pendSeq {
+		return
+	}
+	if !ok {
+		m.ly.hasPend = false
+		m.ly.pendOK = false
+		m.ly.jumpErr = true
+		return
+	}
+	m.ly.pendOK = true
+	if m.ly.anchorSet && m.ly.pendLanded(m.ly.anchorPos) {
+		m.ly.hasPend = false
+		m.ly.pendOK = false
+		m.ly.browse = false
+		m.ly.sel = -1
+		m.ly.jumpErr = false
+	}
+}
+
+func (v *lyricsView) pendLanded(pos float64) bool {
+	t := v.pendPos.Seconds()
+	return pos >= t-0.6 && pos <= t+2.5
+}
+
+func (m *Model) ClearLyricsOccurrence() {
+	m.ly.doc = nil
+	m.ly.loading = m.ly.open
+	m.ly.errKind = LyricsErrNone
+	m.ly.browse = false
+	m.ly.sel = -1
+	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
+	m.ly.hasPend = false
+	m.ly.pendOK = false
+	m.ly.jumpErr = false
+	m.ly.anchorPos = 0
+	m.ly.anchorT = m.t
+	m.ly.anchorSet = false
+	m.ly.playing = m.playing
+	m.ly.sampleSet = false
 }
 
 // LyricsFailed delivers a failed lookup for the occurrence named by gen,
@@ -219,6 +270,8 @@ func (m *Model) closeLyrics() {
 	m.ly.browse = false
 	m.ly.sel = -1
 	m.ly.hasPend = false
+	m.ly.pendOK = false
+	m.ly.jumpErr = false
 	m.send(LyricsClosed{Key: m.ly.key, Gen: m.ly.gen})
 }
 
@@ -239,10 +292,13 @@ func (m *Model) lyricsOnTrack(key string) {
 	m.ly.sel = -1
 	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
 	m.ly.hasPend = false
+	m.ly.pendOK = false
+	m.ly.jumpErr = false
 	m.ly.anchorPos = 0
 	m.ly.anchorT = m.t
 	m.ly.anchorSet = false
 	m.ly.playing = m.playing
+	m.ly.sampleSet = false
 	if wasOpen {
 		m.ly.loading = true
 		m.send(LyricsRequest{Key: key, Gen: m.ly.gen})
@@ -261,12 +317,18 @@ func (m *Model) lyricsRestart() {
 	m.ly.anchorT = m.t
 	m.ly.anchorSet = true
 	m.ly.hasPend = false
+	m.ly.pendOK = false
+	m.ly.jumpErr = false
+	m.ly.sampleSet = false
 }
 
 func (m *Model) lyricsAnchorTo(pos float64) {
 	m.ly.anchorPos = pos
 	m.ly.anchorT = m.t
 	m.ly.anchorSet = true
+	m.ly.samplePos = pos
+	m.ly.samplePlaying = m.playing
+	m.ly.sampleSet = true
 }
 
 // lyricsNow anchors the vocals on a fresh player sample. It reports whether
@@ -280,20 +342,29 @@ func (m *Model) lyricsNow(key string, pos float64, playing bool) bool {
 	if key != m.ly.key {
 		m.lyricsOnTrack(key)
 	}
+	if m.ly.sampleSet && m.ly.samplePos == pos && m.ly.samplePlaying == playing {
+		return false
+	}
 	if m.ly.hasPend {
-		target := m.ly.pendPos
 		switch {
-		case pos >= target.Seconds()-0.6 && pos <= target.Seconds()+2.5:
+		case m.ly.pendOK && m.ly.pendLanded(pos):
 			m.ly.hasPend = false
+			m.ly.pendOK = false
 			m.ly.browse = false
 			m.ly.sel = -1
+			m.ly.jumpErr = false
+		case m.ly.pendLanded(pos):
 		case math.Abs(pos-prevAt.Seconds()) > 1.5:
-			m.ly.hasPend = false // a newer seek won; stay browsing
+			m.ly.hasPend = false
+			m.ly.pendOK = false
 		}
 	}
 	m.ly.anchorPos = pos
 	m.ly.anchorT = m.t
 	m.ly.anchorSet = true
+	m.ly.samplePos = pos
+	m.ly.samplePlaying = playing
+	m.ly.sampleSet = true
 	m.ly.playing = playing
 	if !m.ly.open || m.ly.doc == nil {
 		return false
@@ -416,6 +487,8 @@ func (m *Model) lyricsKey(k string) (handled, pass bool) {
 			m.ly.browse = false
 			m.ly.sel = -1
 			m.ly.hasPend = false
+			m.ly.pendOK = false
+			m.ly.jumpErr = false
 		} else {
 			m.closeLyrics()
 		}
@@ -442,6 +515,7 @@ func (m *Model) lyricsKey(k string) (handled, pass bool) {
 }
 
 func (m *Model) lyricsMove(dir int) {
+	m.ly.jumpErr = false
 	if m.ly.doc == nil || m.ly.errKind != LyricsErrNone {
 		return
 	}
@@ -524,15 +598,23 @@ func (m *Model) lyricsEnter() {
 		m.ly.anchorPos = m.pos
 		m.ly.anchorT = m.t
 		m.ly.anchorSet = true
+		m.ly.samplePos = m.pos
+		m.ly.samplePlaying = m.playing
+		m.ly.sampleSet = true
 		m.ly.playing = m.playing
 		m.ly.browse = false
 		m.ly.sel = -1
 		m.ly.hasPend = false
+		m.ly.pendOK = false
+		m.ly.jumpErr = false
 		return
 	}
-	m.send(LyricsJump{Key: m.ly.key, Gen: m.ly.gen, Pos: target})
+	m.ly.pendSeq++
+	m.send(LyricsJump{Key: m.ly.key, Gen: m.ly.gen, Seq: m.ly.pendSeq, Pos: target})
 	m.ly.pendPos = target
+	m.ly.pendOK = false
 	m.ly.hasPend = true
+	m.ly.jumpErr = false
 }
 
 type lyricsLayout struct {
@@ -654,33 +736,53 @@ func (m *Model) lyricsRows(width int) []lyRow {
 	return rows
 }
 
+func lyCells(rs []lyRune) int {
+	n := 0
+	for _, r := range rs {
+		n += runeCells(r.r)
+	}
+	return n
+}
+
 func wrapLyRunes(line []lyRune, width int) [][]lyRune {
 	if len(line) == 0 {
 		return [][]lyRune{{}}
 	}
+	if width < 1 {
+		width = 1
+	}
 	var out [][]lyRune
 	for i := 0; i < len(line); {
-		if len(line)-i <= width {
-			out = append(out, line[i:])
+		start := i
+		w := 0
+		for i < len(line) {
+			cw := runeCells(line[i].r)
+			if w > 0 && w+cw > width {
+				break
+			}
+			i++
+			w += cw
+		}
+		chunk := line[start:i]
+		if i >= len(line) {
+			out = append(out, chunk)
 			break
 		}
-		end := i + width
 		sp := -1
-		for j := end - 1; j > i; j-- {
-			if line[j].r == ' ' {
+		for j := len(chunk) - 1; j > 0; j-- {
+			if chunk[j].r == ' ' {
 				sp = j
 				break
 			}
 		}
-		if sp > i {
-			out = append(out, trimLyTrailing(line[i:sp]))
-			i = sp + 1
+		if sp > 0 {
+			out = append(out, trimLyTrailing(chunk[:sp]))
+			i = start + sp + 1
 			for i < len(line) && line[i].r == ' ' {
 				i++
 			}
 		} else {
-			out = append(out, line[i:end])
-			i = end
+			out = append(out, chunk)
 		}
 	}
 	if len(out) == 0 {
@@ -732,7 +834,7 @@ func (m *Model) drawLyrics(f *fb) {
 	if m.ly.doc == nil {
 		msg := m.lyricsStateText()
 		if msg != "" {
-			x := L.textX + max(0, (L.textW-len([]rune(msg)))/2)
+			x := L.textX + max(0, (L.textW-cellsWidth(msg))/2)
 			f.fade(x, L.textY+L.viewH/2, trunc(msg, L.textW), m.th.dim.lerp(m.th.text, 0.6), 1, false)
 		}
 	} else {
@@ -837,16 +939,18 @@ func (m *Model) drawLyricsText(f *fb, lay lyricsLayout) {
 		if m.ly.browse && rowSel && row.para == m.ly.sel && row.first {
 			f.style(lay.textX-2, y, '›', m.th.a1, true, false)
 			tstr := fmtDur(selTarget.Seconds())
-			if tx := lay.textX + lay.textW - len([]rune(tstr)); tx > lay.textX+len(row.runes)+1 {
+			if tx := lay.textX + lay.textW - cellsWidth(tstr); tx > lay.textX+lyCells(row.runes)+1 {
 				f.text(tx, y, tstr, m.th.a1)
 			}
 		}
-		for j, lr := range row.runes {
-			if lr.r == ' ' {
-				continue
+		cx := lay.textX
+		for _, lr := range row.runes {
+			cw := runeCells(lr.r)
+			if lr.r != ' ' {
+				fg, bold, ital := m.lyricsRuneColor(row.para, lr, active, activeFrag, isSelGroup, plain)
+				f.style(cx, y, lr.r, fg, bold, ital)
 			}
-			fg, bold, ital := m.lyricsRuneColor(row.para, lr, active, activeFrag, isSelGroup, plain)
-			f.style(lay.textX+j, y, lr.r, fg, bold, ital)
+			cx += cw
 		}
 	}
 }
@@ -900,6 +1004,8 @@ func (m *Model) drawLyricsStatus(f *fb, lay lyricsLayout) {
 	}
 	s := ""
 	switch {
+	case m.ly.jumpErr && m.ly.doc != nil:
+		s = tr("› переход не удался — Enter повторить", "› jump refused — Enter to retry")
 	case m.ly.doc != nil && len(m.lyricsGroups()) == 0:
 		s = tr("Без синхронизации", "Unsynced")
 	case m.ly.browse && m.ly.doc != nil:
