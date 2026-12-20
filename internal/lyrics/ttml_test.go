@@ -2,6 +2,7 @@ package lyrics_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -96,14 +97,22 @@ func TestParseTTMLInvalidSpanFallsBackToLine(t *testing.T) {
 		t.Fatalf("ParseTTML: %v", err)
 	}
 	p := doc.Paragraphs[0]
-	if p.Fragments[0].HasStart {
-		t.Errorf("invalid span fragment kept timing: %+v", p.Fragments[0])
+	if p.Text() != "badgood" {
+		t.Errorf("Text() = %q, want readable text preserved", p.Text())
 	}
-	if !p.Fragments[1].HasStart || p.Fragments[1].Start != 6*time.Second {
-		t.Errorf("valid span fragment = %+v, want start 6s", p.Fragments[1])
+	for i, f := range p.Fragments {
+		if f.HasStart || f.HasEnd {
+			t.Errorf("fragment %d kept fragment timing after malformed span: %+v, want line-only fallback", i, f)
+		}
+	}
+	if got := p.ActiveFragment(6500*time.Millisecond, 60*time.Second); got != -1 {
+		t.Errorf("ActiveFragment(6.5s) = %d, want -1 for whole-line emphasis (no partial sweep)", got)
 	}
 	if target, ok := p.SeekTarget(60 * time.Second); !ok || target != 5*time.Second {
 		t.Errorf("SeekTarget = %v,%v, want line 5s", target, ok)
+	}
+	if got := doc.ActiveParagraph(6500*time.Millisecond, 0); got != 0 {
+		t.Errorf("ActiveParagraph(6.5s) = %d, want 0 (valid line stays active)", got)
 	}
 }
 
@@ -218,6 +227,90 @@ func TestParseTTMLUnparseableReturnsUnavailableNotMarkup(t *testing.T) {
 		}
 		if err != nil && strings.Contains(err.Error(), "missing close") {
 			t.Errorf("error leaks raw input: %v", err)
+		}
+	}
+}
+
+func TestParseTTMLTimedBlankEndsPreviousLine(t *testing.T) {
+	blanks := []string{
+		`<p begin="16s" end="17s"></p>`,
+		`<p begin="16s" end="17s"> </p>`,
+		`<p><span begin="16s" end="17s"> </span></p>`,
+	}
+	for _, blank := range blanks {
+		raw := `<tt><body><div>` +
+			`<p begin="10s">first line</p>` + blank +
+			`<p begin="18s" end="20s">next line</p>` +
+			`</div></body></tt>`
+		doc, err := lyrics.ParseTTML([]byte(raw), 60*time.Second)
+		if err != nil {
+			t.Fatalf("ParseTTML(blank %q): %v", blank, err)
+		}
+		if len(doc.Paragraphs) != 2 {
+			t.Fatalf("blank %q: paragraphs = %d, want 2 lyric lines (blank is not a navigation stop): %+v", blank, len(doc.Paragraphs), doc.Paragraphs)
+		}
+		if !doc.Paragraphs[0].HasEnd || doc.Paragraphs[0].End != 16*time.Second {
+			t.Errorf("blank %q: first paragraph end = %v,%v, want boundary 16s", blank, doc.Paragraphs[0].End, doc.Paragraphs[0].HasEnd)
+		}
+		if targets := doc.SeekTargets(60 * time.Second); len(targets) != 2 || targets[0] != 10*time.Second || targets[1] != 18*time.Second {
+			t.Errorf("blank %q: SeekTargets = %v, want [10s 18s] with no stop at the blank", blank, targets)
+		}
+		if got := doc.ActiveParagraph(15*time.Second, 0); got != 0 {
+			t.Errorf("blank %q: ActiveParagraph(15s) = %d, want 0", blank, got)
+		}
+		for _, at := range []time.Duration{16 * time.Second, 17 * time.Second} {
+			if got := doc.ActiveParagraph(at, 0); got != -1 {
+				t.Errorf("blank %q: ActiveParagraph(%v) = %d, want -1 after timed blank", blank, at, got)
+			}
+		}
+		if got := doc.ActiveParagraph(19*time.Second, 0); got != 1 {
+			t.Errorf("blank %q: ActiveParagraph(19s) = %d, want 1", blank, got)
+		}
+	}
+}
+
+func TestParseTTMLLargeDocumentLookupStaysFast(t *testing.T) {
+	build := func(openEnded bool) *lyrics.Document {
+		var b strings.Builder
+		b.WriteString(`<tt><body><div>`)
+		for i := range 5000 {
+			if openEnded {
+				fmt.Fprintf(&b, `<p begin="%ds">w%d</p>`, i, i)
+			} else {
+				fmt.Fprintf(&b, `<p begin="%ds" end="%ds">w%d</p>`, i, i+1, i)
+			}
+		}
+		b.WriteString(`</div></body></tt>`)
+		doc, err := lyrics.ParseTTML([]byte(b.String()), 6000*time.Second)
+		if err != nil {
+			t.Fatalf("ParseTTML(openEnded=%v): %v", openEnded, err)
+		}
+		return doc
+	}
+	manual := &lyrics.Document{Duration: 6000 * time.Second}
+	for i := range 5000 {
+		manual.Paragraphs = append(manual.Paragraphs, lyrics.Paragraph{
+			Start: time.Duration(i) * time.Second, HasStart: true,
+			Fragments: []lyrics.Fragment{{Text: "w"}},
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		doc  *lyrics.Document
+	}{
+		{"explicit ends", build(false)},
+		{"open ended", build(true)},
+		{"manual", manual},
+	} {
+		at := 4999*time.Second + 500*time.Millisecond
+		start := time.Now()
+		for range 10 {
+			if got := tc.doc.ActiveParagraph(at, 0); got != 4999 {
+				t.Fatalf("%s: ActiveParagraph near end = %d, want 4999", tc.name, got)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+			t.Errorf("%s: 10 lookups near end took %v, want indexed lookup well under a frame budget", tc.name, elapsed)
 		}
 	}
 }

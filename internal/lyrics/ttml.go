@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +133,14 @@ func (p Paragraph) ActiveFragment(at time.Duration, duration time.Duration) int 
 type Document struct {
 	Paragraphs []Paragraph
 	Duration   time.Duration
+
+	indexedPtr *Paragraph
+	indexedLen int
+	effStarts  []time.Duration
+	effOK      []bool
+	distinct   []time.Duration
+	nextStarts []time.Duration
+	nextOK     []bool
 }
 
 func (d *Document) SeekTargets(duration time.Duration) []time.Duration {
@@ -161,14 +171,16 @@ func (d *Document) ActiveParagraph(at time.Duration, duration time.Duration) int
 	if dur <= 0 {
 		dur = d.Duration
 	}
+	d.ensureIndex()
 	for i := range d.Paragraphs {
-		p := d.Paragraphs[i]
-		start, ok := p.EffectiveStart()
-		if !ok || at < start || (dur > 0 && start >= dur) {
+		if !d.effOK[i] {
 			continue
 		}
-		next, hasNext := d.nextDistinctStart(start)
-		end, bounded := p.EffectiveEnd(next, hasNext, dur)
+		start := d.effStarts[i]
+		if at < start || (dur > 0 && start >= dur) {
+			continue
+		}
+		end, bounded := d.Paragraphs[i].EffectiveEnd(d.nextStarts[i], d.nextOK[i], dur)
 		if bounded && at >= end {
 			continue
 		}
@@ -177,16 +189,58 @@ func (d *Document) ActiveParagraph(at time.Duration, duration time.Duration) int
 	return -1
 }
 
-func (d *Document) nextDistinctStart(start time.Duration) (time.Duration, bool) {
-	var next time.Duration
-	found := false
-	for _, p := range d.Paragraphs {
-		s, ok := p.EffectiveStart()
-		if ok && s > start && (!found || s < next) {
-			next, found = s, true
+func (d *Document) ensureIndex() {
+	var first *Paragraph
+	if len(d.Paragraphs) > 0 {
+		first = &d.Paragraphs[0]
+	}
+	if d.indexedLen == len(d.Paragraphs) && d.indexedPtr == first {
+		return
+	}
+	n := len(d.Paragraphs)
+	d.effStarts = make([]time.Duration, n)
+	d.effOK = make([]bool, n)
+	var starts []time.Duration
+	for i := range d.Paragraphs {
+		if start, ok := d.Paragraphs[i].EffectiveStart(); ok {
+			d.effStarts[i] = start
+			d.effOK[i] = true
+			starts = append(starts, start)
 		}
 	}
-	return next, found
+	d.distinct = distinctDurations(starts)
+	d.nextStarts = make([]time.Duration, n)
+	d.nextOK = make([]bool, n)
+	for i := range d.Paragraphs {
+		if !d.effOK[i] {
+			continue
+		}
+		if next, ok := nextDistinct(d.distinct, d.effStarts[i]); ok {
+			d.nextStarts[i] = next
+			d.nextOK[i] = true
+		}
+	}
+	d.indexedPtr = first
+	d.indexedLen = n
+}
+
+func distinctDurations(values []time.Duration) []time.Duration {
+	slices.Sort(values)
+	out := values[:0]
+	for _, v := range values {
+		if len(out) == 0 || out[len(out)-1] != v {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func nextDistinct(sorted []time.Duration, start time.Duration) (time.Duration, bool) {
+	i := sort.Search(len(sorted), func(j int) bool { return sorted[j] > start })
+	if i >= len(sorted) {
+		return 0, false
+	}
+	return sorted[i], true
 }
 
 type timingState int
@@ -219,6 +273,8 @@ func ParseTTML(raw []byte, duration time.Duration) (*Document, error) {
 	var current *Paragraph
 	var currentTiming authoredTiming
 	var spans []spanContext
+	var blanks []time.Duration
+	invalidSpan := false
 	excluded := 0
 	for {
 		tok, err := dec.Token()
@@ -226,6 +282,7 @@ func ParseTTML(raw []byte, duration time.Duration) (*Document, error) {
 			break
 		}
 		if err != nil {
+			finishDocument(doc, blanks)
 			if len(doc.Paragraphs) > 0 {
 				return doc, nil
 			}
@@ -241,10 +298,15 @@ func ParseTTML(raw []byte, duration time.Duration) (*Document, error) {
 					current = &Paragraph{}
 					currentTiming = resolveTiming(t, duration)
 					spans = nil
+					invalidSpan = false
 				}
 			case "span":
 				if current != nil && excluded == 0 {
-					spans = append(spans, spanContextFor(t, spans, duration))
+					ctx := spanContextFor(t, spans, duration)
+					if ctx.timing.state == timingInvalid {
+						invalidSpan = true
+					}
+					spans = append(spans, ctx)
 				}
 			case "br":
 				if current != nil && excluded == 0 {
@@ -259,12 +321,16 @@ func ParseTTML(raw []byte, duration time.Duration) (*Document, error) {
 				}
 			case "p":
 				if current != nil && excluded == 0 {
-					finishParagraph(current, currentTiming)
+					boundary, hasBoundary := blankBoundary(current, currentTiming, invalidSpan)
+					finishParagraph(current, currentTiming, invalidSpan)
 					if strings.TrimSpace(current.Text()) != "" {
 						doc.Paragraphs = append(doc.Paragraphs, *current)
+					} else if hasBoundary {
+						blanks = append(blanks, boundary)
 					}
 					current = nil
 					spans = nil
+					invalidSpan = false
 				}
 			case "span":
 				if current != nil && len(spans) > 0 {
@@ -290,6 +356,7 @@ func ParseTTML(raw []byte, duration time.Duration) (*Document, error) {
 			current.Fragments = append(current.Fragments, frag)
 		}
 	}
+	finishDocument(doc, blanks)
 	if len(doc.Paragraphs) == 0 {
 		return nil, ErrInvalidTTML
 	}
@@ -301,16 +368,63 @@ func sameFragmentTiming(a, b Fragment) bool {
 		(!a.HasStart || (a.Start == b.Start && (!a.HasEnd || a.End == b.End)))
 }
 
-func finishParagraph(p *Paragraph, timing authoredTiming) {
+func blankBoundary(p *Paragraph, timing authoredTiming, invalidSpan bool) (time.Duration, bool) {
 	switch timing.state {
-	case timingInvalid:
+	case timingValid:
+		return timing.start, true
+	case timingNone:
+		if invalidSpan {
+			return 0, false
+		}
+		return p.EffectiveStart()
+	default:
+		return 0, false
+	}
+}
+
+func finishDocument(doc *Document, blanks []time.Duration) {
+	if len(blanks) > 0 {
+		sorted := distinctDurations(append([]time.Duration(nil), blanks...))
+		var starts []time.Duration
+		for i := range doc.Paragraphs {
+			if start, ok := doc.Paragraphs[i].EffectiveStart(); ok {
+				starts = append(starts, start)
+			}
+		}
+		distinct := distinctDurations(starts)
+		for i := range doc.Paragraphs {
+			p := &doc.Paragraphs[i]
+			if p.HasEnd {
+				continue
+			}
+			start, ok := p.EffectiveStart()
+			if !ok {
+				continue
+			}
+			blank, hasBlank := nextDistinct(sorted, start)
+			if !hasBlank {
+				continue
+			}
+			if next, hasNext := nextDistinct(distinct, start); hasNext && blank >= next {
+				continue
+			}
+			p.End = blank
+			p.HasEnd = true
+		}
+	}
+	doc.ensureIndex()
+}
+
+func finishParagraph(p *Paragraph, timing authoredTiming, invalidSpan bool) {
+	if timing.state == timingInvalid || invalidSpan {
 		for i := range p.Fragments {
 			p.Fragments[i].Start = 0
 			p.Fragments[i].End = 0
 			p.Fragments[i].HasStart = false
 			p.Fragments[i].HasEnd = false
 		}
-	case timingValid:
+	}
+	if timing.state == timingValid {
 		p.HasStart = true
 		p.Start = timing.start
 		if timing.hasEnd {
