@@ -210,3 +210,43 @@ func TestSeekLineSinkTrimAndPaused(t *testing.T) {
 		})
 	}
 }
+
+func TestSeekLinePausedNextKeepsSuccessor(t *testing.T) {
+	const rate = 44100
+	fix := seekLineEncoded(t, rate, 120)
+	const cutAU = 110
+	gate := gateAAC(fix.wire, fix.offsets[cutAU])
+	defer gate.release()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.aac", gate.handler)
+	mux.HandleFunc("/b.aac", body("audio/aac", fix.wire))
+	base := serve(t, mux)
+	aURL, bURL := base+"/a.aac", base+"/b.aac"
+
+	r := newRun(t)
+	r.PlayURI(aURL)
+	r.SetNextURI(bURL)
+	time.Sleep(200 * time.Millisecond)
+	r.Pause()
+	gate.release()
+	time.Sleep(600 * time.Millisecond)
+	r.Play()
+
+	select {
+	case got := <-r.starts:
+		if got != bURL {
+			t.Fatalf("stream start = %q, want queued successor %q", got, bURL)
+		}
+	case e := <-r.errs:
+		t.Fatal(e)
+	case <-r.eos:
+		t.Fatal("EOS before successor started")
+	case <-time.After(10 * time.Second):
+		t.Fatal("paused about-to-finish lost the queued successor")
+	}
+	waitSeekLinePCM(t, r.pcm, 512<<10)
+	r.Pause()
+	if rec := r.recordings(t); len(rec) < 2 {
+		t.Fatalf("recorded %d streams, want successor presented", len(rec))
+	}
+}

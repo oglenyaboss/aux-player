@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -410,6 +411,42 @@ func (s *StreamServer) fullSource(id string, seek bool) *trackStream {
 	return s.streams[id]
 }
 
+// seekLineManifestFor maps segment EXTINF durations to AU bounds for
+// precise line jumps. Unlike the AutoMix manifest it tolerates EXTINF
+// values rounded to milliseconds (e.g. a nominal 6.000 s segment holding
+// 258 AUs): each segment's AU count is its duration rounded to the nearest
+// AU, which is exact for millisecond-rounded durations, and the streamer
+// verifies the count against the actual ADTS frames before serving.
+func seekLineManifestFor(segments []segmentRef, duration time.Duration, rate int) (automixManifest, error) {
+	if rate != 44100 && rate != 48000 {
+		return automixManifest{}, errAutomixUnsupportedRate
+	}
+	if len(segments) == 0 || duration <= 0 {
+		return automixManifest{}, errAutomixNoManifest
+	}
+	manifest := automixManifest{bounds: make([]int64, len(segments)+1)}
+	for i, seg := range segments {
+		if seg.duration <= 0 {
+			return automixManifest{}, errAutomixAmbiguousSegment
+		}
+		aus := int64(math.Round(seg.duration * float64(rate) / automixFramesPerAU)) //nolint:gosec // bounded below
+		if aus < 1 || aus > automixMaxDecodedAUs {
+			return automixManifest{}, errAutomixAmbiguousSegment
+		}
+		manifest.bounds[i+1] = manifest.bounds[i] + aus
+	}
+	durationAU := duration.Seconds() * float64(rate) / automixFramesPerAU
+	if math.Abs(durationAU-float64(manifest.bounds[len(segments)])) > float64(len(segments))+0.5 {
+		return automixManifest{}, errAutomixManifestDuration
+	}
+	manifest.totalAU = manifest.bounds[len(segments)]
+	manifest.totalSamples = manifest.totalAU*automixFramesPerAU - automixEncoderTrim
+	if manifest.totalSamples <= 0 {
+		return automixManifest{}, errAutomixShortTrack
+	}
+	return manifest, nil
+}
+
 // SeekTarget resolves a target playback timestamp into the starting HLS segment
 // index and that segment's exact starting time offset within the track.
 func (s *StreamServer) SeekTarget(streamID string, target time.Duration) (int, time.Duration, bool) {
@@ -560,7 +597,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			skipAU = val
 		}
 		if rate, rerr := st.nativeAutomixRate(); rerr == nil {
-			if manifest, merr := automixManifestFor(st.segments, st.totalDur, rate); merr == nil {
+			if manifest, merr := seekLineManifestFor(st.segments, st.totalDur, rate); merr == nil {
 				fallbackManifest, fallbackRate, hasFallback = manifest, rate, true
 			}
 		}

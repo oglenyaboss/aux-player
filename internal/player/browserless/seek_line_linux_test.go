@@ -607,6 +607,163 @@ func TestSeekLineBridgeRearm(t *testing.T) {
 	f.assertQueue(t, "A", 0)
 }
 
+func TestSeekLineRoundedManifestJumps(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	for i := range st.segments {
+		st.segments[i].duration = 6.0
+	}
+	st.totalDur = 24 * time.Second
+
+	initial := f.play(t, false)
+	gen := initial.Generation
+	ref := seekLineRef(f.a.decoded)
+	targets := []time.Duration{21 * time.Second, 14 * time.Second, 17950 * time.Millisecond}
+	for _, target := range targets {
+		if err := f.p.SeekLine(gen, target); err != nil {
+			t.Fatalf("SeekLine(%v) on rounded manifest: %v", target, err)
+		}
+		f.waitPosition(t, target+1300*time.Millisecond)
+	}
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	if len(streams) < len(targets) {
+		t.Fatalf("recorded %d streams, want at least %d seeks", len(streams), len(targets))
+	}
+	for i, target := range targets {
+		seekLineMatchPresented(t, streams[len(streams)-len(targets)+i], ref, f.a.rate, target)
+	}
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLineAsyncOpenFailureRestoresAndRetries(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.waitPosition(t, 4800*time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+	before, _ := f.p.GetState()
+
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatalf("paused SeekLine dispatch: %v", err)
+	}
+	origURI := st.segments[2].uri
+	st.segments[2].uri = "missing.aac"
+	_ = f.p.Play()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		s, _ := f.p.GetState()
+		if !s.Playing && s.Position == before.Position && s.Error != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("async open failure did not restore confirmed state: %+v, want position %v", s, before.Position)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if s, _ := f.p.GetState(); s.Generation != gen || s.Track == nil || s.Track.ID != "A" {
+		t.Fatalf("restored state lost track/generation: %+v", s)
+	}
+	st.segments[2].uri = origURI
+
+	if err := f.p.Play(); err != nil {
+		t.Fatalf("Play recovery after restored failure: %v", err)
+	}
+	f.waitPosition(t, before.Position+1300*time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatalf("retry after async failure: %v", err)
+	}
+	_ = f.p.Play()
+	f.waitPosition(t, 14*time.Second+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 14*time.Second)
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLinePausedKeepsNextPrefetch(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	nextReady := func() bool {
+		f.p.mu.RLock()
+		defer f.p.mu.RUnlock()
+		return f.p.nextPrep != nil && !f.p.nextPrep.removed && f.p.nextPrep.streamURL != ""
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !nextReady() {
+		if time.Now().After(deadline) {
+			t.Fatal("next track never prefetched")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = f.p.Pause()
+	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(900 * time.Millisecond)
+	if !nextReady() {
+		t.Fatal("paused line jump discarded the prefetched successor")
+	}
+	_ = f.p.Play()
+	f.waitPosition(t, 5300*time.Millisecond)
+	f.p.mu.RLock()
+	prep := f.p.nextPrep
+	staged := prep != nil && prep.streamURL != "" && f.p.stagedPreps[prep.streamURL] != nil
+	f.p.mu.RUnlock()
+	if !staged {
+		t.Fatalf("successor not re-staged after resume: prep=%+v", prep)
+	}
+	_ = f.p.Pause()
+	f.assertQueue(t, "A", 0)
+}
+
+type plainSeekSink struct{ audioSink }
+
+func TestSeekLineUnsupportedSink(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.waitPosition(t, 4800*time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+	before, _ := f.p.GetState()
+
+	f.p.mu.Lock()
+	f.p.sink = plainSeekSink{f.p.sink}
+	f.p.mix.sink = nil
+	f.p.mu.Unlock()
+
+	if err := f.p.SeekLine(gen, 14*time.Second); !errors.Is(err, ErrSeekLineUnsupported) {
+		t.Fatalf("unsupported sink err = %v, want ErrSeekLineUnsupported", err)
+	}
+	if s, _ := f.p.GetState(); s.Position != before.Position || s.Playing || s.Generation != gen || s.Track == nil || s.Track.ID != "A" {
+		t.Fatalf("unsupported sink fabricated state: before %v, now %+v", before.Position, s)
+	}
+}
+
 func TestSeekLinePromotedB(t *testing.T) {
 	f := newSeekLineFixture(t, true, []int{50, 55, 59}, []int{33, 47}, playerCutAU)
 	f.p.SetAutoMixEnabled(true)
