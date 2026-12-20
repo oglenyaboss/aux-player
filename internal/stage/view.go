@@ -50,8 +50,12 @@ func (m *Model) drawStage(f *fb) {
 		m.drawScan(f)
 		m.drawChips(f)
 	case phPlay:
-		m.drawPlay(f)
-		m.drawChips(f)
+		if m.ly.open {
+			m.drawLyrics(f)
+		} else {
+			m.drawPlay(f)
+			m.drawChips(f)
+		}
 	case phOnboard:
 		m.drawOnboard(f)
 	}
@@ -1013,6 +1017,7 @@ func (m *Model) drawToasts(f *fb) {
 func (m *Model) drawHelp(f *fb) {
 	keys := [][2]string{
 		{"/", tr("сказать агенту", "talk to the agent")},
+		{"t", tr("слова", "lyrics")},
 		{"+", tr("больше такого", "more like this")},
 		{"-", tr("меньше такого", "less like this")},
 		{"n", tr("следующий", "next")},

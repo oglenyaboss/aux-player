@@ -64,6 +64,9 @@ func (f *fb) at(x, y int) *cell {
 func (f *fb) put(x, y int, ch rune, fg col) { f.style(x, y, ch, fg, false, false) }
 
 func (f *fb) style(x, y int, ch rune, fg col, bold, ital bool) {
+	if ch < 0x20 || (ch >= 0x7f && ch < 0xa0) {
+		ch = ' '
+	}
 	if c := f.at(x, y); c != nil {
 		c.ch, c.fg, c.bold, c.ital, c.pix = ch, fg, bold, ital, false
 	}

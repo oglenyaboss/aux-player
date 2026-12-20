@@ -334,6 +334,7 @@ type Model struct {
 	typing   bool
 	lastShot *fb
 	help     bool
+	ly       lyricsView
 	settings *settingsUI
 
 	recent     []Track
@@ -401,7 +402,8 @@ func (m *Model) OnboardAgent() {
 func (m *Model) reset() {
 	*m = Model{w: m.w, h: m.h, th: night, to: night, o: m.o, covers: m.covers,
 		recent: m.recent, mu: m.mu, held: m.held, pix: m.pix, themes: m.themes, eggMemo: m.eggMemo,
-		coverOrder: m.coverOrder, coverAsked: m.coverAsked, dim: spring{x: 1, to: 1}, portionNo: 1}
+		coverOrder: m.coverOrder, coverAsked: m.coverAsked, ly: lyricsView{gen: m.ly.gen},
+		dim: spring{x: 1, to: 1}, portionNo: 1}
 	m.slots = make([]*slot, m.portionSize())
 	for i := range m.slots {
 		m.slots[i] = &slot{fillAt: -1}
@@ -434,6 +436,7 @@ func (m *Model) SetSize(w, h int) {
 		return
 	}
 	m.w, m.h = w, h
+	m.lyricsResized()
 	m.buildLogo()
 	if m.mu.open && m.musicStyle() != musicStyleFull {
 		m.mlSettle()
@@ -773,6 +776,7 @@ func (m *Model) JumpPlay(tracks []Track, i int, pos float64) {
 	m.prev = m.cur
 	m.th = m.to
 	m.pos = pos
+	m.lyricsAnchorTo(pos)
 }
 
 // Phase is what the screen draws right now.
@@ -821,7 +825,7 @@ func (m *Model) Animating() bool {
 	if m.sel.moving() || m.knob.moving() || m.dim.moving() {
 		return true
 	}
-	if m.settings != nil || m.mu.open || m.mu.shut || m.recentOpen || m.help {
+	if m.settings != nil || m.mu.open || m.mu.shut || m.recentOpen || m.help || m.ly.open {
 		return true
 	}
 	switch m.next.state {
@@ -1159,6 +1163,8 @@ func (m *Model) startTrack(i int) {
 	m.trackT, m.pos, m.eggDone = 0, 0, false
 	m.mixing = false
 	m.to = m.themeFor(*m.curTrack())
+	m.lyricsOnTrack(m.queue[m.cur].Key())
+	m.lyricsRestart()
 }
 
 func (m *Model) playStep(dt float64) {
@@ -1226,22 +1232,23 @@ func (m *Model) like(up bool) {
 func (m *Model) Now(key string, pos float64, playing bool) bool {
 	changed := m.playing != playing
 	m.playing = playing
+	lyChanged := m.lyricsNow(key, pos, playing)
 	if m.ph != PhPlay {
 		if m.nowKey != key || m.nowPos != pos {
 			changed = true
 		}
 		m.nowKey, m.nowPos = key, pos
-		return changed
+		return changed || lyChanged
 	}
 	if len(m.queue) == 0 {
-		return changed
+		return changed || lyChanged
 	}
 	if key == m.curTrack().Key() {
 		if math.Abs(pos-m.pos) > 1.5 {
 			m.pos = pos
 			changed = true
 		}
-		return changed
+		return changed || lyChanged
 	}
 	for i, tk := range m.queue {
 		if tk.Key() == key {
@@ -1324,10 +1331,12 @@ func (m *Model) Key(k, text string) bool {
 			return true
 		}
 		if m.ph == phPlay && (k == "ctrl+o" || k == "m") {
+			m.closeLyrics()
 			m.OpenMusic()
 			return true
 		}
 		if m.ph == phPlay && k == "/" && m.musicStyle() == musicStylePalette {
+			m.closeLyrics()
 			m.openMusic(mlModeAgent)
 			return true
 		}
@@ -1454,6 +1463,15 @@ func (m *Model) Key(k, text string) bool {
 // playKey is the player phase: toast answers and the rest of the keys; n/right/left/]/[
 // belong to the real player and pass through when it is there.
 func (m *Model) playKey(k, text string) bool {
+	if m.ly.open {
+		handled, pass := m.lyricsKey(k)
+		if handled {
+			return true
+		}
+		if pass {
+			return false
+		}
+	}
 	if m.recentOpen {
 		switch k {
 		case "up", "k":
@@ -1522,6 +1540,8 @@ func (m *Model) playKey(k, text string) bool {
 		m.like(false)
 	case "?":
 		m.help = !m.help
+	case "t":
+		m.toggleLyrics()
 	case "w":
 		m.send(Save{})
 	case "s":
