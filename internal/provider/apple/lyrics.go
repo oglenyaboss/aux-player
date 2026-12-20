@@ -151,9 +151,6 @@ func (a *AppleProvider) lyricsStorefront(ctx context.Context, client *http.Clien
 	if a.cfg.StoreFront != "" {
 		return a.cfg.StoreFront, nil
 	}
-	if a.sf != "" {
-		return a.sf, nil
-	}
 	endpoint, err := resolveURL(a.baseURL, "/me/storefront")
 	if err != nil {
 		return "", fmt.Errorf("%w: request failed", ErrLyricsTemporary)
@@ -172,8 +169,7 @@ func (a *AppleProvider) lyricsStorefront(ctx context.Context, client *http.Clien
 	if len(resp.Data) == 0 || resp.Data[0].ID == "" {
 		return "", fmt.Errorf("%w: invalid response", ErrLyricsTemporary)
 	}
-	a.sf = resp.Data[0].ID
-	return a.sf, nil
+	return resp.Data[0].ID, nil
 }
 
 func (a *AppleProvider) lyricsGet(ctx context.Context, client *http.Client, endpoint string, limit int64) (int, []byte, error) {

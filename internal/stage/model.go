@@ -402,7 +402,7 @@ func (m *Model) OnboardAgent() {
 func (m *Model) reset() {
 	*m = Model{w: m.w, h: m.h, th: night, to: night, o: m.o, covers: m.covers,
 		recent: m.recent, mu: m.mu, held: m.held, pix: m.pix, themes: m.themes, eggMemo: m.eggMemo,
-		coverOrder: m.coverOrder, coverAsked: m.coverAsked, ly: lyricsView{gen: m.ly.gen},
+		coverOrder: m.coverOrder, coverAsked: m.coverAsked, ly: lyricsView{gen: m.ly.gen, precise: m.ly.precise},
 		dim: spring{x: 1, to: 1}, portionNo: 1}
 	m.slots = make([]*slot, m.portionSize())
 	for i := range m.slots {
