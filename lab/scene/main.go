@@ -32,9 +32,19 @@ func tick() tea.Cmd {
 	return tea.Tick(time.Second/60, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
+type sceneScreen interface {
+	Step(float64)
+	Key(string, string) bool
+	SetSize(int, int)
+	View() string
+	PNG(string) error
+	Phase() stage.Phase
+}
+
 // sceneUI is the thin tea model around the screen: it feeds the tick and the keys.
 type sceneUI struct {
 	s      *scene
+	m      sceneScreen
 	last   time.Time
 	start  time.Time
 	script []scriptKey
@@ -45,7 +55,7 @@ func (u *sceneUI) Init() tea.Cmd { return tick() }
 func (u *sceneUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		u.s.m.SetSize(msg.Width, msg.Height)
+		u.m.SetSize(msg.Width, msg.Height)
 	case tickMsg:
 		now := time.Time(msg)
 		dt := now.Sub(u.last).Seconds()
@@ -53,18 +63,18 @@ func (u *sceneUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(u.script) > 0 {
 			el := now.Sub(u.start).Seconds()
 			for len(u.script) > 0 && u.script[0].at <= el {
-				u.s.m.Key(u.script[0].k, u.script[0].text)
+				u.m.Key(u.script[0].k, u.script[0].text)
 				u.script = u.script[1:]
 			}
 		}
-		u.s.m.Step(min(dt, 0.1))
+		u.m.Step(min(dt, 0.1))
 		return u, tick()
 	case tea.KeyPressMsg:
-		if msg.String() == "ctrl+c" {
+		if msg.String() == "ctrl+c" || (u.s == nil && msg.String() == "q") {
 			return u, tea.Quit
 		}
-		u.s.m.Key(msg.String(), msg.Text)
-		if u.s.quit {
+		u.m.Key(msg.String(), msg.Text)
+		if u.s != nil && u.s.quit {
 			return u, tea.Quit
 		}
 	}
@@ -72,12 +82,13 @@ func (u *sceneUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (u *sceneUI) View() tea.View {
-	v := tea.NewView(u.s.m.View())
+	v := tea.NewView(u.m.View())
 	v.AltScreen = true
 	return v
 }
 
 func main() {
+	lyrics := flag.Int("lyrics", 0, "offline synchronized lyrics: 1, 2 or 3")
 	demo := flag.Bool("demo", false, "play the flow by itself")
 	shots := flag.String("shots", "", "comma-separated demo seconds to render as PNG, then exit")
 	out := flag.String("out", "/tmp/scene", "PNG prefix for -shots")
@@ -101,33 +112,40 @@ func main() {
 		stage.SetLang("en")
 	}
 
-	fmt.Fprint(os.Stderr, stage.Tr("обложки…", "covers…"))
-	s := newScene(*firstRun && !*musicFlag, *demo && *eggAt == "", *musicStyle)
-	s.wait = *wait
-	s.toast = *toast
-	coverTracks := demoTracks()
-	if *musicFlag {
-		coverTracks = append(coverTracks, s.mus.crate.coverTracks()...)
-	}
-	covers := loadCovers(coverTracks)
-	fmt.Fprintf(os.Stderr, " %d\n", len(covers))
-	for key, img := range covers {
-		s.m.SetCover(key, img)
-	}
-	if *eggAt != "" {
-		playEgg(s, *eggAt)
-	}
-	if *musicFlag {
-		s.m.JumpPlay(demoTracks(), 0, 0)
-		s.m.SetRecent(demoTracks())
-		s.m.OpenMusic()
+	var s *scene
+	var m sceneScreen
+	if *lyrics != 0 {
+		m = stage.NewLyricsPrototype(*lyrics, lyricsCover())
+	} else {
+		fmt.Fprint(os.Stderr, stage.Tr("обложки…", "covers…"))
+		s = newScene(*firstRun && !*musicFlag, *demo && *eggAt == "", *musicStyle)
+		s.wait = *wait
+		s.toast = *toast
+		coverTracks := demoTracks()
+		if *musicFlag {
+			coverTracks = append(coverTracks, s.mus.crate.coverTracks()...)
+		}
+		covers := loadCovers(coverTracks)
+		fmt.Fprintf(os.Stderr, " %d\n", len(covers))
+		for key, img := range covers {
+			s.m.SetCover(key, img)
+		}
+		if *eggAt != "" {
+			playEgg(s, *eggAt)
+		}
+		if *musicFlag {
+			s.m.JumpPlay(demoTracks(), 0, 0)
+			s.m.SetRecent(demoTracks())
+			s.m.OpenMusic()
+		}
+		m = s.m
 	}
 	script := parseScript(*scriptFlag)
 
 	if *shots != "" {
 		var w, h int
 		_, _ = fmt.Sscanf(*size, "%dx%d", &w, &h)
-		s.m.SetSize(w, h)
+		m.SetSize(w, h)
 		var times []float64
 		for v := range strings.SplitSeq(*shots, ",") {
 			f, _ := strconv.ParseFloat(v, 64)
@@ -138,27 +156,27 @@ func main() {
 		for _, at := range times {
 			for t+dt <= at {
 				for len(script) > 0 && script[0].at <= t {
-					s.m.Key(script[0].k, script[0].text)
+					m.Key(script[0].k, script[0].text)
 					script = script[1:]
 				}
-				s.m.Step(dt)
-				s.m.View()
+				m.Step(dt)
+				m.View()
 				t += dt
 			}
 			for len(script) > 0 && script[0].at <= at {
-				s.m.Key(script[0].k, script[0].text)
+				m.Key(script[0].k, script[0].text)
 				script = script[1:]
 			}
 			p := fmt.Sprintf("%s-%08.3f.png", *out, at)
-			if err := s.m.PNG(p); err != nil {
+			if err := m.PNG(p); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			fmt.Println(p, s.m.Phase())
+			fmt.Println(p, m.Phase())
 		}
 		return
 	}
-	if _, err := tea.NewProgram(&sceneUI{s: s, last: time.Now(), start: time.Now(), script: script}).Run(); err != nil {
+	if _, err := tea.NewProgram(&sceneUI{s: s, m: m, last: time.Now(), start: time.Now(), script: script}).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
