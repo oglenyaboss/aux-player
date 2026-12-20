@@ -482,6 +482,7 @@ func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
 		tCopy.Duration = prep.duration
 	}
 	p.state.Track = &tCopy
+	p.state.Generation++
 	p.state.Loading = false
 	p.state.Playing = true
 	p.state.Position = 0
@@ -727,6 +728,7 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 
 	initial := t
 	p.state.Track = &initial
+	p.state.Generation++
 	p.state.Loading = true
 	p.state.Playing = false
 	p.state.Position = 0

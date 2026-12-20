@@ -79,6 +79,8 @@ typedef struct {
     gchar* next_uri;
     gboolean trim_next; // the next stream to start is a whole track
     gboolean trim_cur;  // the current stream's first segment still needs trimming
+    guint64 seek_trim_next;
+    guint64 seek_trim_cur;
     guint64 trimmed;    // time cut from earlier streams since the last flush
     gdouble eq_gains[AUX_EQ_BANDS];
     guint32 eq_ver;
@@ -584,6 +586,13 @@ gboolean aux_uri_is_whole_track(const gchar* uri) {
     return uri && g_str_has_prefix(uri, "http://127.0.0.1:") && !strstr(uri, "start_seg=");
 }
 
+guint64 aux_uri_seek_trim(const gchar* uri) {
+    if (!uri) return 0;
+    const gchar* p = strstr(uri, "seek_trim=");
+    if (!p) return 0;
+    return g_ascii_strtoull(p + strlen("seek_trim="), NULL, 10);
+}
+
 gboolean aux_uri_is_loopback_stream(const gchar* uri) {
     const gchar* prefix = "http://127.0.0.1:";
     const gchar* p = uri;
@@ -617,7 +626,9 @@ static GstPadProbeReturn on_filter_event(GstPad* pad, GstPadProbeInfo* info, gpo
     if (GST_EVENT_TYPE(ev) == GST_EVENT_STREAM_START) {
         g_mutex_lock(&st->mu);
         st->trim_cur = st->trim_next;
+        st->seek_trim_cur = st->seek_trim_next;
         st->trim_next = FALSE;
+        st->seek_trim_next = 0;
         g_mutex_unlock(&st->mu);
         return GST_PAD_PROBE_OK;
     }
@@ -640,10 +651,12 @@ static GstPadProbeReturn on_filter_event(GstPad* pad, GstPadProbeInfo* info, gpo
     if (seg->format != GST_FORMAT_TIME || rate <= 0)
         return GST_PAD_PROBE_OK;
     st->trim_cur = FALSE;
+    guint64 trim_frames = st->seek_trim_cur ? st->seek_trim_cur : AUX_AAC_PRIMING;
+    st->seek_trim_cur = 0;
 
     GstSegment s2;
     gst_segment_copy_into(seg, &s2);
-    guint64 delay = gst_util_uint64_scale_int(AUX_AAC_PRIMING, GST_SECOND, rate);
+    guint64 delay = gst_util_uint64_scale_int(trim_frames, GST_SECOND, rate);
     // Upstream places each gapless stream at the untrimmed end of the
     // previous one, so pull it back by everything cut so far.
     s2.base -= MIN(s2.base, st->trimmed);
@@ -1024,12 +1037,14 @@ static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, Aux
     st->stopped_exact = FALSE;
     if (st->mix) aux_mix_reset(st->mix, p, GST_STATE_READY);
     else gst_element_set_state(p, GST_STATE_READY);
+    aux_gst_clear_bus(p);
     if (st->mix || next) {
-        aux_gst_clear_bus(p);
         aux_gst_mix_mode(p, st, next);
     }
     g_mutex_lock(&st->mu);
     st->trim_next = aux_uri_is_whole_track(uri);
+    st->seek_trim_next = aux_uri_seek_trim(uri);
+    if (st->seek_trim_next) st->trim_next = TRUE;
     g_mutex_unlock(&st->mu);
     g_object_set(G_OBJECT(p), "uri", uri, NULL);
 }
@@ -1264,7 +1279,49 @@ func (p *Player) retireMixLocked() {
 	}
 }
 
+func seekTrimValue(uri string) (int64, bool) {
+	_, rest, ok := strings.Cut(uri, "seek_trim=")
+	if !ok {
+		return 0, false
+	}
+	end := strings.Index(rest, "&")
+	if end >= 0 {
+		rest = rest[:end]
+	}
+	var value int64
+	if _, err := fmt.Sscan(rest, &value); err != nil || value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// PlaySeekLine opens an ordinary precise line stream. When paused is true the
+// pipeline stays in READY, so no sample reaches the sink until Play.
+func (p *Player) PlaySeekLine(uri string, paused bool) bool {
+	if _, ok := seekTrimValue(uri); !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.st != nil && p.openLockedPaused(uri, 0, paused)
+}
+
+// PlaySeekLineAutoMixA opens a precise AutoMix A stream with the trim carried
+// in the URI. When paused is true the pipeline stays in READY.
+func (p *Player) PlaySeekLineAutoMixA(uri string, generation uint64, paused bool) bool {
+	if _, ok := seekTrimValue(uri); !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mixCapable && p.st != nil && generation != 0 && wholeMixURI(uri) && p.openLockedPaused(uri, generation, paused)
+}
+
 func (p *Player) openLocked(uri string, generation uint64) bool {
+	return p.openLockedPaused(uri, generation, false)
+}
+
+func (p *Player) openLockedPaused(uri string, generation uint64, paused bool) bool {
 	cs := C.CString(uri)
 	defer C.free(unsafe.Pointer(cs))
 	p.staging.Lock()
@@ -1285,7 +1342,9 @@ func (p *Player) openLocked(uri string, generation uint64) bool {
 	if native != nil {
 		p.mix.Store(&mixSession{epoch: generation, owner: generation, native: native})
 	}
-	C.aux_gst_play(p.pipeline)
+	if !paused {
+		C.aux_gst_play(p.pipeline)
+	}
 	return true
 }
 

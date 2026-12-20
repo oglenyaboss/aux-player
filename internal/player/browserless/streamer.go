@@ -555,6 +555,15 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		startSeg, skipAU = gate.startSeg, gate.startSkip
 		fallbackManifest, fallbackRate, hasFallback = gate.manifest, gate.rate, true
 		gate.mu.Unlock()
+	} else if grant.media == nil && query.Has("seek_skip") {
+		if val, err := strconv.Atoi(query.Get("seek_skip")); err == nil && val >= 0 {
+			skipAU = val
+		}
+		if rate, rerr := st.nativeAutomixRate(); rerr == nil {
+			if manifest, merr := automixManifestFor(st.segments, st.totalDur, rate); merr == nil {
+				fallbackManifest, fallbackRate, hasFallback = manifest, rate, true
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "audio/aac")

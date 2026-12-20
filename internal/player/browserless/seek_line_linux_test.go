@@ -1,0 +1,632 @@
+//go:build linux && cgo
+
+package browserless
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/oglenyaboss/aux-player/internal/automix"
+	"github.com/oglenyaboss/aux-player/internal/config"
+	"github.com/oglenyaboss/aux-player/internal/player"
+	"github.com/oglenyaboss/aux-player/internal/provider"
+)
+
+func seekLineMarkerPCM(rate, frames, base, spacing int) []byte {
+	pcm := make([]byte, frames*4)
+	var phase float64
+	for i := range frames {
+		freq := base + (i/rate)*spacing
+		phase += 2 * math.Pi * float64(freq) / float64(rate)
+		v := int16(math.Sin(phase) * 0.18 * 32767)
+		binary.LittleEndian.PutUint16(pcm[i*4:], uint16(v))   //nolint:gosec // PCM bit pattern
+		binary.LittleEndian.PutUint16(pcm[i*4+2:], uint16(v)) //nolint:gosec // PCM bit pattern
+	}
+	return pcm
+}
+
+func newSeekLineSource(t *testing.T, server *StreamServer, rate int, groups []int, base, spacing int, id string) *automixWindowFixture {
+	t.Helper()
+	var totalAUs int
+	for _, n := range groups {
+		totalAUs += n
+	}
+	adts := automixFixtureEncode(t, seekLineMarkerPCM(rate, (totalAUs-1)*automixFramesPerAU, base, spacing), rate)
+	frames, err := parseAutomixADTS(adts, rate)
+	if err != nil {
+		t.Fatalf("parse marker ADTS: %v", err)
+	}
+	if len(frames) != totalAUs {
+		t.Fatalf("marker ADTS has %d AUs, want %d", len(frames), totalAUs)
+	}
+	f := &automixWindowFixture{
+		adts:       make([][]byte, len(groups)),
+		hits:       make([]atomic.Int32, len(groups)),
+		fullADTS:   adts,
+		fullFrames: frames,
+		rate:       rate,
+	}
+	pos := 0
+	for i, n := range groups {
+		f.adts[i] = bytes.Clone(adts[frames[pos].start:frames[pos+n-1].end])
+		f.segments = append(f.segments, segmentRef{uri: fmt.Sprintf("seg%d.aac", i), duration: float64(n*automixFramesPerAU) / float64(rate)})
+		pos += n
+	}
+	f.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := range f.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				f.hits[i].Add(1)
+				_, _ = w.Write(f.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(f.upstream.Close)
+
+	var totalSeconds float64
+	for _, seg := range f.segments {
+		totalSeconds += seg.duration
+	}
+	f.duration = time.Duration(totalSeconds * float64(time.Second))
+	f.streamID = fmt.Sprintf("seekline-%s-%d", id, automixFixtureSeq.Add(1))
+	st := &trackStream{
+		trackID:   f.streamID,
+		baseURI:   f.upstream.URL + "/",
+		segments:  append([]segmentRef(nil), f.segments...),
+		totalDur:  f.duration,
+		createdAt: time.Now(),
+	}
+	st.setAudioConfig(fixtureAACInit(t, rate), true)
+	server.mu.Lock()
+	server.streams[f.streamID] = st
+	server.mu.Unlock()
+	f.server = server
+	f.url = fmt.Sprintf("http://127.0.0.1:%d/stream/%s/%s.aac", server.port, f.streamID, server.authToken)
+	f.decoded = automixFixtureDecode(t, adts, rate)
+	f.totalSamples = int64(totalAUs*automixFramesPerAU - automixEncoderTrim)
+	return f
+}
+
+type seekLineFixture struct {
+	*mixFixture
+	events, pcmPath string
+	wrap            *seekLineGateSink
+}
+
+type seekLineGateSink struct {
+	*observedSink
+	refusePlain atomic.Bool
+	refuseMix   atomic.Bool
+}
+
+func (s *seekLineGateSink) PlaySeekLine(uri string, paused bool) bool {
+	if s.refusePlain.Load() {
+		return false
+	}
+	return s.observedSink.PlaySeekLine(uri, paused)
+}
+
+func (s *seekLineGateSink) PlaySeekLineAutoMixA(uri string, generation uint64, paused bool) bool {
+	if s.refuseMix.Load() {
+		return false
+	}
+	return s.observedSink.PlaySeekLineAutoMixA(uri, generation, paused)
+}
+
+func newSeekLineFixture(t *testing.T, enabled bool, groupsA, groupsB []int, cutAU int) *seekLineFixture {
+	t.Helper()
+	const rate = 44100
+	if os.Getenv("AUX_NULL_AUDIO") != "1" {
+		t.Setenv("AUX_NULL_AUDIO", "1")
+	}
+	server, err := NewStreamServer(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	server.decrypt = func(segData []byte, _ *trackStream) ([]byte, error) { return segData, nil }
+
+	a := newSeekLineSource(t, server, rate, groupsA, 180, 37, "A")
+	b := newSeekLineSource(t, server, rate, groupsB, 160, 41, "B")
+	sink, err := newAudioSink()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := &observedSink{linuxSink: sink.(linuxSink), starts: make(chan string, 32), positions: make(chan time.Duration, 128), marks: make(chan mixBoundary, 12)}
+	dir := t.TempDir()
+	events, pcmPath := filepath.Join(dir, "events"), filepath.Join(dir, "pcm")
+	if !observed.RecordTestHandoffs(events, pcmPath) {
+		t.Fatal("clocked PCM recorder unavailable")
+	}
+	p := &Player{cfg: &config.Config{AutoMix: enabled, AutoMixCacheDir: t.TempDir()}, streamer: server, sink: observed, doneCh: make(chan struct{}), state: player.State{Volume: 1, Bitrate: 256}}
+	f := &seekLineFixture{mixFixture: &mixFixture{
+		p: p, sink: observed, a: a, b: b, gets: make(chan playerGET, 50), requests: make(chan automix.Req, 12),
+		sources: map[string]*automixWindowFixture{"A": a, "B": b},
+	}, events: events, pcmPath: pcmPath}
+	f.tracks = []provider.Track{
+		{ID: "A", CatalogID: "A", Title: "A", Duration: a.duration + time.Second},
+		{ID: "B", CatalogID: "B", Title: "B", Duration: b.duration + time.Second},
+	}
+	bridgePath := filepath.Join(t.TempDir(), "bridge.wav")
+	bridge := automixFixturePCM(rate/3, rate, 550)
+	if err := os.WriteFile(bridgePath, automixWAV(bridge, rate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.render = func(_ context.Context, req automix.Req) (automix.TransitionResult, error) {
+		return automix.TransitionResult{
+			SampleRate: rate, AStartSample: int64(cutAU)*automixFramesPerAU - automixEncoderTrim + playerResidual,
+			AEndSample: req.A.TotalSamples, BResumeSample: playerResume, Recipe: "echo_out_djm",
+			BridgePath: bridgePath, BridgeFrames: len(bridge) / 4,
+		}, nil
+	}
+	p.prepare = func(_ context.Context, id string, _ bool) (string, time.Duration, error) {
+		s, ok := f.sources[id]
+		if !ok {
+			return "", 0, errors.New("unknown seekline source")
+		}
+		return s.url, s.duration, nil
+	}
+	p.startPlayback(mixEngine{
+		preflight: func(ctx context.Context) automix.Availability {
+			f.probes.Add(1)
+			return automix.Availability{Available: true}
+		},
+		render: func(ctx context.Context, r automix.Req) (automix.TransitionResult, error) {
+			f.requests <- r
+			return f.render(ctx, r)
+		},
+	})
+	f.states = p.Subscribe()
+	t.Cleanup(func() { _ = p.Close() })
+	return f
+}
+
+func (f *seekLineFixture) wrapSink() *seekLineGateSink {
+	f.wrap = &seekLineGateSink{observedSink: f.sink}
+	f.p.sink = f.wrap
+	return f.wrap
+}
+
+func (f *seekLineFixture) play(t *testing.T, enabled bool) player.State {
+	t.Helper()
+	if enabled {
+		if !f.p.AutoMixSupported() {
+			t.Fatal("clocked Gst AutoMix sink unavailable")
+		}
+		f.p.SetAutoMixEnabled(true)
+	}
+	if err := f.p.SetQueueTracks(f.tracks); err != nil {
+		t.Fatal(err)
+	}
+	return f.waitTrack(t, "A")
+}
+
+func (f *seekLineFixture) waitPosition(t *testing.T, min time.Duration) player.State {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := f.p.GetState()
+		if s.Playing && s.Position >= min {
+			return *s
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	s, _ := f.p.GetState()
+	t.Fatalf("position %v (playing=%t track=%v), want >= %v", s.Position, s.Playing, s.Track, min)
+	return *s
+}
+
+func (f *seekLineFixture) waitMixReady(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		f.p.mu.RLock()
+		ready := f.p.mix.readiness == mixReady
+		f.p.mu.RUnlock()
+		if ready {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("mix readiness never became ready")
+}
+
+func (f *seekLineFixture) recordings(t *testing.T) [][]int16 {
+	t.Helper()
+	rowsData, err := os.ReadFile(f.events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm, err := os.ReadFile(f.pcmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(rowsData)) == "" {
+		if len(pcm) != 0 {
+			t.Fatalf("%d unaccounted PCM bytes with no events", len(pcm))
+		}
+		return nil
+	}
+	var streams [][]int16
+	for row := range strings.SplitSeq(strings.TrimSpace(string(rowsData)), "\n") {
+		if !strings.HasPrefix(row, "pcm ") {
+			continue
+		}
+		var id, bpf, size int
+		var format string
+		var pts, dur, start, base, at int64
+		var rate int
+		if _, err := fmt.Sscanf(row, "pcm %d %s %d %d %d %d %d %d %d %d", &id, &format, &rate, &bpf, &size, &pts, &dur, &start, &base, &at); err != nil {
+			t.Fatalf("bad recorder row %q: %v", row, err)
+		}
+		if id < 1 || size <= 0 || size > len(pcm) {
+			t.Fatalf("invalid handoff %s", row)
+		}
+		for len(streams) < id {
+			streams = append(streams, nil)
+		}
+		chunk := pcm[:size]
+		pcm = pcm[size:]
+		switch {
+		case format == "S16LE" && bpf == 4:
+			for i := 0; i+3 < len(chunk); i += 4 {
+				streams[id-1] = append(streams[id-1], int16(binary.LittleEndian.Uint16(chunk[i:]))) //nolint:gosec // signed PCM bits
+			}
+		case format == "F32LE" && bpf == 8:
+			for i := 0; i+7 < len(chunk); i += 8 {
+				v := float64(math.Float32frombits(binary.LittleEndian.Uint32(chunk[i:]))) * 32768
+				streams[id-1] = append(streams[id-1], int16(v))
+			}
+		default:
+			t.Fatalf("unexpected sink format %s bpf %d", format, bpf)
+		}
+	}
+	if len(pcm) != 0 {
+		t.Fatalf("%d unaccounted PCM bytes", len(pcm))
+	}
+	return streams
+}
+
+func seekLineMatchPresented(t *testing.T, presented, reference []int16, rate int, target time.Duration) {
+	t.Helper()
+	const skip = 1024
+	const window = 4096
+	if len(presented) < skip+window {
+		t.Fatalf("presented %d frames, want at least %d", len(presented), skip+window)
+	}
+	starts := []int{skip}
+	if second := skip + rate; second+window <= len(presented) {
+		starts = append(starts, second)
+	}
+	span := 0
+	for _, s := range starts {
+		span = max(span, s+window)
+	}
+	ref := reference
+	if len(ref) < span {
+		t.Fatalf("reference too short")
+	}
+	meanAbs := func(refStart, step int) float64 {
+		var sum float64
+		n := 0
+		for _, ps := range starts {
+			for i := 0; i < window; i += step {
+				j := refStart + (ps - skip) + i
+				if j < 0 || j >= len(ref) {
+					return math.MaxFloat64
+				}
+				sum += math.Abs(float64(presented[ps+i]) - float64(ref[j]))
+				n++
+			}
+		}
+		return sum / float64(n)
+	}
+	expected := int(int64(target)*int64(rate)/int64(time.Second)) + automixEncoderTrim + skip
+	best, bestErr := expected, meanAbs(expected, 1)
+	lo := max(0, expected-rate*350/1000)
+	hi := min(len(ref)-span, expected+rate*350/1000)
+	for start := lo; start <= hi; start++ {
+		if err := meanAbs(start, 4); err < bestErr {
+			if full := meanAbs(start, 1); full < bestErr {
+				best, bestErr = start, full
+			}
+		}
+	}
+	got := time.Duration(int64(best)-skip-automixEncoderTrim) * time.Second / time.Duration(rate)
+	t.Logf("presented match at %v (meanAbs %.2f), target %v", got, bestErr, target)
+	if bestErr > 80 {
+		t.Fatalf("presented audio does not match continuous reference (meanAbs %.2f at %v)", bestErr, got)
+	}
+	if got < target-300*time.Millisecond || got > target+300*time.Millisecond {
+		t.Fatalf("presented at %v, want %v ±300ms", got, target)
+	}
+}
+
+func seekLineRef(decoded []byte) []int16 {
+	frames := len(decoded) / 4
+	out := make([]int16, frames)
+	for i := range frames {
+		out[i] = int16(binary.LittleEndian.Uint16(decoded[i*4:])) //nolint:gosec // signed PCM bits
+	}
+	return out
+}
+
+func (f *seekLineFixture) assertQueue(t *testing.T, id string, idx int) {
+	t.Helper()
+	q := f.p.Queue()
+	if len(q) != 2 || q[0].ID != "A" || q[1].ID != "B" {
+		t.Fatalf("queue changed: %+v", q)
+	}
+	if got := f.p.QueueIndex(); got != idx {
+		t.Fatalf("queue index %d, want %d", got, idx)
+	}
+	s, _ := f.p.GetState()
+	if s.Track == nil || s.Track.ID != id {
+		t.Fatalf("track %v, want %s", s.Track, id)
+	}
+}
+
+func TestSeekLineOrdinaryJumps(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	if gen == 0 {
+		t.Fatal("generation not stamped on track start")
+	}
+	ref := seekLineRef(f.a.decoded)
+	targets := []time.Duration{4 * time.Second, 14 * time.Second, 21 * time.Second, 17950 * time.Millisecond}
+	for _, target := range targets {
+		if err := f.p.SeekLine(gen, target); err != nil {
+			t.Fatalf("SeekLine(%v): %v", target, err)
+		}
+		if s, _ := f.p.GetState(); s.Generation != gen {
+			t.Fatalf("generation changed on SeekLine: %d, want %d", s.Generation, gen)
+		}
+		f.waitPosition(t, target+1300*time.Millisecond)
+	}
+	_ = f.p.Pause()
+	f.assertQueue(t, "A", 0)
+	streams := f.recordings(t)
+	if len(streams) < len(targets) {
+		t.Fatalf("recorded %d streams, want at least %d seeks", len(streams), len(targets))
+	}
+	for i, target := range targets {
+		seekLineMatchPresented(t, streams[len(streams)-len(targets)+i], ref, f.a.rate, target)
+	}
+}
+
+func TestSeekLinePausedSilenceAndResume(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.waitPosition(t, 4800*time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(300 * time.Millisecond)
+	before := f.recordings(t)
+	var beforeFrames int
+	for _, s := range before {
+		beforeFrames += len(s)
+	}
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if s, _ := f.p.GetState(); s.Playing || s.Position != 14*time.Second || s.Generation != gen {
+		t.Fatalf("paused seek state %+v, want paused at exactly 14s gen %d", s, gen)
+	}
+	pcmInfo, err := os.Stat(f.pcmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := pcmInfo.Size()
+	for range 10 {
+		time.Sleep(time.Second)
+		info, err := os.Stat(f.pcmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != packed {
+			t.Fatalf("paused jump delivered samples: pcm %d -> %d bytes", packed, info.Size())
+		}
+	}
+	mid := f.recordings(t)
+	var midFrames int
+	for _, s := range mid {
+		midFrames += len(s)
+	}
+	if midFrames != beforeFrames {
+		t.Fatalf("paused jump presented frames %d -> %d", beforeFrames, midFrames)
+	}
+	if s, _ := f.p.GetState(); s.Playing || s.Position != 14*time.Second {
+		t.Fatalf("paused state drifted: %+v", s)
+	}
+	_ = f.p.Play()
+	f.waitPosition(t, 14*time.Second+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 14*time.Second)
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLineRejectedOpenRetryAndMissingStream(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	wrap := f.wrapSink()
+	initial := f.play(t, false)
+	gen := initial.Generation
+	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.waitPosition(t, 4800*time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+	before, _ := f.p.GetState()
+
+	wrap.refusePlain.Store(true)
+	if err := f.p.SeekLine(gen, 14*time.Second); !errors.Is(err, ErrSeekLineRejected) {
+		t.Fatalf("rejected open err = %v, want ErrSeekLineRejected", err)
+	}
+	if s, _ := f.p.GetState(); s.Position != before.Position || s.Playing || s.Generation != gen || s.Track == nil || s.Track.ID != "A" {
+		t.Fatalf("rejected open fabricated state: before pos %v, now %+v", before.Position, s)
+	}
+	wrap.refusePlain.Store(false)
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatalf("retry after rejected open: %v", err)
+	}
+	if s, _ := f.p.GetState(); s.Position != 14*time.Second {
+		t.Fatalf("retry position %v, want 14s", s.Position)
+	}
+	_ = f.p.Play()
+	f.waitPosition(t, 14*time.Second+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 14*time.Second)
+
+	if err := f.p.SeekLine(gen+99, 10*time.Second); !errors.Is(err, ErrSeekLineStaleGeneration) {
+		t.Fatalf("stale generation err = %v", err)
+	}
+	if err := f.p.SeekLine(0, 10*time.Second); !errors.Is(err, ErrSeekLineStaleGeneration) {
+		t.Fatalf("zero generation err = %v", err)
+	}
+
+	f.p.mu.Lock()
+	savedID, savedURL := f.p.curStream, f.p.curStreamURL
+	f.p.curStream, f.p.curStreamURL = "", ""
+	f.p.mu.Unlock()
+	posBefore, _ := f.p.GetState()
+	if err := f.p.SeekLine(gen, 17950*time.Millisecond); !errors.Is(err, ErrSeekLineNoStream) {
+		t.Fatalf("missing stream err = %v", err)
+	}
+	if s, _ := f.p.GetState(); s.Position != posBefore.Position || s.Generation != gen {
+		t.Fatalf("missing stream fabricated state: %+v", s)
+	}
+	f.p.mu.Lock()
+	f.p.curStream, f.p.curStreamURL = savedID, savedURL
+	f.p.mu.Unlock()
+	if err := f.p.SeekLine(gen, 17950*time.Millisecond); err != nil {
+		t.Fatalf("retry after missing stream: %v", err)
+	}
+	_ = f.p.Play()
+	f.waitPosition(t, 17950*time.Millisecond+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams = f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 17950*time.Millisecond)
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLineAutoMixRearm(t *testing.T) {
+	const cutAU = 900
+	f := newSeekLineFixture(t, true, []int{258, 258, 258, 258}, []int{100, 100}, cutAU)
+	initial := f.play(t, true)
+	f.waitMixReady(t)
+	gen := initial.Generation
+	f.p.recordReplayHint(replayPairKey("A", "B"), cutAU*automixFramesPerAU-automixEncoderTrim)
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.p.mu.RLock()
+	active := f.p.mix.active
+	f.p.mu.RUnlock()
+	if active == nil {
+		t.Fatal("eligible AutoMix rearm did not arm a gate")
+	}
+	f.waitPosition(t, 14*time.Second+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 14*time.Second)
+	f.assertQueue(t, "A", 0)
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		f.p.mu.RLock()
+		whole := f.p.mix.active != nil && f.p.mix.active.whole != nil
+		f.p.mu.RUnlock()
+		if whole {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatal("rearmed gate never staged B whole candidate")
+}
+
+func TestSeekLineRefusedRearmFallsBackOrdinary(t *testing.T) {
+	const cutAU = 900
+	f := newSeekLineFixture(t, true, []int{258, 258, 258, 258}, []int{100, 100}, cutAU)
+	wrap := f.wrapSink()
+	wrap.refuseMix.Store(true)
+	initial := f.play(t, true)
+	f.waitMixReady(t)
+	gen := initial.Generation
+	f.p.recordReplayHint(replayPairKey("A", "B"), cutAU*automixFramesPerAU-automixEncoderTrim)
+	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.p.mu.RLock()
+	active := f.p.mix.active
+	f.p.mu.RUnlock()
+	if active != nil {
+		t.Fatal("refused rearm left a mix gate active")
+	}
+	f.waitPosition(t, 14*time.Second+1300*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 14*time.Second)
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLineBridgeRearm(t *testing.T) {
+	f := newSeekLineFixture(t, true, []int{50, 55, 59}, []int{33, 47}, playerCutAU)
+	initial := f.play(t, true)
+	f.waitMixReady(t)
+	gen := initial.Generation
+	mark := awaitCommit(t, f.sink.marks)
+	if mark.phase != mixBridge {
+		t.Fatalf("mark phase %v, want bridge", mark.phase)
+	}
+	if err := f.p.SeekLine(gen, 1500*time.Millisecond); err != nil {
+		t.Fatalf("bridge SeekLine: %v", err)
+	}
+	f.waitPosition(t, 2800*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.a.decoded), f.a.rate, 1500*time.Millisecond)
+	f.assertQueue(t, "A", 0)
+}
+
+func TestSeekLinePromotedB(t *testing.T) {
+	f := newSeekLineFixture(t, true, []int{50, 55, 59}, []int{33, 47}, playerCutAU)
+	f.p.SetAutoMixEnabled(true)
+	if err := f.p.SetQueueTracks(f.tracks); err != nil {
+		t.Fatal(err)
+	}
+	if !f.p.AutoMixSupported() {
+		t.Fatal("clocked Gst AutoMix sink unavailable")
+	}
+	s := f.waitTrack(t, "B")
+	gen := s.Generation
+	if gen == 0 {
+		t.Fatal("promoted B generation not stamped")
+	}
+	if err := f.p.SeekLine(gen, time.Second); err != nil {
+		t.Fatalf("promoted B SeekLine: %v", err)
+	}
+	f.waitPosition(t, 1450*time.Millisecond)
+	_ = f.p.Pause()
+	streams := f.recordings(t)
+	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.b.decoded), f.b.rate, time.Second)
+	f.assertQueue(t, "B", 1)
+}

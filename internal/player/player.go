@@ -40,6 +40,7 @@ func DefaultEQBands() []EQBand {
 
 type State struct {
 	Track       *provider.Track
+	Generation  uint64 // playback occurrence; increments on track start/promotion, not metadata updates
 	Playing     bool
 	AutoMixing  bool
 	Loading     bool // true when MusicKit playbackState is loading/buffering
@@ -89,6 +90,12 @@ type Player interface {
 	GetState() (*State, error)
 	Subscribe() <-chan State
 	Close() error
+}
+
+// LineSeeker is implemented by players that can land on an exact authored
+// line start for the current playback occurrence without changing the queue.
+type LineSeeker interface {
+	SeekLine(generation uint64, target time.Duration) error
 }
 
 // NextQueuer is implemented by players that need a dedicated "play next"
