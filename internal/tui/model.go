@@ -45,6 +45,7 @@ type Model struct {
 	playerState player.State
 	stateCh     <-chan player.State
 	seek        seekState
+	lyrics      lyricsState
 
 	queueIDs     []string                  // current playback queue IDs
 	queueTracks  []provider.Track          // full track objects for the agent's stream top-up
@@ -107,6 +108,7 @@ func New(cfg *config.Config, prov provider.Provider, plyr player.Player, opts Op
 	}
 	m.vibeAI = newVibeAIRun()
 	m.vibeAIP = &vibeAIPanel{m: newStageScreen(m)}
+	m.syncLyricsSeekPrecise()
 	m.logW = opts.DebugLog
 	for _, line := range opts.InitialLogs {
 		m.appendLog(line)
@@ -259,6 +261,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wasPlaying := m.playerState.Playing
 		prevTrack := m.playerState.Track
 		prevLoading := m.playerState.Loading
+		prevGen := m.playerState.Generation
 		prevErr := m.errMsg
 		s := player.State(msg)
 		stateErr := s.Error != ""
@@ -323,8 +326,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vibeAIOnState(s)
 		cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
 		m.playerState = s
-		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading {
+		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading || (s.Generation != 0 && s.Generation != prevGen) {
 			m.seek.reset()
+		}
+		m.syncStageNow()
+		if cmd := m.vibeAIP.m.flush(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := m.lyricsOnState(s); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		if !wasPlaying && m.playerState.Playing {
 			m.appendLog("[player] playing")
@@ -345,10 +355,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.appendLog("[updater] " + msg.text())
 		m.vibeAIP.m.notice = &msg
 
+	case lyricsDoneMsg:
+		m.handleLyricsDone(msg)
+
 	case EngineReadyMsg:
 		m.seek.reset()
 		m.player = msg.Player
 		m.provider = msg.Provider
+		m.syncLyricsSeekPrecise()
+		if cmd := m.lyricsOnEngineReady(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		m.library = nil
 		m.stateCh = msg.Player.Subscribe()
 		m.appendLog("[engine] backend: " + msg.Backend)

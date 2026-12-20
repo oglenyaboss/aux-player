@@ -18,6 +18,7 @@ type seekState struct {
 	target  time.Duration
 	until   time.Time
 	seq     uint64
+	gen     uint64 // playback generation of a pending SeekLine; 0 for arrow seeks
 }
 
 func clampSeek(pos, dur time.Duration) time.Duration {
@@ -34,6 +35,7 @@ func (s *seekState) clearLocked() {
 	s.trackID = ""
 	s.target = 0
 	s.until = time.Time{}
+	s.gen = 0
 }
 
 func (s *seekState) reset() {
@@ -66,8 +68,56 @@ func (m *Model) nextSeekTarget(right bool) (time.Duration, uint64, bool) {
 	pos := clampSeek(base+step, track.Duration)
 	s.target = pos
 	s.until = now.Add(seekBurstWindow)
+	s.gen = 0
 	s.seq++
 	return pos, s.seq, true
+}
+
+// registerLyricsSeek enters an absolute line target into the same burst the
+// arrow seeks accumulate on, so a following arrow continues from the line
+// and a newer target of either kind supersedes this one.
+func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64) uint64 {
+	s := &m.seek
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trackID = trackID
+	s.target = pos
+	s.until = time.Now().Add(seekBurstWindow)
+	s.gen = gen
+	s.seq++
+	return s.seq
+}
+
+// seekLinePlayerCmd lands playback on pos for playback generation gen
+// through the player's precise line seek, under the same execution lock and
+// latest-sequence check as the arrow seeks: a superseded command never
+// dispatches, and a failure clears the burst so a retry rebases on reality.
+func (m *Model) seekLinePlayerCmd(pos time.Duration, seq, gen uint64) tea.Cmd {
+	s := &m.seek
+	return m.playerCmd(func(p player.Player) error {
+		ls, ok := p.(player.LineSeeker)
+		if !ok {
+			return nil
+		}
+		s.execMu.Lock()
+		defer s.execMu.Unlock()
+		s.mu.Lock()
+		latest := s.seq == seq && s.gen == gen
+		s.mu.Unlock()
+		if !latest {
+			return nil
+		}
+		if err := ls.SeekLine(gen, pos); err != nil {
+			s.mu.Lock()
+			if s.seq == seq {
+				s.clearLocked()
+				s.seq++
+			}
+			s.mu.Unlock()
+			return err
+		}
+		return nil
+	})
 }
 
 func (m *Model) seekPlayerCmd(pos time.Duration, seq uint64) tea.Cmd {

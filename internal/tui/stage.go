@@ -255,6 +255,16 @@ func (s *stageScreen) act(a stage.Action) {
 		s.out = append(s.out, VibeAIActionMsg{Action: VibeAISave})
 	case stage.Listen:
 		s.out = append(s.out, VibeAIActionMsg{Action: VibeAIListen})
+	case stage.LyricsRequest:
+		if cmd := s.host.startLyricsLookup(a); cmd != nil {
+			s.cmds = append(s.cmds, cmd)
+		}
+	case stage.LyricsClosed:
+		s.host.cancelLyricsLookup(a.Key, a.Gen)
+	case stage.LyricsJump:
+		if cmd := s.host.lyricsJumpCmd(a); cmd != nil {
+			s.cmds = append(s.cmds, cmd)
+		}
 	case stage.SaveTrack:
 		if a.ID == "" {
 			if s.host.playerState.Track == nil {
