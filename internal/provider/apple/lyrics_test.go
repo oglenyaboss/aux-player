@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/config"
+	"github.com/oglenyaboss/aux-player/internal/lyrics"
 	"github.com/oglenyaboss/aux-player/internal/provider"
 	"github.com/oglenyaboss/aux-player/internal/provider/apple"
 )
@@ -430,5 +432,94 @@ func TestLyricsPrerequisiteErrorsAreTypedWithoutAMPCall(t *testing.T) {
 				t.Errorf("error leaks prerequisite body: %v", err)
 			}
 		})
+	}
+}
+
+func TestLyricsConcurrentStorefrontWithCatalogTracks(t *testing.T) {
+	arrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var storefrontCalls, catalogCalls, lyricsCalls atomic.Int32
+	var lyricsPath atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/me/storefront":
+			storefrontCalls.Add(1)
+			arrived <- struct{}{}
+			<-release
+			writeJSON(t, w, map[string]any{"data": []any{map[string]any{"id": "us"}}})
+		case strings.HasSuffix(r.URL.Path, "/syllable-lyrics"):
+			lyricsCalls.Add(1)
+			lyricsPath.Store(r.URL.Path)
+			writeLyricsEnvelope(t, w, syntheticLyricsTTML)
+		case strings.HasPrefix(r.URL.Path, "/catalog/us/songs"):
+			catalogCalls.Add(1)
+			writeJSON(t, w, map[string]any{"data": []any{songJSON("123", "Song", "Artist", "Album", 60000, "")}})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	go func() {
+		for range 2 {
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				close(release)
+				return
+			}
+		}
+		close(release)
+	}()
+
+	cfg := &config.Config{ //nolint:gosec // G101: dummy test credentials
+		AppleDeveloperToken: "dev-dummy",
+		AppleUserToken:      "user-dummy",
+	}
+	p := apple.New(cfg)
+	p.SetBaseURL(srv.URL)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var doc *lyrics.Document
+	var lyricsErr, catalogErr error
+	var tracks []provider.Track
+	go func() {
+		defer wg.Done()
+		doc, lyricsErr = p.Lyrics(context.Background(), provider.Track{
+			ID: "123", CatalogID: "123", Duration: 60 * time.Second,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		tracks, catalogErr = p.GetCatalogTracks(context.Background(), []string{"123"})
+	}()
+	wg.Wait()
+
+	if lyricsErr != nil {
+		t.Fatalf("Lyrics: %v", lyricsErr)
+	}
+	if catalogErr != nil {
+		t.Fatalf("GetCatalogTracks: %v", catalogErr)
+	}
+	if doc == nil || len(doc.Paragraphs) != 1 || !strings.Contains(doc.Paragraphs[0].Text(), "луна") {
+		t.Fatalf("doc paragraphs = %+v, want луна", doc)
+	}
+	if len(tracks) != 1 || tracks[0].ID != "123" {
+		t.Fatalf("tracks = %+v, want the single catalog track 123", tracks)
+	}
+	if got := storefrontCalls.Load(); got != 2 {
+		t.Errorf("storefront calls = %d, want 2 independent fetches held at the barrier", got)
+	}
+	if got := catalogCalls.Load(); got != 1 {
+		t.Errorf("catalog calls = %d, want 1", got)
+	}
+	if got := lyricsCalls.Load(); got != 1 {
+		t.Errorf("lyrics calls = %d, want 1", got)
+	}
+	path, _ := lyricsPath.Load().(string)
+	if path != "/catalog/us/songs/123/syllable-lyrics" {
+		t.Errorf("lyrics path = %q, want /catalog/us/songs/123/syllable-lyrics", path)
 	}
 }

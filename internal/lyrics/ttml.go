@@ -97,35 +97,42 @@ func (p Paragraph) ActiveFragment(at time.Duration, duration time.Duration) int 
 	if at < 0 {
 		return -1
 	}
+	var latestStarted, latestOverall time.Duration
+	hasLatestStarted, hasLatestOverall := false, false
+	for _, f := range p.Fragments {
+		if !f.HasStart {
+			continue
+		}
+		if !hasLatestOverall || f.Start > latestOverall {
+			latestOverall, hasLatestOverall = f.Start, true
+		}
+		if f.Start <= at && (!hasLatestStarted || f.Start > latestStarted) {
+			latestStarted, hasLatestStarted = f.Start, true
+		}
+	}
 	for i, f := range p.Fragments {
 		if f.Break || !f.HasStart || at < f.Start {
 			continue
 		}
-		var end time.Duration
-		bounded := false
-		switch {
-		case f.HasEnd:
-			end, bounded = f.End, true
-		default:
-			for _, other := range p.Fragments {
-				if other.HasStart && other.Start > f.Start && (!bounded || other.Start < end) {
-					end, bounded = other.Start, true
-				}
+		if f.HasEnd {
+			if at < f.End && (duration <= 0 || at < duration) {
+				return i
 			}
-			if !bounded && p.HasEnd && p.End > f.Start {
-				end, bounded = p.End, true
-			}
-			if !bounded && duration > f.Start {
-				end, bounded = duration, true
-			}
-		}
-		if duration > 0 && (!bounded || end > duration) {
-			end, bounded = duration, true
-		}
-		if bounded && at >= end {
 			continue
 		}
-		return i
+		if !hasLatestStarted || f.Start != latestStarted || (duration > 0 && at >= duration) {
+			continue
+		}
+		if hasLatestOverall && latestOverall > f.Start {
+			return i
+		}
+		end, bounded := p.End, p.HasEnd && p.End > f.Start
+		if !bounded && duration > f.Start {
+			end, bounded = duration, true
+		}
+		if !bounded || at < end {
+			return i
+		}
 	}
 	return -1
 }
