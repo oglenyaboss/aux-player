@@ -1158,6 +1158,7 @@ type Player struct {
 	lastGeneration uint64
 	onBoundary     func(AutoMixBoundary)
 	committedURI   string
+	primaryPending bool
 	onEOS          func()
 	onError        func(error)
 	onStreamStart  func(string)
@@ -1338,6 +1339,7 @@ func (p *Player) openLockedPaused(uri string, generation uint64, paused bool) bo
 	p.staging.Unlock()
 	C.aux_gst_state_set_next_uri(p.st, nil)
 	p.committedURI = ""
+	p.primaryPending = generation == 0
 	C.aux_gst_set_uri(p.pipeline, p.st, cs, native)
 	if native != nil {
 		p.mix.Store(&mixSession{epoch: generation, owner: generation, native: native})
@@ -1390,6 +1392,7 @@ func (p *Player) stopLocked() {
 	p.staging.Unlock()
 	C.aux_gst_state_set_next_uri(p.st, nil)
 	p.committedURI = ""
+	p.primaryPending = false
 	if p.st.mix != nil {
 		C.aux_mix_reset(p.st.mix, p.pipeline, C.GST_STATE_NULL)
 	} else {
@@ -1406,6 +1409,7 @@ func (p *Player) Seek(pos time.Duration) {
 		p.retireMixLocked()
 		p.staging.Unlock()
 		C.aux_gst_state_set_next_uri(p.st, nil)
+		p.primaryPending = false
 		C.aux_gst_seek_mode(p.st)
 		C.aux_gst_clear_bus(p.pipeline)
 	}
@@ -1548,6 +1552,10 @@ func (p *Player) popLocked(session *mixSession) (bool, func()) {
 			p.committedURI = value
 		}
 	case C.GST_MESSAGE_STREAM_START:
+		if session == nil && p.primaryPending {
+			p.primaryPending = false
+			break
+		}
 		if session == nil && p.committedURI != "" {
 			uri := p.committedURI
 			p.committedURI = ""

@@ -250,3 +250,69 @@ func TestSeekLinePausedNextKeepsSuccessor(t *testing.T) {
 		t.Fatalf("recorded %d streams, want successor presented", len(rec))
 	}
 }
+
+// F2: re-opening a primary seek stream while a successor is staged must
+// not pair the queued successor URI with the new primary's stream
+// start. The successor callback fires only at its own stream start, at
+// the end of the re-opened primary.
+func TestSeekLinePrimaryReopenDoesNotFireSuccessorStart(t *testing.T) {
+	const rate = 44100
+	const target = 5 * time.Second
+	targetSample := int64(target) * rate / int64(time.Second)
+	physical := targetSample + primingFrames
+	startAU := physical/1024 - 4
+	drop := physical - startAU*1024
+
+	fix := seekLineEncoded(t, rate, 300)
+	mux := http.NewServeMux()
+	data := fix.wire[fix.offsets[startAU]:fix.offsets[startAU+80]]
+	mux.HandleFunc("/a.aac", body("audio/aac", data))
+	mux.HandleFunc("/b.aac", body("audio/aac", fix.wire))
+	base := serve(t, mux)
+	aURL, bURL := base+"/a.aac", base+"/b.aac"
+
+	r := newRun(t)
+	r.PlayURI(aURL)
+	r.SetNextURI(bURL)
+	time.Sleep(200 * time.Millisecond)
+
+	seekURI := fmt.Sprintf("%s?start_seg=0&seek_skip=0&seek_trim=%d", aURL, drop)
+	start := time.Now()
+	if !r.PlaySeekLine(seekURI, false) {
+		t.Fatal("precise sink open refused")
+	}
+	r.SetNextURI(bURL)
+
+	select {
+	case got := <-r.starts:
+		t.Fatalf("successor %q fired on primary start after %v", got, time.Since(start))
+	case e := <-r.errs:
+		t.Fatal(e)
+	case <-r.eos:
+		t.Fatal("EOS before successor started")
+	case <-time.After(700 * time.Millisecond):
+	}
+
+	select {
+	case got := <-r.starts:
+		if got != bURL {
+			t.Fatalf("stream start = %q, want queued successor %q", got, bURL)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("successor started after %v, want at end of re-opened primary", elapsed)
+		}
+	case e := <-r.errs:
+		t.Fatal(e)
+	case <-r.eos:
+		t.Fatal("EOS before successor started")
+	case <-time.After(10 * time.Second):
+		t.Fatal("queued successor never started")
+	}
+	waitSeekLinePCM(t, r.pcm, 512<<10)
+	r.Pause()
+	rec := r.recordings(t)
+	if len(rec) < 3 {
+		t.Fatalf("recorded %d streams, want initial, re-opened primary and successor", len(rec))
+	}
+	seekLineMatchTime(t, seekLinePresentedSamples(t, rec[len(rec)-2:len(rec)-1]), seekLineRefSamples(fix.reference), rate, target)
+}
