@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 type col struct{ r, g, b float64 }
@@ -45,6 +47,18 @@ type cell struct {
 	fg, bg     col
 	bold, ital bool
 	pix        bool
+	cont       bool
+}
+
+func runeCells(r rune) int {
+	if r < 0x80 {
+		return 1
+	}
+	return ansi.StringWidth(string(r))
+}
+
+func cellsWidth(s string) int {
+	return ansi.StringWidth(s)
 }
 
 type fb struct {
@@ -64,8 +78,26 @@ func (f *fb) at(x, y int) *cell {
 func (f *fb) put(x, y int, ch rune, fg col) { f.style(x, y, ch, fg, false, false) }
 
 func (f *fb) style(x, y int, ch rune, fg col, bold, ital bool) {
-	if c := f.at(x, y); c != nil {
-		c.ch, c.fg, c.bold, c.ital, c.pix = ch, fg, bold, ital, false
+	if ch < 0x20 || (ch >= 0x7f && ch < 0xa0) {
+		ch = ' '
+	}
+	w := runeCells(ch)
+	if w == 0 {
+		return
+	}
+	c := f.at(x, y)
+	if c == nil {
+		return
+	}
+	if w > 1 && x+w > f.w {
+		c.ch, c.fg, c.bold, c.ital, c.pix, c.cont = ' ', fg, bold, ital, false, false
+		return
+	}
+	c.ch, c.fg, c.bold, c.ital, c.pix, c.cont = ch, fg, bold, ital, false, false
+	for i := 1; i < w; i++ {
+		if n := f.at(x+i, y); n != nil {
+			n.ch, n.bold, n.ital, n.pix, n.cont = ' ', false, false, false, true
+		}
 	}
 }
 
@@ -92,7 +124,7 @@ func (f *fb) fill(x, y, w, h int, bg col) {
 func (f *fb) blank(x, y, w int) {
 	for i := range w {
 		if c := f.at(x+i, y); c != nil {
-			c.ch, c.pix, c.bold, c.ital = ' ', false, false, false
+			c.ch, c.pix, c.bold, c.ital, c.cont = ' ', false, false, false, false
 		}
 	}
 }
@@ -103,7 +135,7 @@ func (f *fb) textS(x, y int, s string, fg col, bold, ital bool) int {
 	n := 0
 	for _, r := range s {
 		f.style(x+n, y, r, fg, bold, ital)
-		n++
+		n += runeCells(r)
 	}
 	return n
 }
@@ -115,7 +147,7 @@ func (f *fb) fade(x, y int, s string, fg col, a float64, bold bool) int {
 		if c := f.at(x+n, y); c != nil && r != ' ' {
 			f.style(x+n, y, r, c.bg.lerp(fg, a), bold, false)
 		}
-		n++
+		n += runeCells(r)
 	}
 	return n
 }
@@ -130,7 +162,7 @@ func (f *fb) pixel(px, py int, c col) {
 		return
 	}
 	if !p.pix {
-		p.pix, p.ch, p.fg, p.bold, p.ital = true, '▀', p.bg, false, false
+		p.pix, p.ch, p.fg, p.bold, p.ital, p.cont = true, '▀', p.bg, false, false, false
 	}
 	if py%2 == 0 {
 		p.fg = c
@@ -167,6 +199,9 @@ func (f *fb) String() string {
 		bold, ital := false, false
 		for x := 0; x < f.w; x++ {
 			c := &f.c[y*f.w+x]
+			if c.cont {
+				continue
+			}
 			ch := c.ch
 			if ch == 0 {
 				ch = ' '
@@ -208,7 +243,7 @@ func (f *fb) String() string {
 }
 
 // png renders the frame through SVG for offline review of the prototype.
-func (f *fb) png(path string) error {
+func (f *fb) svg() string {
 	const cw, ch = 9, 18
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" font-family="FiraCode Nerd Font Mono" font-size="15">`, f.w*cw, f.h*ch)
@@ -244,8 +279,12 @@ func (f *fb) png(path string) error {
 		}
 	}
 	b.WriteString("</svg>")
+	return b.String()
+}
+
+func (f *fb) png(path string) error {
 	svg := strings.TrimSuffix(path, ".png") + ".svg"
-	if err := os.WriteFile(svg, []byte(b.String()), 0o600); err != nil {
+	if err := os.WriteFile(svg, []byte(f.svg()), 0o600); err != nil {
 		return err
 	}
 	return exec.Command("magick", svg, path).Run() //nolint:gosec // G204: a fixed convert binary on the file this call just wrote

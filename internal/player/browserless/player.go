@@ -74,32 +74,40 @@ type Player struct {
 	// ResetSessionExpired after re-authentication succeeds.
 	OnSessionExpired func()
 
-	transport          sync.Mutex
-	jobs               sync.WaitGroup
-	closed             bool
-	mix                mixState
-	debug              *automixDebug
-	prepare            func(context.Context, string, bool) (string, time.Duration, error)
-	mu                 sync.RWMutex
-	state              player.State
-	bcast              player.Broadcast
-	queue              []provider.Track
-	idx                int
-	idxRemoved         bool
-	playCtx            context.CancelFunc
-	prefetchCtx        context.CancelFunc
-	prefetchGen        uint64
-	prefetchPrep       *preparedNext
-	nextPrep           *preparedNext
-	stagedPreps        map[string]*preparedNext // URIs handed to sink since current track started
-	curStream          string                   // stream ID of the track sink is playing
-	curStreamURL       string                   // base loopback stream URL for current track
-	seekOffset         time.Duration            // start offset of the current segment after Seek
-	streamErr          string                   // specific cause from onFail for curStream
-	ended              bool                     // queue played through to the end
-	sessionExpiredOnce sync.Once
-	doneCh             chan struct{}
-	closeOnce          sync.Once
+	transport           sync.Mutex
+	jobs                sync.WaitGroup
+	closed              bool
+	mix                 mixState
+	debug               *automixDebug
+	prepare             func(context.Context, string, bool) (string, time.Duration, error)
+	mu                  sync.RWMutex
+	state               player.State
+	bcast               player.Broadcast
+	queue               []provider.Track
+	idx                 int
+	idxRemoved          bool
+	playCtx             context.CancelFunc
+	prefetchCtx         context.CancelFunc
+	prefetchGen         uint64
+	prefetchPrep        *preparedNext
+	nextPrep            *preparedNext
+	stagedPreps         map[string]*preparedNext // URIs handed to sink since current track started
+	curStream           string                   // stream ID of the track sink is playing
+	curStreamURL        string                   // base loopback stream URL for current track
+	seekOffset          time.Duration            // start offset of the current segment after Seek
+	seekLinePending     *seekLineAttempt         // line jump dispatched but not yet presented
+	seekLineFailed      *seekLineAttempt         // line jump restored after an async open failure
+	seekLineSettled     *seekLineAttempt         // presented jump whose stream failed right after; sibling callbacks must not re-handle it
+	seekLineSeq         uint64
+	seekLineCtx         context.Context // lifetime context for jump measurement; cancelled by Close
+	seekLineCancel      context.CancelFunc
+	seekLineMeasureSeq  uint64             // token of the latest measurement; older ones are superseded
+	seekLineMeasureStop context.CancelFunc // cancels the in-flight measurement, if any
+	streamErr           string             // specific cause from onFail for curStream
+	ended               bool               // queue played through to the end
+	sessionExpiredOnce  sync.Once
+	doneCh              chan struct{}
+	closeOnce           sync.Once
 }
 
 var _ player.TrackQueuer = (*Player)(nil)
@@ -215,6 +223,9 @@ func (p *Player) startPlayback(engine mixEngine) {
 			dur = p.state.Track.Duration
 		}
 		offset := p.seekOffset
+		if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+			offset = att.target
+		}
 		pos := offset
 		if p.mix.active != nil {
 			pos = p.state.Position
@@ -229,8 +240,51 @@ func (p *Player) startPlayback(engine mixEngine) {
 		_ = p.next()
 	})
 	p.streamer.onFail = func(streamID string, err error) {
+		var presented time.Duration
+		if p.sink != nil {
+			presented = p.sink.Position()
+		}
 		p.mu.Lock()
-		if p.closed || (streamID != p.curStream && !p.committedRemainderLocked(streamID)) {
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if att := p.pendingSeekLineLocked(streamID); att != nil {
+			p.disarmFailedMixLocked("stream_error")
+			p.streamErr = p.safeStreamLog(err.Error())
+			if presented > 0 {
+				// The jump had already presented samples: this is a
+				// later fetch failure at the target, not a failed
+				// open, so confirm it instead of rolling back.
+				p.confirmSeekLineLocked(att, presented)
+				if att.hostID != 0 {
+					p.state.SeekLineID = att.hostID
+					p.state.SeekLineOK = true
+				}
+			} else {
+				p.restoreSeekLineLocked(att)
+				if att.hostID != 0 {
+					p.state.SeekLineID = att.hostID
+					p.state.SeekLineOK = false
+				}
+			}
+			p.state.Error = p.streamErr
+			s := p.state
+			p.mu.Unlock()
+			// The reported state is stopped; the sink must be too,
+			// or it keeps presenting buffered audio at the jump
+			// target while the UI claims the pre-jump position.
+			if p.sink != nil {
+				p.sink.Pause()
+			}
+			p.bcast.SendLog(s, "[stream] "+s.Error)
+			return
+		}
+		if p.seekLineFailureHandledLocked(streamID) {
+			p.mu.Unlock()
+			return
+		}
+		if streamID != p.curStream && !p.committedRemainderLocked(streamID) {
 			p.mu.Unlock()
 			return
 		}
@@ -242,6 +296,9 @@ func (p *Player) startPlayback(engine mixEngine) {
 		s := p.state
 		s.Error = p.streamErr
 		p.mu.Unlock()
+		if p.sink != nil {
+			p.sink.Pause()
+		}
 		p.bcast.SendLog(s, "[stream] "+s.Error)
 	}
 	p.streamer.onLog = func(msg string) {
@@ -252,8 +309,44 @@ func (p *Player) startPlayback(engine mixEngine) {
 	}
 
 	p.sink.OnError(func(e error) {
+		var presented time.Duration
+		if p.sink != nil {
+			presented = p.sink.Position()
+		}
 		p.mu.Lock()
 		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if att := p.pendingSeekLineLocked(""); att != nil {
+			p.disarmFailedMixLocked("sink_error")
+			if presented > 0 {
+				p.confirmSeekLineLocked(att, presented)
+				if att.hostID != 0 {
+					p.state.SeekLineID = att.hostID
+					p.state.SeekLineOK = true
+				}
+			} else {
+				p.restoreSeekLineLocked(att)
+				if att.hostID != 0 {
+					p.state.SeekLineID = att.hostID
+					p.state.SeekLineOK = false
+				}
+			}
+			if p.streamErr != "" {
+				p.state.Error = p.streamErr
+			} else {
+				p.state.Error = p.safeStreamLog(e.Error())
+			}
+			s := p.state
+			p.mu.Unlock()
+			if p.sink != nil {
+				p.sink.Pause()
+			}
+			p.bcast.SendLog(s, "[sink] "+s.Error)
+			return
+		}
+		if p.seekLineFailureHandledLocked(p.curStream) {
 			p.mu.Unlock()
 			return
 		}
@@ -323,9 +416,15 @@ func (p *Player) committedRemainderLocked(id string) bool {
 }
 
 func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
+	offset := p.seekOffset
+	var pending *seekLineAttempt
+	if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+		pending = att
+		offset = att.target
+	}
 	m := p.mix.active
 	if m == nil {
-		return p.seekOffset + local
+		return offset + local
 	}
 	g := m.gate
 	c, committed := g.Committed()
@@ -344,9 +443,13 @@ func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
 		if elapsed, live := p.mix.sink.AutoMixReadAhead(g.generation); live {
 			local = elapsed
 		}
-		pos = p.seekOffset + local
+		pos = offset + local
 	}
-	return min(max(p.state.Position, pos), samplesDuration(end, g.rate))
+	floor := p.state.Position
+	if pending != nil {
+		floor = pending.target
+	}
+	return min(max(floor, pos), samplesDuration(end, g.rate))
 }
 
 func (p *Player) pollPosition() {
@@ -367,10 +470,36 @@ func (p *Player) pollPosition() {
 			if playing && !loading {
 				pos := p.sink.Position()
 				p.mu.Lock()
-				p.state.Position = p.sourcePositionLocked(pos)
-				s := p.state
-				p.mu.Unlock()
-				p.bcast.Send(s)
+				pending := p.seekLinePending != nil && p.seekLinePending.generation == p.state.Generation
+				switch {
+				case pos > 0:
+					if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+						// First presented sample: the pending target becomes
+						// the confirmed position and its outcome settles.
+						p.seekOffset = att.target
+						p.state.Position = att.target
+						p.state.SeekLineID = att.hostID
+						p.state.SeekLineOK = att.hostID != 0
+						p.seekLinePending = nil
+						p.seekLineFailed = nil
+						p.seekLineSettled = nil
+					}
+					if !pending || p.seekLinePending == nil {
+						p.streamErr = ""
+						p.state.Error = ""
+					}
+					p.state.Position = p.sourcePositionLocked(pos)
+					s := p.state
+					p.mu.Unlock()
+					p.bcast.Send(s)
+				case !pending:
+					p.state.Position = p.sourcePositionLocked(pos)
+					s := p.state
+					p.mu.Unlock()
+					p.bcast.Send(s)
+				default:
+					p.mu.Unlock()
+				}
 			}
 			p.transport.Unlock()
 		}
@@ -476,16 +605,20 @@ func (p *Player) setStreamLocked(uri string, full *trackStream) {
 }
 
 func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
+	p.clearSeekLineLocked()
 	p.idx, p.idxRemoved = prep.idx, prep.removed
 	tCopy := prep.track
 	if prep.duration > 0 && tCopy.Duration == 0 {
 		tCopy.Duration = prep.duration
 	}
 	p.state.Track = &tCopy
+	p.state.Generation++
 	p.state.Loading = false
 	p.state.Playing = true
 	p.state.Position = 0
 	p.state.Error = ""
+	p.state.SeekLineID = 0
+	p.state.SeekLineOK = false
 	p.streamErr = ""
 	p.seekOffset = 0
 	p.ended = false
@@ -727,11 +860,15 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 
 	initial := t
 	p.state.Track = &initial
+	p.state.Generation++
 	p.state.Loading = true
 	p.state.Playing = false
 	p.state.Position = 0
 	p.state.Error = ""
+	p.state.SeekLineID = 0
+	p.state.SeekLineOK = false
 	p.streamErr = ""
+	p.clearSeekLineLocked()
 	p.seekOffset = 0
 	p.ended = false
 	p.idxRemoved = false
@@ -911,8 +1048,61 @@ func (p *Player) Play() error {
 		p.startTrack(t)
 		return nil
 	}
+	retryPos := p.state.Position
+	att := p.seekLineFailed
+	if att == nil {
+		// A jump that presented samples before its stream failed keeps
+		// the settled attempt: resuming must reopen at the confirmed
+		// position, not replay the aborted response's tail.
+		att = p.seekLineSettled
+	} else {
+		retryPos = att.prevPos
+	}
+	if att != nil && att.generation == p.state.Generation {
+		gen, pos := att.generation, retryPos
+		p.mu.Unlock()
+		if err := p.seekLineLocked(gen, pos); err != nil {
+			return err
+		}
+		p.mu.Lock()
+		if p.closed || p.state.Generation != gen {
+			p.mu.Unlock()
+			return nil
+		}
+		p.seekLineFailed = nil
+		p.state.Playing = true
+		p.state.Error = ""
+		p.streamErr = ""
+		staged := p.restageNextLocked()
+		again := !staged && p.prefetchCtx == nil && (p.nextPrep == nil || p.nextPrep.removed)
+		s := p.state
+		p.mu.Unlock()
+		p.sink.Play()
+		p.bcast.Send(s)
+		if again {
+			p.prefetch()
+		}
+		return nil
+	}
 	p.state.Playing = true
-	prefetch := p.mix.active != nil && p.prefetchCtx == nil
+	var prefetch bool
+	switch {
+	case p.mix.active != nil:
+		// A replacement gate (paused line jump) may hold no child while the
+		// completed prefetch still owns its context: re-stage the prepared
+		// successor into it instead of skipping the prefetch forever.
+		if m := p.mix.active; m.whole == nil && m.tail == nil {
+			if !p.restageNextLocked() && p.prefetchCtx == nil {
+				prefetch = true
+			}
+		}
+	case p.nextPrep != nil && !p.nextPrep.removed && p.nextPrep.streamURL != "":
+		if _, staged := p.stagedPreps[p.nextPrep.streamURL]; !staged {
+			p.stagePreparedLocked(p.nextPrep)
+		}
+	case p.prefetchCtx == nil:
+		prefetch = true
+	}
 	s := p.state
 	p.mu.Unlock()
 	p.sink.Play()
@@ -958,6 +1148,7 @@ func (p *Player) Stop() error {
 		p.playCtx()
 	}
 	p.cancelPrefetchLocked()
+	p.clearSeekLineLocked()
 	p.stagedPreps = nil
 	p.setStreamLocked("", nil)
 	p.ended = false
@@ -1170,6 +1361,8 @@ func (p *Player) seek(position time.Duration) error {
 		p.mu.Unlock()
 		return nil
 	}
+	p.clearSeekLineLocked()
+	p.invalidateSeekLineMeasureLocked()
 	streamID := p.curStream
 	streamURL := p.curStreamURL
 	wasPlaying := p.state.Playing
@@ -1710,6 +1903,9 @@ func (p *Player) Close() error {
 		}
 		if p.mix.probeCancel != nil {
 			p.mix.probeCancel()
+		}
+		if p.seekLineCancel != nil {
+			p.seekLineCancel()
 		}
 		oldMix := p.detachMixLocked()
 		close(p.doneCh)

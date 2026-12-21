@@ -50,8 +50,12 @@ func (m *Model) drawStage(f *fb) {
 		m.drawScan(f)
 		m.drawChips(f)
 	case phPlay:
-		m.drawPlay(f)
-		m.drawChips(f)
+		if m.ly.open {
+			m.drawLyrics(f)
+		} else {
+			m.drawPlay(f)
+			m.drawChips(f)
+		}
 	case phOnboard:
 		m.drawOnboard(f)
 	}
@@ -254,14 +258,23 @@ func (m *Model) drawLaunch(f *fb) {
 }
 
 func trunc(s string, n int) string {
-	rs := []rune(s)
 	if n <= 0 {
 		return ""
 	}
-	if len(rs) <= n {
+	if cellsWidth(s) <= n {
 		return s
 	}
-	return string(rs[:n-1]) + "…"
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		cw := runeCells(r)
+		if w+cw > n-1 {
+			break
+		}
+		b.WriteRune(r)
+		w += cw
+	}
+	return b.String() + "…"
 }
 
 type pt struct{ x, y int }
@@ -629,10 +642,12 @@ func (m *Model) drawPlay(f *fb) {
 	if rows == 0 {
 		rows = 1
 		title := trunc(tk.Title, pw)
-		for i, r := range scramble(title, prog(m.titleT(), 0.15, 0.55), m.t, m.cur) {
+		cx := x
+		for _, r := range scramble(title, prog(m.titleT(), 0.15, 0.55), m.t, m.cur) {
 			if r != 0 {
-				f.style(x+i, y, r, m.th.a1.lerp(m.th.text, 0.3).lerp(white, 0.6*lf), true, false)
+				f.style(cx, y, r, m.th.a1.lerp(m.th.text, 0.3).lerp(white, 0.6*lf), true, false)
 			}
+			cx += max(1, runeCells(r))
 		}
 		m.titleBox = image.Rect(x, y*2, x+len(title), y*2+2)
 	}
@@ -659,10 +674,12 @@ func (m *Model) drawPlay(f *fb) {
 	y += 1 + gap
 	if !g.mini || m.h >= 8 {
 		wa := easeOut(prog(m.trackT, 0.6, 0.5))
-		for i, r := range []rune(trunc(tk.Why, pw)) {
-			if c := f.at(x+i, y); c != nil && r != ' ' {
-				f.style(x+i, y, r, c.bg.lerp(m.th.a2.lerp(m.th.text, 0.4), wa), false, true)
+		cx := x
+		for _, r := range trunc(tk.Why, pw) {
+			if c := f.at(cx, y); c != nil && r != ' ' {
+				f.style(cx, y, r, c.bg.lerp(m.th.a2.lerp(m.th.text, 0.4), wa), false, true)
 			}
+			cx += max(1, runeCells(r))
 		}
 		y += 1 + gap*2
 	}
@@ -1013,6 +1030,7 @@ func (m *Model) drawToasts(f *fb) {
 func (m *Model) drawHelp(f *fb) {
 	keys := [][2]string{
 		{"/", tr("сказать агенту", "talk to the agent")},
+		{"t", tr("слова", "lyrics")},
 		{"+", tr("больше такого", "more like this")},
 		{"-", tr("меньше такого", "less like this")},
 		{"n", tr("следующий", "next")},

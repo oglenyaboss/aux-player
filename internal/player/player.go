@@ -40,6 +40,7 @@ func DefaultEQBands() []EQBand {
 
 type State struct {
 	Track       *provider.Track
+	Generation  uint64 // playback occurrence; increments on track start/promotion, not metadata updates
 	Playing     bool
 	AutoMixing  bool
 	Loading     bool // true when MusicKit playbackState is loading/buffering
@@ -49,6 +50,8 @@ type State struct {
 	RepeatMode  int      // RepeatModeOff / RepeatModeOne / RepeatModeAll
 	ShuffleMode bool     // true = shuffle on
 	Error       string   // non-empty when JS reports a playback error
+	SeekLineID  uint64   // host seek sequence of the last settled precise line jump; 0 = none
+	SeekLineOK  bool     // true when SeekLineID presented its first sample, false when it failed
 	Logs        []string // debug-only log entries since the last delivered state (not shown in status bar)
 	SkippedID   string   // catalog/library ID of a track JS silently skipped (unavailable/restricted)
 
@@ -89,6 +92,20 @@ type Player interface {
 	GetState() (*State, error)
 	Subscribe() <-chan State
 	Close() error
+}
+
+// LineSeeker is implemented by players that can land on an exact authored
+// line start for the current playback occurrence without changing the queue.
+type LineSeeker interface {
+	SeekLine(generation uint64, target time.Duration) error
+}
+
+// LineSeekerWithID is the correlated form of LineSeeker: the caller hands
+// its own monotonic seek sequence and the player reports that jump's
+// outcome back on State.SeekLineID/SeekLineOK once it presents (or fails),
+// instead of the caller treating dispatch acceptance as confirmation.
+type LineSeekerWithID interface {
+	SeekLineWithID(generation uint64, target time.Duration, id uint64) error
 }
 
 // NextQueuer is implemented by players that need a dedicated "play next"

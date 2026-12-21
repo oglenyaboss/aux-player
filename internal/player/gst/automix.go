@@ -104,7 +104,13 @@ AuxMix *aux_mix_new(guint64 generation, const gchar *uri) {
     m->watches = g_ptr_array_new_with_free_func(mix_watch_free);
     m->epoch = m->owner = generation;
     if (generation) {
-        mix_dispatch(m, mix_input(MIX_A, generation, generation, uri, 0, 2112, 0));
+        guint64 trim = 2112;
+        const gchar* p = uri ? strstr(uri, "seek_trim=") : NULL;
+        if (p) {
+            guint64 v = g_ascii_strtoull(p + strlen("seek_trim="), NULL, 10);
+            if (v) trim = v;
+        }
+        mix_dispatch(m, mix_input(MIX_A, generation, generation, uri, 0, trim, 0));
         m->starts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, input_unref);
     } else mix_dispatch(m, mix_input(MIX_ORDINARY, 0, 0, uri, 0, 0, 0));
     return m;
@@ -703,8 +709,11 @@ static void mix_segment(AuxMix *m, GstPad *pad, GstPadProbeInfo *info) {
         if (role == MIX_BRIDGE || role == MIX_B) { mix_format_error(m, pad); return; }
         m->timeline_rate = 0;
         seg.base = m->end_ns;
-        if (role != MIX_ORDINARY || aux_uri_is_whole_track(m->current->uri))
-            seg.start += gst_util_uint64_scale(2112, GST_SECOND, rate);
+        guint64 delay_frames = m->current->trim;
+        if (!delay_frames && (role != MIX_ORDINARY || aux_uri_is_whole_track(m->current->uri)))
+            delay_frames = 2112;
+        if (delay_frames)
+            seg.start += gst_util_uint64_scale(delay_frames, GST_SECOND, rate);
         seg.position = MAX(seg.position, seg.start);
     }
     m->base = seg.base;

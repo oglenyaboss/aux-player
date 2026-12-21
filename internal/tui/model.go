@@ -45,6 +45,7 @@ type Model struct {
 	playerState player.State
 	stateCh     <-chan player.State
 	seek        seekState
+	lyrics      lyricsState
 
 	queueIDs     []string                  // current playback queue IDs
 	queueTracks  []provider.Track          // full track objects for the agent's stream top-up
@@ -107,6 +108,7 @@ func New(cfg *config.Config, prov provider.Provider, plyr player.Player, opts Op
 	}
 	m.vibeAI = newVibeAIRun()
 	m.vibeAIP = &vibeAIPanel{m: newStageScreen(m)}
+	m.syncLyricsSeekPrecise()
 	m.logW = opts.DebugLog
 	for _, line := range opts.InitialLogs {
 		m.appendLog(line)
@@ -259,13 +261,33 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wasPlaying := m.playerState.Playing
 		prevTrack := m.playerState.Track
 		prevLoading := m.playerState.Loading
+		prevGen := m.playerState.Generation
 		prevErr := m.errMsg
 		s := player.State(msg)
 		stateErr := s.Error != ""
+		seekSettled := false
 		for _, line := range s.Logs {
 			m.appendLog(line)
 		}
 		s.Logs = nil
+		if key, gen, seq, ok, matched, stale := m.takeSeekLineOutcome(s); matched || stale {
+			if matched {
+				seekSettled = true
+				// The correlated settler of the browsed jump: follow or the
+				// localized retry, never the raw stream error on screen.
+				if st := m.lyricsStage(); st != nil {
+					st.LyricsJumpDone(key, gen, seq, ok)
+				}
+				if s.Error != "" {
+					m.appendLog("[error] " + s.Error)
+				}
+			}
+			// A stale outcome (superseded, or a repeat broadcast of one
+			// already delivered) drops its raw error entirely and must
+			// not reset the seek burst a newer jump owns.
+			s.Error = ""
+			stateErr = false
+		}
 		if s.Error != "" {
 			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				// Track is region-locked or unavailable in this storefront.
@@ -323,15 +345,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vibeAIOnState(s)
 		cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
 		m.playerState = s
-		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading {
+		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading || (s.Generation != 0 && s.Generation != prevGen) {
 			m.seek.reset()
+		}
+		m.syncStageNow()
+		if cmd := m.vibeAIP.m.flush(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := m.lyricsOnState(s); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		if !wasPlaying && m.playerState.Playing {
 			m.appendLog("[player] playing")
 		} else if wasPlaying && !m.playerState.Playing && !m.playerState.Loading {
 			m.appendLog("[player] paused")
 		}
-		if stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
+		if seekSettled || stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
 			m.vibeAIP.m.cache.invalidate()
 		}
 		if m.stateCh != nil {
@@ -345,10 +374,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.appendLog("[updater] " + msg.text())
 		m.vibeAIP.m.notice = &msg
 
+	case lyricsDoneMsg:
+		m.handleLyricsDone(msg)
+
+	case lyricsJumpDoneMsg:
+		m.handleLyricsJumpDone(msg)
+
 	case EngineReadyMsg:
 		m.seek.reset()
 		m.player = msg.Player
 		m.provider = msg.Provider
+		m.syncLyricsSeekPrecise()
+		if cmd := m.lyricsOnEngineReady(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		m.library = nil
 		m.stateCh = msg.Player.Subscribe()
 		m.appendLog("[engine] backend: " + msg.Backend)
@@ -495,6 +534,7 @@ func (m *Model) stageStill() bool {
 func (m *Model) syncStageNow() bool {
 	st, s := m.vibeAIP.m.st, m.playerState
 	if s.Track == nil {
+		st.ClearLyricsOccurrence()
 		return st.SetAutoMixing(false)
 	}
 	key := PlaybackID(*s.Track)
