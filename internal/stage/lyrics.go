@@ -79,7 +79,6 @@ type lyricsView struct {
 
 	pendPos time.Duration
 	pendSeq uint64
-	pendOK  bool
 	hasPend bool
 	jumpErr bool
 }
@@ -114,24 +113,23 @@ func (m *Model) SetLyrics(gen uint64, doc *lyrics.Document) {
 	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
 }
 
+// LyricsJumpDone settles a pending jump: ok is the host's correlated
+// outcome for this exact sequence (the player presented the jump, or it
+// failed), never dispatch acceptance or a nearby playhead sample. Only a
+// confirmed outcome returns to following; a failure keeps the selection
+// and asks for a retry.
 func (m *Model) LyricsJumpDone(key string, gen, seq uint64, ok bool) {
 	if !m.ly.open || !m.ly.hasPend || key != m.ly.key || gen != m.ly.gen || seq != m.ly.pendSeq {
 		return
 	}
+	m.ly.hasPend = false
 	if !ok {
-		m.ly.hasPend = false
-		m.ly.pendOK = false
 		m.ly.jumpErr = true
 		return
 	}
-	m.ly.pendOK = true
-	if m.ly.anchorSet && m.ly.pendLanded(m.ly.anchorPos) {
-		m.ly.hasPend = false
-		m.ly.pendOK = false
-		m.ly.browse = false
-		m.ly.sel = -1
-		m.ly.jumpErr = false
-	}
+	m.ly.browse = false
+	m.ly.sel = -1
+	m.ly.jumpErr = false
 }
 
 func (v *lyricsView) pendLanded(pos float64) bool {
@@ -147,7 +145,6 @@ func (m *Model) ClearLyricsOccurrence() {
 	m.ly.sel = -1
 	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
 	m.ly.hasPend = false
-	m.ly.pendOK = false
 	m.ly.jumpErr = false
 	m.ly.anchorPos = 0
 	m.ly.anchorT = m.t
@@ -270,7 +267,6 @@ func (m *Model) closeLyrics() {
 	m.ly.browse = false
 	m.ly.sel = -1
 	m.ly.hasPend = false
-	m.ly.pendOK = false
 	m.ly.jumpErr = false
 	m.send(LyricsClosed{Key: m.ly.key, Gen: m.ly.gen})
 }
@@ -292,7 +288,6 @@ func (m *Model) lyricsOnTrack(key string) {
 	m.ly.sel = -1
 	m.ly.scroll, m.ly.scrolP, m.ly.lastW = 0, -1, 0
 	m.ly.hasPend = false
-	m.ly.pendOK = false
 	m.ly.jumpErr = false
 	m.ly.anchorPos = 0
 	m.ly.anchorT = m.t
@@ -317,7 +312,6 @@ func (m *Model) lyricsRestart() {
 	m.ly.anchorT = m.t
 	m.ly.anchorSet = true
 	m.ly.hasPend = false
-	m.ly.pendOK = false
 	m.ly.jumpErr = false
 	m.ly.sampleSet = false
 }
@@ -347,16 +341,11 @@ func (m *Model) lyricsNow(key string, pos float64, playing bool) bool {
 	}
 	if m.ly.hasPend {
 		switch {
-		case m.ly.pendOK && m.ly.pendLanded(pos):
-			m.ly.hasPend = false
-			m.ly.pendOK = false
-			m.ly.browse = false
-			m.ly.sel = -1
-			m.ly.jumpErr = false
 		case m.ly.pendLanded(pos):
+			// Near the target is not confirmation: follow returns only on
+			// the correlated outcome in LyricsJumpDone.
 		case math.Abs(pos-prevAt.Seconds()) > 1.5:
 			m.ly.hasPend = false
-			m.ly.pendOK = false
 		}
 	}
 	m.ly.anchorPos = pos
@@ -487,7 +476,6 @@ func (m *Model) lyricsKey(k string) (handled, pass bool) {
 			m.ly.browse = false
 			m.ly.sel = -1
 			m.ly.hasPend = false
-			m.ly.pendOK = false
 			m.ly.jumpErr = false
 		} else {
 			m.closeLyrics()
@@ -605,14 +593,12 @@ func (m *Model) lyricsEnter() {
 		m.ly.browse = false
 		m.ly.sel = -1
 		m.ly.hasPend = false
-		m.ly.pendOK = false
 		m.ly.jumpErr = false
 		return
 	}
 	m.ly.pendSeq++
 	m.send(LyricsJump{Key: m.ly.key, Gen: m.ly.gen, Seq: m.ly.pendSeq, Pos: target})
 	m.ly.pendPos = target
-	m.ly.pendOK = false
 	m.ly.hasPend = true
 	m.ly.jumpErr = false
 }

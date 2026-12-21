@@ -64,8 +64,9 @@ func (m *Model) syncLyricsSeekPrecise() {
 	if m.vibeAIP == nil || m.vibeAIP.m == nil || m.vibeAIP.m.st == nil {
 		return
 	}
-	_, ok := m.player.(player.LineSeeker)
-	m.vibeAIP.m.st.SetLyricsSeekPrecise(ok)
+	_, withID := m.player.(player.LineSeekerWithID)
+	_, line := m.player.(player.LineSeeker)
+	m.vibeAIP.m.st.SetLyricsSeekPrecise(withID || line)
 }
 
 // lyricsTrackMatches reports whether track is the recording the stage named:
@@ -284,12 +285,14 @@ func (m *Model) lyricsJumpCmd(j stage.LyricsJump) tea.Cmd {
 	if !ok || j.Key != m.lyrics.key || j.Gen != m.lyrics.gen {
 		return nil
 	}
-	if _, ok := m.player.(player.LineSeeker); !ok {
+	_, withID := m.player.(player.LineSeekerWithID)
+	_, line := m.player.(player.LineSeeker)
+	if !withID && !line {
 		return func() tea.Msg {
 			return lyricsJumpDoneMsg{key: j.Key, gen: j.Gen, seq: j.Seq, ok: false}
 		}
 	}
 	pos := clampSeek(j.Pos, track.Duration)
-	seq := m.registerLyricsSeek(PlaybackID(track), pos, m.playerState.Generation)
+	seq := m.registerLyricsSeek(PlaybackID(track), pos, m.playerState.Generation, j.Key, j.Gen, j.Seq)
 	return m.seekLinePlayerCmd(j.Key, j.Gen, j.Seq, pos, seq, m.playerState.Generation)
 }

@@ -88,6 +88,37 @@ func (p *lineSeekPlayer) calls() ([]uint64, []time.Duration) {
 	return append([]uint64(nil), p.gens...), append([]time.Duration(nil), p.targets...)
 }
 
+// lineSeekIDPlayer is the correlated fake: SeekLineWithID returns dispatch
+// acceptance only, and the presented/failed outcome arrives later on the
+// player state under the same host sequence, as the browserless player does.
+type lineSeekIDPlayer struct {
+	*mockPlayer
+	mu      sync.Mutex
+	gens    []uint64
+	targets []time.Duration
+	ids     []uint64
+	err     error
+}
+
+func (p *lineSeekIDPlayer) SeekLineWithID(gen uint64, target time.Duration, id uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gens = append(p.gens, gen)
+	p.targets = append(p.targets, target)
+	p.ids = append(p.ids, id)
+	return p.err
+}
+
+func (p *lineSeekIDPlayer) SeekLine(gen uint64, target time.Duration) error {
+	return p.SeekLineWithID(gen, target, 0)
+}
+
+func (p *lineSeekIDPlayer) idCalls() ([]uint64, []time.Duration, []uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]uint64(nil), p.gens...), append([]time.Duration(nil), p.targets...), append([]uint64(nil), p.ids...)
+}
+
 // --- helpers ---
 
 func newLyricsModel(t *testing.T, prov provider.Provider, plyr player.Player) *Model {
@@ -496,6 +527,84 @@ func TestLyricsPendingJumpDroppedAfterTrackSwitch(t *testing.T) {
 	}
 	if strings.Contains(frame, "bridge words") {
 		t.Errorf("stale A browse state survived the switch:\n%s", frame)
+	}
+}
+
+// F2: dispatch acceptance from SeekLineWithID settles nothing — the sleeve
+// stays browsing until the correlated outcome arrives on the player state.
+func TestLyricsSeekLineWithIDWaitsForOutcome(t *testing.T) {
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+
+	pressLyricsKey(t, m, "down") // 14s bridge line
+	pressLyricsKey(t, m, "enter")
+	gens, targets, ids := lp.idCalls()
+	if len(gens) != 1 || gens[0] != 7 || targets[0] != 14*time.Second || ids[0] == 0 {
+		t.Fatalf("SeekLineWithID calls = gens %v targets %v ids %v, want one (7, 14s, host seq)", gens, targets, ids)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "›") || !strings.Contains(frame, "Enter jump") {
+		t.Fatalf("dispatch acceptance ended browsing:\n%s", frame)
+	}
+	// A nearby playhead sample still is not confirmation.
+	near := lyricsPlayState("1", 13500*time.Millisecond, 7)
+	m.Update(playerStateMsg(near))
+	if frame = auxFrame(m, 110, 32); !strings.Contains(frame, "›") {
+		t.Fatalf("near-target sample ended browsing:\n%s", frame)
+	}
+	// The correlated confirmation returns to follow.
+	landed := lyricsPlayState("1", 14200*time.Millisecond, 7)
+	landed.SeekLineID = ids[0]
+	landed.SeekLineOK = true
+	m.Update(playerStateMsg(landed))
+	frame = auxFrame(m, 110, 32)
+	if strings.Contains(frame, "›") || strings.Contains(frame, "Enter jump") {
+		t.Errorf("confirmed outcome did not return to follow:\n%s", frame)
+	}
+	// A repeated poll broadcast of the same outcome settles nothing twice.
+	m.Update(playerStateMsg(landed))
+	if frame = auxFrame(m, 110, 32); strings.Contains(frame, "Enter jump") {
+		t.Errorf("repeated outcome reopened the jump:\n%s", frame)
+	}
+}
+
+// F2: an async presentation failure arrives as the correlated outcome — the
+// sleeve keeps the cursor, shows the localized retry and never the raw
+// host error; Enter retries the same line.
+func TestLyricsSeekLineAsyncFailureLocalizedRetry(t *testing.T) {
+	stage.SetLang("ru")
+	t.Cleanup(func() { stage.SetLang(stage.DefaultLang()) })
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+	stage.SetLang("ru")
+
+	pressLyricsKey(t, m, "down")
+	pressLyricsKey(t, m, "enter")
+	_, _, ids := lp.idCalls()
+	if len(ids) != 1 || ids[0] == 0 {
+		t.Fatalf("ids=%v, want one dispatched jump", ids)
+	}
+	failed := lyricsPlayState("1", 13500*time.Millisecond, 7)
+	failed.SeekLineID = ids[0]
+	failed.SeekLineOK = false
+	failed.Error = "stream A: segment 3/4: fetch error"
+	m.Update(playerStateMsg(failed))
+
+	if m.errMsg != "" {
+		t.Fatalf("async failure surfaced the raw host error %q, want the localized stage failure", m.errMsg)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "переход не удался") || !strings.Contains(frame, "повторить") {
+		t.Errorf("frame lacks the RU localized retry:\n%s", frame)
+	}
+	if !strings.Contains(frame, "›") {
+		t.Errorf("async failure dropped the browse cursor:\n%s", frame)
+	}
+
+	pressLyricsKey(t, m, "enter") // retry the same browsed line
+	gens, targets, ids2 := lp.idCalls()
+	if len(gens) != 2 || targets[1] != 14*time.Second || ids2[1] == ids[0] {
+		t.Fatalf("retry calls = gens %v targets %v ids %v, want a second jump to 14s under a new host seq", gens, targets, ids2)
 	}
 }
 

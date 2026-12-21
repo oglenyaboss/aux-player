@@ -47,6 +47,32 @@ type trackStream struct {
 	seg0Once sync.Once
 	seg0Lock chan struct{}
 	seg0AAC  []byte
+
+	segAUMu sync.Mutex
+	segAU   []int64 // measured AU count per segment, 0 = unmeasured
+}
+
+func (st *trackStream) segmentAUCount(i int) (int64, bool) {
+	st.segAUMu.Lock()
+	defer st.segAUMu.Unlock()
+	if i < 0 || i >= len(st.segAU) {
+		return 0, false
+	}
+	return st.segAU[i], st.segAU[i] > 0
+}
+
+func (st *trackStream) storeSegmentAU(i int, n int64) {
+	if n <= 0 {
+		return
+	}
+	st.segAUMu.Lock()
+	defer st.segAUMu.Unlock()
+	if st.segAU == nil {
+		st.segAU = make([]int64, len(st.segments))
+	}
+	if i >= 0 && i < len(st.segAU) {
+		st.segAU[i] = n
+	}
 }
 
 func (st *trackStream) setAudioConfig(init []byte, complete bool) {
@@ -447,6 +473,48 @@ func seekLineManifestFor(segments []segmentRef, duration time.Duration, rate int
 	return manifest, nil
 }
 
+// measuredSeekLineManifest resolves AU boundaries for a line jump: segments
+// whose EXTINF pins the AU count (within 0.06 AU of an integer) keep the
+// rounded estimate, ambiguous ones are measured from the actual ADTS
+// frames (cached on the trackStream once served or fetched here). It
+// returns the segment holding startAU and that segment's measured start.
+func (s *StreamServer) measuredSeekLineSegment(st *trackStream, startAU int64, rate int, est automixManifest) (int, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 15 * time.Second}
+	bound := int64(0)
+	for i := range st.segments {
+		count, ok := st.segmentAUCount(i)
+		if !ok {
+			est := est.bounds[i+1] - est.bounds[i]
+			exact := st.segments[i].duration * float64(rate) / automixFramesPerAU
+			switch {
+			case math.Abs(exact-float64(est)) <= 0.06:
+				count = est
+				st.storeSegmentAU(i, count)
+			case s == nil:
+				count = est
+			default:
+				data, _, err := s.readSegment(ctx, client, st, i, 0)
+				if err != nil {
+					return 0, 0, err
+				}
+				frames, err := scanAutomixADTS(data, rate, 0)
+				if err != nil {
+					return 0, 0, err
+				}
+				count = int64(len(frames))
+				st.storeSegmentAU(i, count)
+			}
+		}
+		if startAU < bound+count {
+			return i, bound, nil
+		}
+		bound += count
+	}
+	return 0, 0, errors.New("automix: AU outside manifest")
+}
+
 // SeekTarget resolves a target playback timestamp into the starting HLS segment
 // index and that segment's exact starting time offset within the track.
 func (s *StreamServer) SeekTarget(streamID string, target time.Duration) (int, time.Duration, bool) {
@@ -677,6 +745,14 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if grant.media == nil {
+			if rate, rerr := st.nativeAutomixRate(); rerr == nil {
+				if frames, ferr := scanAutomixADTS(aacData, rate, 0); ferr == nil {
+					st.storeSegmentAU(i, int64(len(frames)))
+				}
+			}
+		}
+
 		if gate != nil {
 			if frames := gate.segmentFrames(i, aacData); frames != nil {
 				skip := 0
@@ -698,7 +774,17 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 				fail(i, "prepared AU skip", errors.New("AU skip without a manifest"))
 				return
 			}
-			frames, err := skipManifest.segmentFrames(i, aacData, skipRate)
+			var frames []adtsFrame
+			var err error
+			if grant.media != nil {
+				frames, err = skipManifest.segmentFrames(i, aacData, skipRate)
+			} else {
+				// The skip was computed against measured boundaries; the
+				// segment's own EXTINF estimate may be off by an AU, so
+				// locate the frames as served instead of demanding the
+				// estimate.
+				frames, err = scanAutomixADTS(aacData, skipRate, 0)
+			}
 			if err != nil || skipAU >= len(frames) {
 				fail(i, "prepared AU skip", fmt.Errorf("AU %d outside segment", skipAU))
 				return

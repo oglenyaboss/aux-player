@@ -218,6 +218,9 @@ func (p *Player) startPlayback(engine mixEngine) {
 			dur = p.state.Track.Duration
 		}
 		offset := p.seekOffset
+		if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+			offset = att.target
+		}
 		pos := offset
 		if p.mix.active != nil {
 			pos = p.state.Position
@@ -241,6 +244,10 @@ func (p *Player) startPlayback(engine mixEngine) {
 			p.disarmFailedMixLocked("stream_error")
 			p.streamErr = p.safeStreamLog(err.Error())
 			p.restoreSeekLineLocked(att)
+			if att.hostID != 0 {
+				p.state.SeekLineID = att.hostID
+				p.state.SeekLineOK = false
+			}
 			p.state.Error = p.streamErr
 			s := p.state
 			p.mu.Unlock()
@@ -281,6 +288,10 @@ func (p *Player) startPlayback(engine mixEngine) {
 		if att := p.pendingSeekLineLocked(""); att != nil {
 			p.disarmFailedMixLocked("sink_error")
 			p.restoreSeekLineLocked(att)
+			if att.hostID != 0 {
+				p.state.SeekLineID = att.hostID
+				p.state.SeekLineOK = false
+			}
 			if p.streamErr != "" {
 				p.state.Error = p.streamErr
 			} else {
@@ -361,9 +372,15 @@ func (p *Player) committedRemainderLocked(id string) bool {
 }
 
 func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
+	offset := p.seekOffset
+	var pending *seekLineAttempt
+	if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+		pending = att
+		offset = att.target
+	}
 	m := p.mix.active
 	if m == nil {
-		return p.seekOffset + local
+		return offset + local
 	}
 	g := m.gate
 	c, committed := g.Committed()
@@ -382,9 +399,13 @@ func (p *Player) sourcePositionLocked(local time.Duration) time.Duration {
 		if elapsed, live := p.mix.sink.AutoMixReadAhead(g.generation); live {
 			local = elapsed
 		}
-		pos = p.seekOffset + local
+		pos = offset + local
 	}
-	return min(max(p.state.Position, pos), samplesDuration(end, g.rate))
+	floor := p.state.Position
+	if pending != nil {
+		floor = pending.target
+	}
+	return min(max(floor, pos), samplesDuration(end, g.rate))
 }
 
 func (p *Player) pollPosition() {
@@ -405,14 +426,35 @@ func (p *Player) pollPosition() {
 			if playing && !loading {
 				pos := p.sink.Position()
 				p.mu.Lock()
-				if pos > 0 && p.seekLinePending != nil && p.seekLinePending.generation == p.state.Generation {
-					p.seekLinePending = nil
-					p.seekLineFailed = nil
+				pending := p.seekLinePending != nil && p.seekLinePending.generation == p.state.Generation
+				switch {
+				case pos > 0:
+					if att := p.seekLinePending; att != nil && att.generation == p.state.Generation {
+						// First presented sample: the pending target becomes
+						// the confirmed position and its outcome settles.
+						p.seekOffset = att.target
+						p.state.Position = att.target
+						p.state.SeekLineID = att.hostID
+						p.state.SeekLineOK = att.hostID != 0
+						p.seekLinePending = nil
+						p.seekLineFailed = nil
+					}
+					if !pending || p.seekLinePending == nil {
+						p.streamErr = ""
+						p.state.Error = ""
+					}
+					p.state.Position = p.sourcePositionLocked(pos)
+					s := p.state
+					p.mu.Unlock()
+					p.bcast.Send(s)
+				case !pending:
+					p.state.Position = p.sourcePositionLocked(pos)
+					s := p.state
+					p.mu.Unlock()
+					p.bcast.Send(s)
+				default:
+					p.mu.Unlock()
 				}
-				p.state.Position = p.sourcePositionLocked(pos)
-				s := p.state
-				p.mu.Unlock()
-				p.bcast.Send(s)
 			}
 			p.transport.Unlock()
 		}
@@ -530,6 +572,8 @@ func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
 	p.state.Playing = true
 	p.state.Position = 0
 	p.state.Error = ""
+	p.state.SeekLineID = 0
+	p.state.SeekLineOK = false
 	p.streamErr = ""
 	p.seekOffset = 0
 	p.ended = false
@@ -776,6 +820,8 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 	p.state.Playing = false
 	p.state.Position = 0
 	p.state.Error = ""
+	p.state.SeekLineID = 0
+	p.state.SeekLineOK = false
 	p.streamErr = ""
 	p.clearSeekLineLocked()
 	p.seekOffset = 0
@@ -970,7 +1016,10 @@ func (p *Player) Play() error {
 		}
 		p.seekLineFailed = nil
 		p.state.Playing = true
-		again := p.nextPrep == nil && p.prefetchCtx == nil
+		p.state.Error = ""
+		p.streamErr = ""
+		staged := p.restageNextLocked()
+		again := !staged && p.prefetchCtx == nil && (p.nextPrep == nil || p.nextPrep.removed)
 		s := p.state
 		p.mu.Unlock()
 		p.sink.Play()
@@ -981,15 +1030,23 @@ func (p *Player) Play() error {
 		return nil
 	}
 	p.state.Playing = true
-	prefetch := p.mix.active != nil && p.prefetchCtx == nil
-	if p.mix.active == nil {
-		if p.nextPrep != nil && !p.nextPrep.removed && p.nextPrep.streamURL != "" {
-			if _, staged := p.stagedPreps[p.nextPrep.streamURL]; !staged {
-				p.stagePreparedLocked(p.nextPrep)
+	var prefetch bool
+	switch {
+	case p.mix.active != nil:
+		// A replacement gate (paused line jump) may hold no child while the
+		// completed prefetch still owns its context: re-stage the prepared
+		// successor into it instead of skipping the prefetch forever.
+		if m := p.mix.active; m.whole == nil && m.tail == nil {
+			if !p.restageNextLocked() && p.prefetchCtx == nil {
+				prefetch = true
 			}
-		} else if p.prefetchCtx == nil {
-			prefetch = true
 		}
+	case p.nextPrep != nil && !p.nextPrep.removed && p.nextPrep.streamURL != "":
+		if _, staged := p.stagedPreps[p.nextPrep.streamURL]; !staged {
+			p.stagePreparedLocked(p.nextPrep)
+		}
+	case p.prefetchCtx == nil:
+		prefetch = true
 	}
 	s := p.state
 	p.mu.Unlock()

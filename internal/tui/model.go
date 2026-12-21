@@ -265,10 +265,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prevErr := m.errMsg
 		s := player.State(msg)
 		stateErr := s.Error != ""
+		seekSettled := false
 		for _, line := range s.Logs {
 			m.appendLog(line)
 		}
 		s.Logs = nil
+		if key, gen, seq, ok, matched := m.takeSeekLineOutcome(s); matched {
+			seekSettled = true
+			// The correlated settler of the browsed jump: follow or the
+			// localized retry, never the raw stream error on screen.
+			if st := m.lyricsStage(); st != nil {
+				st.LyricsJumpDone(key, gen, seq, ok)
+			}
+			if s.Error != "" {
+				m.appendLog("[error] " + s.Error)
+			}
+			s.Error = ""
+			stateErr = false
+		}
 		if s.Error != "" {
 			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				// Track is region-locked or unavailable in this storefront.
@@ -341,7 +355,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if wasPlaying && !m.playerState.Playing && !m.playerState.Loading {
 			m.appendLog("[player] paused")
 		}
-		if stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
+		if seekSettled || stateErr || !samePlaybackTrack(prevTrack, s.Track) || prevLoading != s.Loading || wasPlaying != s.Playing || prevErr != m.errMsg {
 			m.vibeAIP.m.cache.invalidate()
 		}
 		if m.stateCh != nil {

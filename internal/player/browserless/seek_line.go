@@ -17,9 +17,11 @@ var (
 // seekLineAttempt records the last confirmed position and retry source of a
 // precise line jump until the sink presents its first sample. A stream or
 // sink failure inside that window restores the record instead of publishing
-// the requested target.
+// the requested target. hostID is the caller's monotonic seek sequence:
+// the settled outcome is published on State.SeekLineID/SeekLineOK under it.
 type seekLineAttempt struct {
 	id             uint64
+	hostID         uint64
 	generation     uint64
 	streamID       string
 	prevURL        string

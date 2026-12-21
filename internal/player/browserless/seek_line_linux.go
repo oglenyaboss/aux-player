@@ -27,7 +27,7 @@ type seekLinePlan struct {
 	drop         int64
 }
 
-func seekLinePlanFor(st *trackStream, target time.Duration, trackDur time.Duration) (seekLinePlan, error) {
+func seekLinePlanForServer(server *StreamServer, st *trackStream, target time.Duration, trackDur time.Duration) (seekLinePlan, error) {
 	if target < 0 {
 		target = 0
 	}
@@ -52,7 +52,16 @@ func seekLinePlanFor(st *trackStream, target time.Duration, trackDur time.Durati
 	physical := targetSample + automixEncoderTrim
 	targetAU := physical / automixFramesPerAU
 	startAU := max(int64(0), targetAU-automixDefaultPrerollAUs)
-	segment, err := automixSegmentForAU(manifest, startAU)
+	segment, segBound, err := func() (int, int64, error) {
+		if server != nil {
+			return server.measuredSeekLineSegment(st, startAU, rate, manifest)
+		}
+		seg, serr := automixSegmentForAU(manifest, startAU)
+		if serr != nil {
+			return 0, 0, serr
+		}
+		return seg, manifest.bounds[seg], nil
+	}()
 	if err != nil {
 		return seekLinePlan{}, err
 	}
@@ -62,7 +71,7 @@ func seekLinePlanFor(st *trackStream, target time.Duration, trackDur time.Durati
 		targetSample: targetSample,
 		startAU:      startAU,
 		segment:      segment,
-		skipAU:       int(startAU - manifest.bounds[segment]), //nolint:gosec // bounded by one segment
+		skipAU:       int(startAU - segBound), //nolint:gosec // bounded by one segment
 		drop:         physical - startAU*automixFramesPerAU,
 	}, nil
 }
@@ -72,22 +81,38 @@ func seekLinePlanFor(st *trackStream, target time.Duration, trackDur time.Durati
 // (honoring encoder priming exactly once via the drop), and rebases the
 // reported position to the target as the first presented sample.
 func (p *Player) SeekLine(generation uint64, target time.Duration) error {
-	p.transport.Lock()
-	defer p.transport.Unlock()
-	return p.seekLineLocked(generation, target)
+	return p.SeekLineWithID(generation, target, 0)
 }
 
-// seekLineLocked is SeekLine with the transport lock already held. The
-// target position is published on dispatch under a pending attempt: an
-// asynchronous open failure before the first presented sample restores the
-// confirmed position and source instead of claiming the jump.
+// SeekLineWithID is SeekLine carrying the host's seek sequence: the settled
+// outcome is published on State.SeekLineID/SeekLineOK under that id, so the
+// host correlates follow/retry with this jump's presentation, not dispatch.
+func (p *Player) SeekLineWithID(generation uint64, target time.Duration, id uint64) error {
+	p.transport.Lock()
+	defer p.transport.Unlock()
+	return p.seekLineLockedWithID(generation, target, id)
+}
+
 func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
+	return p.seekLineLockedWithID(generation, target, 0)
+}
+
+// seekLineLockedWithID is SeekLineWithID with the transport lock already
+// held. The confirmed position and source stay published while the jump is
+// pending: only the first presented sample promotes the target (in the
+// position poll), and an asynchronous open failure before it restores the
+// confirmed record instead of claiming the jump.
+func (p *Player) seekLineLockedWithID(generation uint64, target time.Duration, hostID uint64) error {
 	sink, hasSink := p.seekLineSink()
-	restore := func(prevSeek time.Duration, prevPos time.Duration, prevURL string, prevPin *trackStream, prevAutoMixing bool) player.State {
+	restore := func(prevSeek time.Duration, prevPos time.Duration, prevURL string, prevPin *trackStream, prevAutoMixing bool, outcomeID uint64) player.State {
 		p.mu.Lock()
 		p.seekOffset = prevSeek
 		p.state.Position = prevPos
 		p.state.AutoMixing = prevAutoMixing
+		if outcomeID != 0 {
+			p.state.SeekLineID = outcomeID
+			p.state.SeekLineOK = false
+		}
 		p.setStreamLocked(prevURL, prevPin)
 		p.clearSeekLineLocked()
 		s := p.state
@@ -134,7 +159,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 	if prevPin == nil {
 		prevPin = st
 	}
-	plan, err := seekLinePlanFor(st, target, track.Duration)
+	plan, err := seekLinePlanForServer(p.streamer, st, target, track.Duration)
 	if err != nil {
 		p.mu.Unlock()
 		return fmt.Errorf("%w: %v", ErrSeekLineUnsupported, err)
@@ -144,13 +169,26 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 	beginAttempt := func() *seekLineAttempt {
 		p.seekLineSeq++
 		att := &seekLineAttempt{
-			id: p.seekLineSeq, generation: generation, streamID: streamID,
+			id: p.seekLineSeq, hostID: hostID, generation: generation, streamID: streamID,
 			prevURL: streamURL, prevPin: prevPin, prevSeek: prevSeek,
 			prevPos: prevPos, prevAutoMixing: prevAutoMixing, target: targetDur,
 		}
 		p.seekLinePending = att
 		p.seekLineFailed = nil
+		p.state.SeekLineID = 0
+		p.state.SeekLineOK = false
+		p.state.Error = ""
+		p.streamErr = ""
 		return att
+	}
+	restageSuccessor := func() {
+		p.mu.Lock()
+		staged := p.restageNextLocked()
+		needPrefetch := !staged && p.prefetchCtx == nil && (p.nextPrep == nil || p.nextPrep.removed)
+		p.mu.Unlock()
+		if needPrefetch {
+			p.prefetch()
+		}
 	}
 	muHeld := true
 
@@ -186,9 +224,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 			p.prepareCarryLocked(p.mix.active, input)
 			p.setStreamLocked(baseURL, input.gate.track)
 			p.stagedPreps = nil
-			p.seekOffset = targetDur
 			p.ended = false
-			p.state.Position = targetDur
 			p.state.AutoMixing = false
 			att := beginAttempt()
 			s := p.state
@@ -218,7 +254,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 				}
 				p.bcast.Send(s)
 				if wasPlaying {
-					p.prefetch()
+					restageSuccessor()
 				}
 				return nil
 			}
@@ -231,7 +267,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 			if old != nil {
 				old.release()
 			}
-			_ = restore(prevSeek, prevPos, streamURL, prevPin, prevAutoMixing)
+			_ = restore(prevSeek, prevPos, streamURL, prevPin, prevAutoMixing, 0)
 		}
 	}
 
@@ -241,9 +277,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 	p.mu.Lock()
 	old := p.detachMixLocked()
 	p.stagedPreps = nil
-	p.seekOffset = targetDur
 	p.ended = false
-	p.state.Position = targetDur
 	p.state.AutoMixing = false
 	p.setStreamLocked(baseURL, st)
 	att := beginAttempt()
@@ -256,7 +290,7 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 		old.release()
 	}
 	if !dispatched {
-		restored := restore(prevSeek, prevPos, streamURL, prevPin, prevAutoMixing)
+		restored := restore(prevSeek, prevPos, streamURL, prevPin, prevAutoMixing, att.hostID)
 		p.bcast.Send(restored)
 		return ErrSeekLineRejected
 	}
@@ -268,29 +302,13 @@ func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
 		return ErrSeekLineRejected
 	}
 	p.bcast.Send(s)
-	p.schedulePrefetchAfter(350 * time.Millisecond)
+	if wasPlaying {
+		// The open cleared the sink's next URI; re-stage an already prepared
+		// successor now rather than after a timer that can lose the
+		// read-ahead race at the end of this track.
+		restageSuccessor()
+	}
 	return nil
-}
-
-func (p *Player) schedulePrefetchAfter(d time.Duration) {
-	p.jobs.Go(func() {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		select {
-		case <-p.doneCh:
-			return
-		case <-timer.C:
-		}
-		p.transport.Lock()
-		defer p.transport.Unlock()
-		p.mu.RLock()
-		playing := !p.closed && p.state.Playing
-		p.mu.RUnlock()
-		if !playing {
-			return
-		}
-		p.prefetch()
-	})
 }
 
 func (p *Player) seekLineSink() (seekLineSink, bool) {

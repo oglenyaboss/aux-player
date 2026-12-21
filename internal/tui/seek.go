@@ -19,6 +19,16 @@ type seekState struct {
 	until   time.Time
 	seq     uint64
 	gen     uint64 // playback generation of a pending SeekLine; 0 for arrow seeks
+
+	// The stage jump this burst belongs to (lyID is its host seq): the
+	// player's correlated SeekLineID outcome is delivered back against
+	// these. outcomeID is the last delivered outcome, kept across resets
+	// so a repeated poll broadcast never settles the same jump twice.
+	lyID      uint64
+	lyKey     string
+	lyGen     uint64
+	lySeq     uint64
+	outcomeID uint64
 }
 
 func clampSeek(pos, dur time.Duration) time.Duration {
@@ -36,6 +46,10 @@ func (s *seekState) clearLocked() {
 	s.target = 0
 	s.until = time.Time{}
 	s.gen = 0
+	s.lyID = 0
+	s.lyKey = ""
+	s.lyGen = 0
+	s.lySeq = 0
 }
 
 func (s *seekState) reset() {
@@ -69,14 +83,19 @@ func (m *Model) nextSeekTarget(right bool) (time.Duration, uint64, bool) {
 	s.target = pos
 	s.until = now.Add(seekBurstWindow)
 	s.gen = 0
+	s.lyID = 0
+	s.lyKey = ""
+	s.lyGen = 0
+	s.lySeq = 0
 	s.seq++
 	return pos, s.seq, true
 }
 
 // registerLyricsSeek enters an absolute line target into the same burst the
 // arrow seeks accumulate on, so a following arrow continues from the line
-// and a newer target of either kind supersedes this one.
-func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64) uint64 {
+// and a newer target of either kind supersedes this one. It also records
+// the stage jump (key/gen/seq) the correlated player outcome answers.
+func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64, lyKey string, lyGen, lySeq uint64) uint64 {
 	s := &m.seek
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -85,13 +104,51 @@ func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64
 	s.until = time.Now().Add(seekBurstWindow)
 	s.gen = gen
 	s.seq++
+	s.lyID = s.seq
+	s.lyKey = lyKey
+	s.lyGen = lyGen
+	s.lySeq = lySeq
 	return s.seq
+}
+
+// takeSeekLineOutcome consumes the correlated outcome of the registered
+// stage jump from a player state, once per host sequence. A matched
+// failure clears the burst so a retry rebases on the real position; a
+// superseded outcome (a newer seek owns the burst) is dropped silently.
+func (m *Model) takeSeekLineOutcome(s player.State) (key string, gen, seq uint64, ok bool, matched bool) {
+	if s.SeekLineID == 0 {
+		return "", 0, 0, false, false
+	}
+	ss := &m.seek
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if s.SeekLineID == ss.outcomeID {
+		return "", 0, 0, false, false
+	}
+	ss.outcomeID = s.SeekLineID
+	if ss.lyID == 0 || ss.lyID != s.SeekLineID {
+		return "", 0, 0, false, false
+	}
+	key, gen, seq, ok = ss.lyKey, ss.lyGen, ss.lySeq, s.SeekLineOK
+	if !ok {
+		ss.clearLocked()
+		ss.seq++
+	} else {
+		ss.lyID = 0
+		ss.lyKey = ""
+		ss.lyGen = 0
+		ss.lySeq = 0
+	}
+	return key, gen, seq, ok, true
 }
 
 // seekLinePlayerCmd lands playback on pos for playback generation gen
 // through the player's precise line seek, under the same execution lock and
 // latest-sequence check as the arrow seeks: a superseded command never
 // dispatches, and a failure clears the burst so a retry rebases on reality.
+// A player with the correlated form reports the outcome on its state once
+// the jump presents (or fails), so a nil dispatch alone settles nothing
+// here; players without it keep the dispatch verdict.
 func (m *Model) seekLinePlayerCmd(key string, sgen, sseq uint64, pos time.Duration, seq, gen uint64) tea.Cmd {
 	s := &m.seek
 	p := m.player
@@ -102,8 +159,9 @@ func (m *Model) seekLinePlayerCmd(key string, sgen, sseq uint64, pos time.Durati
 		if p == nil {
 			return done(false)
 		}
-		ls, ok := p.(player.LineSeeker)
-		if !ok {
+		withID, hasWithID := p.(player.LineSeekerWithID)
+		ls, hasLine := p.(player.LineSeeker)
+		if !hasWithID && !hasLine {
 			return done(false)
 		}
 		s.execMu.Lock()
@@ -114,7 +172,7 @@ func (m *Model) seekLinePlayerCmd(key string, sgen, sseq uint64, pos time.Durati
 		if !latest {
 			return nil
 		}
-		if err := ls.SeekLine(gen, pos); err != nil {
+		fail := func(err error) tea.Msg {
 			s.mu.Lock()
 			if s.seq == seq {
 				s.clearLocked()
@@ -122,6 +180,15 @@ func (m *Model) seekLinePlayerCmd(key string, sgen, sseq uint64, pos time.Durati
 			}
 			s.mu.Unlock()
 			return done(false)
+		}
+		if hasWithID {
+			if err := withID.SeekLineWithID(gen, pos, seq); err != nil {
+				return fail(err)
+			}
+			return nil
+		}
+		if err := ls.SeekLine(gen, pos); err != nil {
+			return fail(err)
 		}
 		return done(true)
 	}

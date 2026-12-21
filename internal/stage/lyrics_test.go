@@ -2,6 +2,7 @@ package stage
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -655,6 +656,99 @@ func TestLyricsJumpRefusedKeepsBrowse(t *testing.T) {
 	if m.ly.browse {
 		t.Error("confirmed retry did not return to follow")
 	}
+}
+
+// F2: a playhead already near the target is not confirmation — browsing
+// survives proximity samples and ends only on the correlated outcome.
+func TestLyricsJumpNearTargetWaitsForOutcome(t *testing.T) {
+	lyLang(t, "en")
+	tr := lyTracks()
+	m, r, gen := lyOpen(t, tr, 13.5, true)
+	m.SetLyricsSeekPrecise(true)
+	m.SetLyrics(gen, lyDoc(t, lyCuesTTML, 200*time.Second))
+	m.Key("down", "")
+	if got, _ := m.lyricsTarget(m.ly.sel); got != 14*time.Second {
+		t.Fatalf("selected=%v, want 14s", got)
+	}
+	m.Key("enter", "")
+	jumps := recorded[LyricsJump](r)
+	if len(jumps) != 1 {
+		t.Fatalf("jumps=%+v, want one", jumps)
+	}
+	seq := jumps[0].Seq
+	for _, pos := range []float64{13.5, 13.9, 14.0, 14.2} {
+		m.Now(tr[0].Key(), pos, true)
+		if !m.ly.browse {
+			t.Fatalf("proximity sample at %v ended browsing without an outcome", pos)
+		}
+	}
+	if frame := lyFrame(m); !strings.Contains(frame, "›") {
+		t.Errorf("cursor lost before confirmation:\n%s", frame)
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, seq+9, true)
+	if !m.ly.browse {
+		t.Fatal("a stale outcome ended browsing")
+	}
+	m.LyricsJumpDone(tr[0].Key(), gen, seq, true)
+	if m.ly.browse {
+		t.Error("the correlated confirmation did not return to follow")
+	}
+}
+
+// F8: a scene reset (r) keeps the precise-seek capability, so line jumps
+// stay offered on the next track of the same engine session.
+func TestLyricsResetKeepsPreciseSeek(t *testing.T) {
+	lyLang(t, "en")
+	tr := lyTracks()
+	m, r, gen := lyOpen(t, tr, 10.5, true)
+	m.SetLyricsSeekPrecise(true)
+	m.SetLyrics(gen, lyDoc(t, lyChorusTTML, 200*time.Second))
+
+	m.Key("r", "r")
+	if !m.ly.precise {
+		t.Fatal("precise seek lost across the scene reset")
+	}
+	m.JumpPlay(tr, 0, 10.5)
+	m.Now(tr[0].Key(), 10.5, true)
+	m.Key("t", "t")
+	reqs := recorded[LyricsRequest](r)
+	m.SetLyrics(reqs[len(reqs)-1].Gen, lyDoc(t, lyChorusTTML, 200*time.Second))
+	m.Key("down", "")
+	m.Key("down", "")
+	m.Key("enter", "")
+	jumps := recorded[LyricsJump](r)
+	if len(jumps) != 1 || jumps[0].Pos != 102*time.Second {
+		t.Fatalf("jumps after reset=%+v, want one to 102s", jumps)
+	}
+}
+
+// Synthetic EN/RU Sleeve screenshots for visual review: rendered frames of
+// the same cues in both languages, written to /tmp only.
+func TestLyricsSleeveScreenshots(t *testing.T) {
+	shot := func(lang, path, ttml string) {
+		t.Helper()
+		lyLang(t, lang)
+		tr := lyTracks()
+		m, _, gen := lyOpen(t, tr, 14.0, true)
+		m.SetCover(tr[0].Key(), plainCover())
+		m.SetLyricsSeekPrecise(true)
+		m.SetLyrics(gen, lyDoc(t, ttml, 200*time.Second))
+		m.Step(1.0 / 60)
+		_ = m.View()
+		if err := m.PNG(path); err != nil {
+			t.Fatalf("PNG(%s): %v", path, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("screenshot %s: %v size=%v", path, err, info)
+		}
+	}
+	shot("en", "/tmp/aux-lyrics61-sleeve-en.png", lyCuesTTML)
+	shot("ru", "/tmp/aux-lyrics61-sleeve-ru.png", `<tt><body><div>`+
+		`<p begin="10s" end="14s">первая строка луны</p>`+
+		`<p begin="14s" end="16s">вторая строка хора</p>`+
+		`<p begin="18.5s" end="20s">третья строка эха</p>`+
+		`</div></body></tt>`)
 }
 
 // F11: wide runes wrap and paint by display cells, so no rendered row is

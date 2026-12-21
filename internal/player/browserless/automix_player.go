@@ -508,6 +508,22 @@ func (p *Player) registerCarriedLocked(active *mixPlayback, input *mixInput) {
 	})
 }
 
+// restageNextLocked re-stages the prepared successor the current transport
+// lost (a line jump's open, a replacement gate's detach) without redoing
+// the completed prefetch. It reports whether a successor is staged: an
+// active gate that already carries a child counts as staged.
+func (p *Player) restageNextLocked() bool {
+	if m := p.mix.active; m != nil && (m.whole != nil || m.tail != nil) {
+		return true
+	}
+	prep := p.nextPrep
+	if prep == nil || prep.removed || prep.streamURL == "" || p.prepStaleLocked(prep) {
+		return false
+	}
+	p.stagePreparedLocked(prep)
+	return true
+}
+
 func (p *Player) stagePreparedLocked(prep *preparedNext) {
 	if p.sink == nil || !p.nextSlotFreeLocked() {
 		return
