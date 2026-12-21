@@ -269,6 +269,83 @@ func TestParseTTMLTimedBlankEndsPreviousLine(t *testing.T) {
 	}
 }
 
+func TestParseTTMLActiveFragmentBeginOnlySemantics(t *testing.T) {
+	beginOnly := func(start time.Duration) lyrics.Fragment {
+		return lyrics.Fragment{Text: "w", Start: start, HasStart: true}
+	}
+	bounded := func(start, end time.Duration) lyrics.Fragment {
+		return lyrics.Fragment{Text: "w", Start: start, End: end, HasStart: true, HasEnd: true}
+	}
+	cases := []struct {
+		name string
+		p    lyrics.Paragraph
+		at   time.Duration
+		dur  time.Duration
+		want int
+	}{
+		{"unsorted inside later start", lyrics.Paragraph{Fragments: []lyrics.Fragment{beginOnly(20 * time.Second), beginOnly(10 * time.Second), beginOnly(30 * time.Second)}}, 25 * time.Second, 60 * time.Second, 0},
+		{"unsorted inside middle start", lyrics.Paragraph{Fragments: []lyrics.Fragment{beginOnly(20 * time.Second), beginOnly(10 * time.Second), beginOnly(30 * time.Second)}}, 15 * time.Second, 60 * time.Second, 1},
+		{"duplicate starts keep first fragment", lyrics.Paragraph{Fragments: []lyrics.Fragment{beginOnly(10 * time.Second), beginOnly(10 * time.Second), beginOnly(20 * time.Second)}}, 15 * time.Second, 60 * time.Second, 0},
+		{"explicit end leaves a gap", lyrics.Paragraph{Fragments: []lyrics.Fragment{bounded(10*time.Second, 12*time.Second), beginOnly(20 * time.Second)}}, 15 * time.Second, 60 * time.Second, -1},
+		{"paragraph end bounds the last begin-only fragment", lyrics.Paragraph{Start: 10 * time.Second, End: 25 * time.Second, HasStart: true, HasEnd: true, Fragments: []lyrics.Fragment{beginOnly(10 * time.Second), beginOnly(20 * time.Second)}}, 24 * time.Second, 60 * time.Second, 1},
+		{"paragraph end after last begin-only fragment", lyrics.Paragraph{Start: 10 * time.Second, End: 25 * time.Second, HasStart: true, HasEnd: true, Fragments: []lyrics.Fragment{beginOnly(10 * time.Second), beginOnly(20 * time.Second)}}, 26 * time.Second, 60 * time.Second, -1},
+		{"next fragment start bounds before paragraph end", lyrics.Paragraph{Start: 10 * time.Second, End: 15 * time.Second, HasStart: true, HasEnd: true, Fragments: []lyrics.Fragment{beginOnly(10 * time.Second), beginOnly(20 * time.Second)}}, 17 * time.Second, 60 * time.Second, 0},
+		{"duration clamps begin-only fragment", lyrics.Paragraph{Fragments: []lyrics.Fragment{beginOnly(10 * time.Second), beginOnly(20 * time.Second)}}, 19 * time.Second, 18 * time.Second, -1},
+		{"before first fragment", lyrics.Paragraph{Fragments: []lyrics.Fragment{beginOnly(10 * time.Second)}}, 9 * time.Second, 60 * time.Second, -1},
+	}
+	for _, tc := range cases {
+		if got := tc.p.ActiveFragment(tc.at, tc.dur); got != tc.want {
+			t.Errorf("%s: ActiveFragment(%v, %v) = %d, want %d", tc.name, tc.at, tc.dur, got, tc.want)
+		}
+	}
+}
+
+func TestParseTTMLBeginOnlyFragmentsTenThousandStaysFast(t *testing.T) {
+	const count = 10000
+	step := 19 * time.Millisecond
+	var b strings.Builder
+	b.WriteString(`<tt><body><div><p begin="0s" end="200s">`)
+	for i := range count {
+		fmt.Fprintf(&b, `<span begin="%.3fs">w</span>`, float64(i)*step.Seconds())
+	}
+	b.WriteString(`</p></div></body></tt>`)
+	doc, err := lyrics.ParseTTML([]byte(b.String()), 300*time.Second)
+	if err != nil {
+		t.Fatalf("ParseTTML: %v", err)
+	}
+	if len(doc.Paragraphs) != 1 {
+		t.Fatalf("paragraphs = %d, want 1", len(doc.Paragraphs))
+	}
+	p := doc.Paragraphs[0]
+	if len(p.Fragments) != count {
+		t.Fatalf("fragments = %d, want %d begin-only spans", len(p.Fragments), count)
+	}
+	for _, tc := range []struct {
+		at   time.Duration
+		want int
+	}{
+		{0, 0},
+		{step, 1},
+		{5000 * step, 5000},
+		{5000*step - time.Millisecond, 4999},
+		{190 * time.Second, count - 1},
+		{200 * time.Second, -1},
+	} {
+		if got := p.ActiveFragment(tc.at, 300*time.Second); got != tc.want {
+			t.Fatalf("ActiveFragment(%v) = %d, want %d", tc.at, got, tc.want)
+		}
+	}
+	start := time.Now()
+	for range 20 {
+		if got := p.ActiveFragment(190*time.Second, 300*time.Second); got != count-1 {
+			t.Fatalf("ActiveFragment(190s) = %d, want %d", got, count-1)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("20 ActiveFragment calls at 190s over %d begin-only spans took %v, want well under the quadratic cost", count, elapsed)
+	}
+}
+
 func TestParseTTMLLargeDocumentLookupStaysFast(t *testing.T) {
 	build := func(openEnded bool) *lyrics.Document {
 		var b strings.Builder
