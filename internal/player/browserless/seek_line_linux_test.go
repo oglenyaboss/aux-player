@@ -261,6 +261,32 @@ func (f *seekLineFixture) waitMixReady(t *testing.T) {
 	t.Fatal("mix readiness never became ready")
 }
 
+// pcmFrames counts presented frames from the recorder event rows alone:
+// while the sink is playing its PCM bytes can land before the matching
+// event row, which recordings surfaces as a fatal unaccounted-bytes
+// error, and the byte size depends on the sink sample format.
+func (f *seekLineFixture) pcmFrames() int {
+	rows, err := os.ReadFile(f.events)
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for row := range strings.SplitSeq(strings.TrimSpace(string(rows)), "\n") {
+		if !strings.HasPrefix(row, "pcm ") {
+			continue
+		}
+		var id, bpf, size int
+		var format string
+		var pts, dur, start, base, at int64
+		var rate int
+		if _, err := fmt.Sscanf(row, "pcm %d %s %d %d %d %d %d %d %d %d", &id, &format, &rate, &bpf, &size, &pts, &dur, &start, &base, &at); err != nil || bpf <= 0 {
+			break
+		}
+		total += size / bpf
+	}
+	return total
+}
+
 func (f *seekLineFixture) recordings(t *testing.T) [][]int16 {
 	t.Helper()
 	rowsData, err := os.ReadFile(f.events)
@@ -720,6 +746,40 @@ func TestSeekLineRoundedManifestJumps(t *testing.T) {
 
 func TestSeekLineAsyncOpenFailureRestoresAndRetries(t *testing.T) {
 	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	var armed atomic.Bool
+	gateEntered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if armed.Load() && r.URL.Path == "/seg2.aac" {
+			select {
+			case gateEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			http.NotFound(w, r)
+			return
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
 	initial := f.play(t, false)
 	gen := initial.Generation
 	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
@@ -730,18 +790,21 @@ func TestSeekLineAsyncOpenFailureRestoresAndRetries(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	before, _ := f.p.GetState()
 
-	f.p.streamer.mu.RLock()
-	st := f.p.streamer.streams[f.a.streamID]
-	f.p.streamer.mu.RUnlock()
-	if st == nil {
-		t.Fatal("fixture stream missing")
-	}
 	if err := f.p.SeekLine(gen, 14*time.Second); err != nil {
 		t.Fatalf("paused SeekLine dispatch: %v", err)
 	}
-	origURI := st.segments[2].uri
-	st.segments[2].uri = "missing.aac"
+	armed.Store(true)
+	if f.p.streamer.segs != nil {
+		f.p.streamer.segs.drop(segKey(st.kid, st.segments[2]))
+	}
 	_ = f.p.Play()
+	select {
+	case <-gateEntered:
+	case <-time.After(10 * time.Second):
+		releaseGate()
+		t.Fatal("read of the failed segment never arrived after Play")
+	}
+	releaseGate()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
@@ -757,7 +820,7 @@ func TestSeekLineAsyncOpenFailureRestoresAndRetries(t *testing.T) {
 	if s, _ := f.p.GetState(); s.Generation != gen || s.Track == nil || s.Track.ID != "A" {
 		t.Fatalf("restored state lost track/generation: %+v", s)
 	}
-	st.segments[2].uri = origURI
+	armed.Store(false)
 
 	if err := f.p.Play(); err != nil {
 		t.Fatalf("Play recovery after restored failure: %v", err)
@@ -843,9 +906,45 @@ func TestSeekLineUnsupportedSink(t *testing.T) {
 
 // F1/F3: superseding paused jumps never overwrite the confirmed position;
 // an async failure restores it (not the first unplayed target) and the
-// stored error clears once a retry actually presents.
+// stored error clears once a retry actually presents. The failure is armed
+// through the serving handler installed before playback, never by mutating
+// the live stream.
 func TestSeekLineSupersedingPausedJumpsRestoreConfirmed(t *testing.T) {
 	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	var armed atomic.Bool
+	gateEntered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if armed.Load() && r.URL.Path == "/seg2.aac" {
+			select {
+			case gateEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			http.NotFound(w, r)
+			return
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
 	initial := f.play(t, false)
 	gen := initial.Generation
 	if err := f.p.SeekLine(gen, 4*time.Second); err != nil {
@@ -866,15 +965,18 @@ func TestSeekLineSupersedingPausedJumpsRestoreConfirmed(t *testing.T) {
 		t.Fatalf("superseding paused jumps published provisional state: %+v, want confirmed %v with no outcome", s, before.Position)
 	}
 
-	f.p.streamer.mu.RLock()
-	st := f.p.streamer.streams[f.a.streamID]
-	f.p.streamer.mu.RUnlock()
-	if st == nil {
-		t.Fatal("fixture stream missing")
+	armed.Store(true)
+	if f.p.streamer.segs != nil {
+		f.p.streamer.segs.drop(segKey(st.kid, st.segments[2]))
 	}
-	origURI := st.segments[2].uri
-	st.segments[2].uri = "missing.aac"
 	_ = f.p.Play()
+	select {
+	case <-gateEntered:
+	case <-time.After(10 * time.Second):
+		releaseGate()
+		t.Fatal("read of the failed segment never arrived after Play")
+	}
+	releaseGate()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
@@ -887,7 +989,7 @@ func TestSeekLineSupersedingPausedJumpsRestoreConfirmed(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	st.segments[2].uri = origURI
+	armed.Store(false)
 
 	if err := f.p.SeekLineWithID(gen, 14*time.Second, 9103); err != nil {
 		t.Fatalf("retry after async failure: %v", err)
@@ -1066,14 +1168,12 @@ func TestSeekLinePromotedB(t *testing.T) {
 func TestSeekLineLongTrackEndNotClippedByEstimate(t *testing.T) {
 	const rate = 44100
 	frame := []byte{0xff, 0xf0, 0x50, 0x80, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	var groups []int
 	var segData [][]byte
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		n := 258
 		if i%2 == 0 {
 			n = 259
 		}
-		groups = append(groups, n)
 		segData = append(segData, bytes.Repeat(frame, n))
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1120,25 +1220,19 @@ func TestSeekLineLongTrackEndNotClippedByEstimate(t *testing.T) {
 // to the pre-jump position must not leave the new audio playing.
 func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
 	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
-	initial := f.play(t, false)
-	gen := initial.Generation
-	time.Sleep(400 * time.Millisecond)
-	_ = f.p.Pause()
-	time.Sleep(200 * time.Millisecond)
-	before, _ := f.p.GetState()
-
 	f.p.streamer.mu.RLock()
 	st := f.p.streamer.streams[f.a.streamID]
 	f.p.streamer.mu.RUnlock()
 	if st == nil {
 		t.Fatal("fixture stream missing")
 	}
+	var armed atomic.Bool
 	gateEntered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/seg3.aac" {
+		if armed.Load() && r.URL.Path == "/seg3.aac" {
 			select {
 			case gateEntered <- struct{}{}:
 			default:
@@ -1160,6 +1254,14 @@ func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
 	}))
 	defer upstream.Close()
 	st.baseURI = upstream.URL + "/"
+	initial := f.play(t, false)
+	gen := initial.Generation
+	time.Sleep(400 * time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+	before, _ := f.p.GetState()
+
+	armed.Store(true)
 	if f.p.streamer.segs != nil {
 		f.p.streamer.segs.drop(segKey(st.kid, st.segments[3]))
 	}
@@ -1167,13 +1269,7 @@ func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
 	if err := f.p.SeekLineWithID(gen, 14*time.Second, 12); err != nil {
 		t.Fatal(err)
 	}
-	framesOf := func() int {
-		total := 0
-		for _, s := range f.recordings(t) {
-			total += len(s)
-		}
-		return total
-	}
+	framesOf := f.pcmFrames
 	beforeFrames := framesOf()
 	if err := f.p.Play(); err != nil {
 		t.Fatal(err)
@@ -1190,18 +1286,38 @@ func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	// The failure handler keys on the sink clock: only release once it
+	// reports presented samples, so the jump counts as presented.
+	posDeadline := time.Now().Add(8 * time.Second)
+	for f.sink.Position() <= 0 {
+		if time.Now().After(posDeadline) {
+			t.Fatal("jump target never reached the sink clock")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	releaseGate()
 
-	deadline = time.Now().Add(10 * time.Second)
-	for {
+	// The failure settles either before the position poll confirms the
+	// jump (state error via GetState) or after it (ordinary stream
+	// failure, error only on the broadcast copy). Accept either signal,
+	// then verify the stopped state through GetState.
+	settled := false
+	settleDeadline := time.Now().Add(10 * time.Second)
+	for !settled && time.Now().Before(settleDeadline) {
+		select {
+		case v := <-f.states:
+			if v.Error != "" {
+				settled = true
+			}
+		case <-time.After(100 * time.Millisecond):
+			if s, _ := f.p.GetState(); s.SeekLineID == 12 && !s.Playing && s.Error != "" {
+				settled = true
+			}
+		}
+	}
+	if !settled {
 		s, _ := f.p.GetState()
-		if s.SeekLineID == 12 && !s.Playing && s.Error != "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("read-ahead failure never settled: %+v", s)
-		}
-		time.Sleep(40 * time.Millisecond)
+		t.Fatalf("read-ahead failure never settled: %+v", s)
 	}
 	time.Sleep(200 * time.Millisecond)
 	settledFrames := framesOf()
@@ -1227,7 +1343,7 @@ func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
 // responsive while a measurement fetch is in flight.
 func TestSeekLineMeasurementOutsideLocks(t *testing.T) {
 	var groups []int
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		if i%2 == 0 {
 			groups = append(groups, 259)
 		} else {
@@ -1331,4 +1447,237 @@ func TestSeekLineMeasurementOutsideLocks(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled measurement never returned")
 	}
+}
+
+// After a jump presents samples and its read-ahead then fails, the
+// confirmed jump is settled at the target but the stream is dead. Play
+// must reopen at the confirmed position and advance, not replay the
+// aborted response until it stalls. The transport lock is held across
+// the failure so the position poll cannot confirm the jump first: the
+// settled-attempt path is the only way the failure can settle.
+func TestSeekLineResumeAfterConfirmedFailure(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	var armed atomic.Bool
+	var failOnce atomic.Int32
+	gateEntered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if armed.Load() && r.URL.Path == "/seg3.aac" && failOnce.Add(1) == 1 {
+			select {
+			case gateEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			http.NotFound(w, r)
+			return
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
+	initial := f.play(t, false)
+	gen := initial.Generation
+	time.Sleep(400 * time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+
+	armed.Store(true)
+	if f.p.streamer.segs != nil {
+		f.p.streamer.segs.drop(segKey(st.kid, st.segments[3]))
+	}
+	if err := f.p.SeekLineWithID(gen, 14*time.Second, 12); err != nil {
+		t.Fatal(err)
+	}
+	framesOf := f.pcmFrames
+	beforeFrames := framesOf()
+	// Hold the transport across the presentation so the position poll
+	// cannot confirm the jump first; the sink is started directly and
+	// the resume under test still goes through Play below.
+	f.p.transport.Lock()
+	transportHeld := true
+	unlockTransport := func() {
+		if transportHeld {
+			f.p.transport.Unlock()
+			transportHeld = false
+		}
+	}
+	defer unlockTransport()
+	f.p.sink.Play()
+	select {
+	case <-gateEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("read-ahead for segment 4 never arrived")
+	}
+	framesDeadline := time.Now().Add(8 * time.Second)
+	for framesOf() < beforeFrames+6000 {
+		if time.Now().After(framesDeadline) {
+			t.Fatal("jump target never presented samples")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	posDeadline := time.Now().Add(8 * time.Second)
+	for f.sink.Position() <= 0 {
+		if time.Now().After(posDeadline) {
+			t.Fatal("jump target never reached the sink clock")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	releaseGate()
+	var settled *player.State
+	settleDeadline := time.Now().Add(10 * time.Second)
+	for settled == nil {
+		s, _ := f.p.GetState()
+		if s.SeekLineID == 12 && s.SeekLineOK && !s.Playing && s.Error != "" {
+			settled = s
+			break
+		}
+		if time.Now().After(settleDeadline) {
+			unlockTransport()
+			t.Fatalf("confirmed jump failure never settled: %+v", s)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	unlockTransport()
+	if settled.Position < 14*time.Second || settled.Position > 16*time.Second {
+		t.Fatalf("confirmed position %v, want near 14s", settled.Position)
+	}
+	settledFrames := framesOf()
+	if err := f.p.Play(); err != nil {
+		t.Fatalf("resume after confirmed failure: %v", err)
+	}
+	resumeDeadline := time.Now().Add(8 * time.Second)
+	for {
+		s, _ := f.p.GetState()
+		if s.Playing && s.Track != nil && s.Track.ID == "A" && s.Position >= settled.Position+time.Second {
+			break
+		}
+		if time.Now().After(resumeDeadline) {
+			t.Fatalf("resume stalled after the confirmed failure: %+v (settled %v, sink %v)", s, settled.Position, f.sink.Position())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if framesOf() <= settledFrames {
+		t.Fatal("resume presented no new samples")
+	}
+	_ = f.p.Pause()
+	f.assertQueue(t, "A", 0)
+}
+
+// A line jump still measuring its target must not land afterwards when
+// Previous restarts the same occurrence: the ordinary seek keeps the
+// playback generation, so the measurement must be invalidated and
+// cancelled before the transport lock is released.
+func TestSeekLinePreviousCancelsMeasurement(t *testing.T) {
+	var groups []int
+	for i := range 12 {
+		if i%2 == 0 {
+			groups = append(groups, 259)
+		} else {
+			groups = append(groups, 258)
+		}
+	}
+	f := newSeekLineFixture(t, false, groups, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	for i := range st.segments {
+		st.segments[i].duration = 6.0
+	}
+	st.totalDur = 72 * time.Second
+
+	entered := make(chan struct{}, 8)
+	var seg4Held atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/seg4.aac" && seg4Held.CompareAndSwap(false, true) {
+			// Freeze the sink's sequential read-ahead before seg9 so
+			// the only seg9 fetch is the measurement's.
+			<-r.Context().Done()
+			return
+		}
+		if r.URL.Path == "/seg9.aac" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			time.Sleep(1400 * time.Millisecond)
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
+	st.segAUMu.Lock()
+	st.segAU = make([]int64, len(st.segments))
+	st.segAUMu.Unlock()
+
+	initial := f.play(t, false)
+	gen := initial.Generation
+	f.waitPosition(t, 3300*time.Millisecond)
+	seg4Deadline := time.Now().Add(5 * time.Second)
+	for !seg4Held.Load() {
+		if time.Now().After(seg4Deadline) {
+			t.Fatal("segment 4 read-ahead never held")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- f.p.SeekLineWithID(gen, 62*time.Second, 12) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("measurement never fetched the delayed segment")
+	}
+	before, _ := f.p.GetState()
+	if err := f.p.Previous(); err != nil {
+		t.Fatal(err)
+	}
+	now, _ := f.p.GetState()
+	if now.Position >= before.Position || now.Position > 3*time.Second {
+		t.Fatalf("Previous did not restart the occurrence: before %v, after %v", before.Position, now.Position)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("measurement superseded by Previous reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("superseded measurement never returned")
+	}
+	time.Sleep(700 * time.Millisecond)
+	v, _ := f.p.GetState()
+	if !v.Playing || v.Position > 10*time.Second || v.SeekLineID == 12 {
+		t.Fatalf("superseded jump landed after Previous: %+v", v)
+	}
+	if v.Generation != gen || v.Track == nil || v.Track.ID != "A" {
+		t.Fatalf("restart lost the occurrence: %+v", v)
+	}
+	_ = f.p.Pause()
+	f.assertQueue(t, "A", 0)
 }

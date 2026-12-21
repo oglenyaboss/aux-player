@@ -97,3 +97,16 @@ func (p *Player) clearSeekLineLocked() {
 	p.seekLineFailed = nil
 	p.seekLineSettled = nil
 }
+
+// invalidateSeekLineMeasureLocked supersedes and cancels any in-flight
+// line-jump measurement. An ordinary seek or same-occurrence restart
+// keeps the playback generation, so the generation guard alone cannot
+// stop the older measurement from dispatching afterwards. Callers hold mu
+// (and, on the seek paths, the transport lock).
+func (p *Player) invalidateSeekLineMeasureLocked() {
+	if p.seekLineMeasureStop != nil {
+		p.seekLineMeasureStop()
+		p.seekLineMeasureStop = nil
+	}
+	p.seekLineMeasureSeq++
+}

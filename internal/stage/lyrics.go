@@ -80,6 +80,7 @@ type lyricsView struct {
 	pendPos time.Duration
 	pendSeq uint64
 	hasPend bool
+	pendOld []time.Duration
 	jumpErr bool
 }
 
@@ -123,6 +124,7 @@ func (m *Model) LyricsJumpDone(key string, gen, seq uint64, ok bool) {
 		return
 	}
 	m.ly.hasPend = false
+	m.ly.pendOld = nil
 	if !ok {
 		m.ly.jumpErr = true
 		return
@@ -135,6 +137,16 @@ func (m *Model) LyricsJumpDone(key string, gen, seq uint64, ok bool) {
 func (v *lyricsView) pendLanded(pos float64) bool {
 	t := v.pendPos.Seconds()
 	return pos >= t-0.6 && pos <= t+2.5
+}
+
+func (v *lyricsView) pendOldLanded(pos float64) bool {
+	for _, t := range v.pendOld {
+		s := t.Seconds()
+		if pos >= s-0.6 && pos <= s+2.5 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) ClearLyricsOccurrence() {
@@ -341,11 +353,14 @@ func (m *Model) lyricsNow(key string, pos float64, playing bool) bool {
 	}
 	if m.ly.hasPend {
 		switch {
-		case m.ly.pendLanded(pos):
+		case m.ly.pendLanded(pos), m.ly.pendOldLanded(pos):
 			// Near the target is not confirmation: follow returns only on
-			// the correlated outcome in LyricsJumpDone.
+			// the correlated outcome in LyricsJumpDone. A superseded
+			// jump landing first is not a newer seek either: its
+			// position update must not drop the pending sequence.
 		case math.Abs(pos-prevAt.Seconds()) > 1.5:
 			m.ly.hasPend = false
+			m.ly.pendOld = nil
 		}
 	}
 	m.ly.anchorPos = pos
@@ -595,6 +610,11 @@ func (m *Model) lyricsEnter() {
 		m.ly.hasPend = false
 		m.ly.jumpErr = false
 		return
+	}
+	if m.ly.hasPend {
+		m.ly.pendOld = append(m.ly.pendOld, m.ly.pendPos)
+	} else {
+		m.ly.pendOld = nil
 	}
 	m.ly.pendSeq++
 	m.send(LyricsJump{Key: m.ly.key, Gen: m.ly.gen, Seq: m.ly.pendSeq, Pos: target})

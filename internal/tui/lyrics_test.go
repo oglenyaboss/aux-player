@@ -1033,3 +1033,76 @@ func TestLyricsRepeatedSeekLineFailureStaysLocalized(t *testing.T) {
 		t.Fatalf("retry after repeated failure = targets %v ids %v, want a second 14s jump under a new seq", targets, ids2)
 	}
 }
+
+// An older jump's success landing after a newer jump was registered is
+// stale for the stage outcome, but its position update must not drop the
+// newer pending jump: the newest confirmation still returns to follow.
+func TestLyricsStaleSuccessKeepsNewerPending(t *testing.T) {
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+
+	pressLyricsKey(t, m, "down") // 14s bridge
+	pressLyricsKey(t, m, "enter")
+	pressLyricsKey(t, m, "down") // second chorus at 102s
+	cmd := auxPress(m, "enter")  // registered, not yet run
+	_, _, ids := lp.idCalls()
+	if len(ids) != 1 {
+		t.Fatalf("ids=%v, want the first jump dispatched", ids)
+	}
+
+	old := lyricsPlayState("1", 14200*time.Millisecond, 7)
+	old.SeekLineID = ids[0]
+	old.SeekLineOK = true
+	m.Update(playerStateMsg(old))
+	runAll(cmd)
+	_, tg, ids := lp.idCalls()
+	if len(tg) != 2 || tg[1] != 102*time.Second {
+		t.Fatalf("targets=%v, want [14s 102s]", tg)
+	}
+
+	landed := lyricsPlayState("1", 102*time.Second, 7)
+	landed.SeekLineID = ids[1]
+	landed.SeekLineOK = true
+	m.Update(playerStateMsg(landed))
+	frame := auxFrame(m, 110, 32)
+	if strings.Contains(frame, "›") || strings.Contains(frame, "Enter jump") {
+		t.Errorf("newest confirmed jump did not return to follow after the stale success:\n%s", frame)
+	}
+	if m.playerState.Position != 102*time.Second {
+		t.Errorf("position=%v, want the confirmed 102s", m.playerState.Position)
+	}
+}
+
+// After a jump succeeds, its ID stays on the player state. A later,
+// unrelated stream failure carrying that same ID must surface instead of
+// being swallowed as a repeat of the settled outcome.
+func TestLyricsNewFailureAfterSuccessfulJumpSurfaces(t *testing.T) {
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+
+	pressLyricsKey(t, m, "down")
+	pressLyricsKey(t, m, "enter")
+	_, _, ids := lp.idCalls()
+	if len(ids) != 1 {
+		t.Fatalf("ids=%v, want one dispatched jump", ids)
+	}
+
+	landed := lyricsPlayState("1", 14*time.Second, 7)
+	landed.SeekLineID = ids[0]
+	landed.SeekLineOK = true
+	m.Update(playerStateMsg(landed))
+	if m.errMsg != "" {
+		t.Fatalf("successful jump surfaced error %q", m.errMsg)
+	}
+
+	failed := landed
+	failed.Playing = false
+	failed.Error = "audio device lost"
+	m.Update(playerStateMsg(failed))
+	if m.errMsg != "audio device lost" {
+		t.Fatalf("new failure after the confirmed jump surfaced as %q, want the raw stream error", m.errMsg)
+	}
+	if m.playerState.Playing {
+		t.Error("player state still claims playing after the failure")
+	}
+}

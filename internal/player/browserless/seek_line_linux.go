@@ -49,10 +49,7 @@ func seekLinePlanForServer(ctx context.Context, server *StreamServer, st *trackS
 	if err != nil {
 		return seekLinePlan{}, err
 	}
-	targetSample := int64(target) * int64(rate) / int64(time.Second)
-	if targetSample < 0 {
-		targetSample = 0
-	}
+	targetSample := max(int64(target)*int64(rate)/int64(time.Second), 0)
 	if server == nil {
 		if targetSample >= manifest.totalSamples {
 			targetSample = manifest.totalSamples - 1
@@ -113,20 +110,14 @@ func seekLinePlanForServer(ctx context.Context, server *StreamServer, st *trackS
 	if serr != nil {
 		// startAU is beyond the measured end: bounds cover the whole
 		// track, so clip to its measured last sample and replan.
-		targetSample = measuredTotal(bounds) - 1
-		if targetSample < 0 {
-			targetSample = 0
-		}
+		targetSample = max(measuredTotal(bounds)-1, 0)
 		return at(targetSample, bounds)
 	}
 	if segment == len(st.segments)-1 {
 		// Bounds are complete: a target past the measured end clips to
 		// the measured last sample rather than the estimate.
 		if total := measuredTotal(bounds); targetSample >= total {
-			targetSample = total - 1
-			if targetSample < 0 {
-				targetSample = 0
-			}
+			targetSample = max(total-1, 0)
 			return at(targetSample, bounds)
 		}
 	}
@@ -196,7 +187,7 @@ func (p *Player) measureSeekLine(generation uint64, target time.Duration) (seekL
 	trackDur := p.state.Track.Duration
 	server := p.streamer
 	if p.seekLineCtx == nil {
-		p.seekLineCtx, p.seekLineCancel = context.WithCancel(context.Background())
+		p.seekLineCtx, p.seekLineCancel = context.WithCancel(context.Background()) //nolint:gosec // G118: cancel is stored on the player and called by Close
 	}
 	if p.seekLineMeasureStop != nil {
 		p.seekLineMeasureStop()

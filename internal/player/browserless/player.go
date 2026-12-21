@@ -1048,8 +1048,18 @@ func (p *Player) Play() error {
 		p.startTrack(t)
 		return nil
 	}
-	if att := p.seekLineFailed; att != nil && att.generation == p.state.Generation {
-		gen, pos := att.generation, att.prevPos
+	retryPos := p.state.Position
+	att := p.seekLineFailed
+	if att == nil {
+		// A jump that presented samples before its stream failed keeps
+		// the settled attempt: resuming must reopen at the confirmed
+		// position, not replay the aborted response's tail.
+		att = p.seekLineSettled
+	} else {
+		retryPos = att.prevPos
+	}
+	if att != nil && att.generation == p.state.Generation {
+		gen, pos := att.generation, retryPos
 		p.mu.Unlock()
 		if err := p.seekLineLocked(gen, pos); err != nil {
 			return err
@@ -1352,6 +1362,7 @@ func (p *Player) seek(position time.Duration) error {
 		return nil
 	}
 	p.clearSeekLineLocked()
+	p.invalidateSeekLineMeasureLocked()
 	streamID := p.curStream
 	streamURL := p.curStreamURL
 	wasPlaying := p.state.Playing

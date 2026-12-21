@@ -24,11 +24,12 @@ type seekState struct {
 	// player's correlated SeekLineID outcome is delivered back against
 	// these. outcomeID is the last delivered outcome, kept across resets
 	// so a repeated poll broadcast never settles the same jump twice.
-	lyID      uint64
-	lyKey     string
-	lyGen     uint64
-	lySeq     uint64
-	outcomeID uint64
+	lyID       uint64
+	lyKey      string
+	lyGen      uint64
+	lySeq      uint64
+	outcomeID  uint64
+	outcomeErr string
 }
 
 func clampSeek(pos, dur time.Duration) time.Duration {
@@ -125,9 +126,17 @@ func (m *Model) takeSeekLineOutcome(s player.State) (key string, gen, seq uint64
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if s.SeekLineID == ss.outcomeID {
+		if s.Error != "" && s.Error != ss.outcomeErr {
+			// The ID only names the last settled jump; a different
+			// error carrying it is a new failure (e.g. the stream
+			// died after a confirmed jump), not a repeat of the old
+			// outcome, so let the caller surface it.
+			return "", 0, 0, false, false, false
+		}
 		return "", 0, 0, false, false, true
 	}
 	ss.outcomeID = s.SeekLineID
+	ss.outcomeErr = s.Error
 	if ss.lyID == 0 || ss.lyID != s.SeekLineID {
 		return "", 0, 0, false, false, true
 	}
