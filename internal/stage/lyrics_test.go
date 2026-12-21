@@ -1,8 +1,8 @@
 package stage
 
 import (
+	"encoding/xml"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -722,10 +722,8 @@ func TestLyricsResetKeepsPreciseSeek(t *testing.T) {
 	}
 }
 
-// Synthetic EN/RU Sleeve screenshots for visual review: rendered frames of
-// the same cues in both languages, written to /tmp only.
 func TestLyricsSleeveScreenshots(t *testing.T) {
-	shot := func(lang, path, ttml string) {
+	shot := func(lang, active, ttml string) {
 		t.Helper()
 		lyLang(t, lang)
 		tr := lyTracks()
@@ -734,17 +732,22 @@ func TestLyricsSleeveScreenshots(t *testing.T) {
 		m.SetLyricsSeekPrecise(true)
 		m.SetLyrics(gen, lyDoc(t, ttml, 200*time.Second))
 		m.Step(1.0 / 60)
-		_ = m.View()
-		if err := m.PNG(path); err != nil {
-			t.Fatalf("PNG(%s): %v", path, err)
+		if !strings.Contains(lyFrame(m), active) {
+			t.Fatalf("%s: missing active line %q", lang, active)
 		}
-		info, err := os.Stat(path)
-		if err != nil || info.Size() == 0 {
-			t.Fatalf("screenshot %s: %v size=%v", path, err, info)
+		var image struct {
+			XMLName xml.Name `xml:"svg"`
+			Text    []string `xml:"text"`
+		}
+		if err := xml.Unmarshal([]byte(m.render().svg()), &image); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(image.Text, ""), strings.ReplaceAll(active, " ", "")) {
+			t.Fatalf("%s: active line missing from screenshot", lang)
 		}
 	}
-	shot("en", "/tmp/aux-lyrics61-sleeve-en.png", lyCuesTTML)
-	shot("ru", "/tmp/aux-lyrics61-sleeve-ru.png", `<tt><body><div>`+
+	shot("en", "second line", lyCuesTTML)
+	shot("ru", "вторая строка хора", `<tt><body><div>`+
 		`<p begin="10s" end="14s">первая строка луны</p>`+
 		`<p begin="14s" end="16s">вторая строка хора</p>`+
 		`<p begin="18.5s" end="20s">третья строка эха</p>`+

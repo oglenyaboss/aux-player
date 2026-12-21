@@ -243,7 +243,7 @@ func (f *fb) String() string {
 }
 
 // png renders the frame through SVG for offline review of the prototype.
-func (f *fb) png(path string) error {
+func (f *fb) svg() string {
 	const cw, ch = 9, 18
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" font-family="FiraCode Nerd Font Mono" font-size="15">`, f.w*cw, f.h*ch)
@@ -279,8 +279,12 @@ func (f *fb) png(path string) error {
 		}
 	}
 	b.WriteString("</svg>")
+	return b.String()
+}
+
+func (f *fb) png(path string) error {
 	svg := strings.TrimSuffix(path, ".png") + ".svg"
-	if err := os.WriteFile(svg, []byte(b.String()), 0o600); err != nil {
+	if err := os.WriteFile(svg, []byte(f.svg()), 0o600); err != nil {
 		return err
 	}
 	return exec.Command("magick", svg, path).Run() //nolint:gosec // G204: a fixed convert binary on the file this call just wrote
