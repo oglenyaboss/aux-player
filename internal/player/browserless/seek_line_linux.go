@@ -3,7 +3,9 @@
 package browserless
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -27,7 +29,12 @@ type seekLinePlan struct {
 	drop         int64
 }
 
-func seekLinePlanForServer(server *StreamServer, st *trackStream, target time.Duration, trackDur time.Duration) (seekLinePlan, error) {
+// seekLinePlanForServer plans a precise jump. The EXTINF-rounded
+// manifest only estimates segment AU counts, so a target at or beyond
+// its estimated end (or beyond the measured end) is clipped against the
+// measured AU total instead of the estimate. Measurement may fetch
+// ambiguous segments and follows ctx; callers hold no player locks.
+func seekLinePlanForServer(ctx context.Context, server *StreamServer, st *trackStream, target time.Duration, trackDur time.Duration) (seekLinePlan, error) {
 	if target < 0 {
 		target = 0
 	}
@@ -43,37 +50,87 @@ func seekLinePlanForServer(server *StreamServer, st *trackStream, target time.Du
 		return seekLinePlan{}, err
 	}
 	targetSample := int64(target) * int64(rate) / int64(time.Second)
-	if targetSample >= manifest.totalSamples {
-		targetSample = manifest.totalSamples - 1
-	}
 	if targetSample < 0 {
 		targetSample = 0
 	}
-	physical := targetSample + automixEncoderTrim
-	targetAU := physical / automixFramesPerAU
-	startAU := max(int64(0), targetAU-automixDefaultPrerollAUs)
-	segment, segBound, err := func() (int, int64, error) {
-		if server != nil {
-			return server.measuredSeekLineSegment(st, startAU, rate, manifest)
+	if server == nil {
+		if targetSample >= manifest.totalSamples {
+			targetSample = manifest.totalSamples - 1
 		}
-		seg, serr := automixSegmentForAU(manifest, startAU)
+		physical := targetSample + automixEncoderTrim
+		targetAU := physical / automixFramesPerAU
+		startAU := max(int64(0), targetAU-automixDefaultPrerollAUs)
+		segment, serr := automixSegmentForAU(manifest, startAU)
 		if serr != nil {
-			return 0, 0, serr
+			return seekLinePlan{}, serr
 		}
-		return seg, manifest.bounds[seg], nil
-	}()
-	if err != nil {
-		return seekLinePlan{}, err
+		return seekLinePlan{
+			rate: rate, manifest: manifest, targetSample: targetSample, startAU: startAU,
+			segment: segment, skipAU: int(startAU - manifest.bounds[segment]), //nolint:gosec // bounded by one segment
+			drop: physical - startAU*automixFramesPerAU,
+		}, nil
 	}
-	return seekLinePlan{
-		rate:         rate,
-		manifest:     manifest,
-		targetSample: targetSample,
-		startAU:      startAU,
-		segment:      segment,
-		skipAU:       int(startAU - segBound), //nolint:gosec // bounded by one segment
-		drop:         physical - startAU*automixFramesPerAU,
-	}, nil
+
+	measuredTotal := func(bounds []int64) int64 {
+		return bounds[len(bounds)-1]*automixFramesPerAU - automixEncoderTrim
+	}
+	// at takes the (possibly just clipped) target sample and derives the
+	// decode start from it against measured bounds.
+	at := func(sample int64, bounds []int64) (seekLinePlan, error) {
+		physical := sample + automixEncoderTrim
+		targetAU := physical / automixFramesPerAU
+		startAU := max(int64(0), targetAU-automixDefaultPrerollAUs)
+		segment, serr := seekLineSegmentForAU(bounds, startAU)
+		if serr != nil {
+			return seekLinePlan{}, serr
+		}
+		return seekLinePlan{
+			rate: rate, manifest: manifest, targetSample: sample, startAU: startAU,
+			segment: segment, skipAU: int(startAU - bounds[segment]), //nolint:gosec // bounded by one segment
+			drop: physical - startAU*automixFramesPerAU,
+		}, nil
+	}
+	if targetSample >= manifest.totalSamples {
+		bounds, merr := server.measuredSeekLineBounds(ctx, st, math.MaxInt64, rate, manifest)
+		if merr != nil {
+			return seekLinePlan{}, merr
+		}
+		if total := measuredTotal(bounds); targetSample > total-1 {
+			targetSample = total - 1
+		}
+		if targetSample < 0 {
+			targetSample = 0
+		}
+		return at(targetSample, bounds)
+	}
+	physical := targetSample + automixEncoderTrim
+	startAU := max(int64(0), physical/automixFramesPerAU-automixDefaultPrerollAUs)
+	bounds, merr := server.measuredSeekLineBounds(ctx, st, startAU, rate, manifest)
+	if merr != nil {
+		return seekLinePlan{}, merr
+	}
+	segment, serr := seekLineSegmentForAU(bounds, startAU)
+	if serr != nil {
+		// startAU is beyond the measured end: bounds cover the whole
+		// track, so clip to its measured last sample and replan.
+		targetSample = measuredTotal(bounds) - 1
+		if targetSample < 0 {
+			targetSample = 0
+		}
+		return at(targetSample, bounds)
+	}
+	if segment == len(st.segments)-1 {
+		// Bounds are complete: a target past the measured end clips to
+		// the measured last sample rather than the estimate.
+		if total := measuredTotal(bounds); targetSample >= total {
+			targetSample = total - 1
+			if targetSample < 0 {
+				targetSample = 0
+			}
+			return at(targetSample, bounds)
+		}
+	}
+	return at(targetSample, bounds)
 }
 
 // SeekLine lands on the authored target sample of the current playback
@@ -87,23 +144,93 @@ func (p *Player) SeekLine(generation uint64, target time.Duration) error {
 // SeekLineWithID is SeekLine carrying the host's seek sequence: the settled
 // outcome is published on State.SeekLineID/SeekLineOK under that id, so the
 // host correlates follow/retry with this jump's presentation, not dispatch.
+// Measuring the jump may fetch segments, so it runs outside every player
+// lock under a cancellable context; pause, state reads and shutdown stay
+// responsive, and dispatch revalidates the occurrence and latest token
+// before opening anything.
 func (p *Player) SeekLineWithID(generation uint64, target time.Duration, id uint64) error {
+	plan, token, err := p.measureSeekLine(generation, target)
+	if err != nil {
+		return err
+	}
 	p.transport.Lock()
 	defer p.transport.Unlock()
-	return p.seekLineLockedWithID(generation, target, id)
+	return p.seekLineDispatchWithID(plan, token, generation, id)
 }
 
 func (p *Player) seekLineLocked(generation uint64, target time.Duration) error {
-	return p.seekLineLockedWithID(generation, target, 0)
+	plan, token, err := p.measureSeekLine(generation, target)
+	if err != nil {
+		return err
+	}
+	return p.seekLineDispatchWithID(plan, token, generation, 0)
 }
 
-// seekLineLockedWithID is SeekLineWithID with the transport lock already
-// held. The confirmed position and source stay published while the jump is
-// pending: only the first presented sample promotes the target (in the
-// position poll), and an asynchronous open failure before it restores the
-// confirmed record instead of claiming the jump.
-func (p *Player) seekLineLockedWithID(generation uint64, target time.Duration, hostID uint64) error {
-	sink, hasSink := p.seekLineSink()
+// measureSeekLine validates the occurrence, supersedes any in-flight
+// measurement and plans the jump without holding the transport or state
+// locks across segment fetches. The returned token identifies this
+// measurement as the latest one; dispatch refuses older tokens.
+func (p *Player) measureSeekLine(generation uint64, target time.Duration) (seekLinePlan, uint64, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return seekLinePlan{}, 0, ErrSeekLineNoStream
+	}
+	if generation == 0 || generation != p.state.Generation {
+		p.mu.Unlock()
+		return seekLinePlan{}, 0, ErrSeekLineStaleGeneration
+	}
+	if p.state.Track == nil || p.state.Loading || p.curStream == "" || p.curStreamURL == "" || p.streamer == nil {
+		p.mu.Unlock()
+		return seekLinePlan{}, 0, ErrSeekLineNoStream
+	}
+	if _, hasSink := p.seekLineSink(); !hasSink {
+		p.mu.Unlock()
+		return seekLinePlan{}, 0, ErrSeekLineUnsupported
+	}
+	st := p.streamer.fullSource(p.curStream, true)
+	if st == nil {
+		p.mu.Unlock()
+		return seekLinePlan{}, 0, ErrSeekLineNoStream
+	}
+	trackDur := p.state.Track.Duration
+	server := p.streamer
+	if p.seekLineCtx == nil {
+		p.seekLineCtx, p.seekLineCancel = context.WithCancel(context.Background())
+	}
+	if p.seekLineMeasureStop != nil {
+		p.seekLineMeasureStop()
+	}
+	ctx, stop := context.WithCancel(p.seekLineCtx)
+	p.seekLineMeasureSeq++
+	token := p.seekLineMeasureSeq
+	p.seekLineMeasureStop = stop
+	p.mu.Unlock()
+
+	plan, err := seekLinePlanForServer(ctx, server, st, target, trackDur)
+	cancelled := ctx.Err() != nil
+	p.mu.Lock()
+	if p.seekLineMeasureSeq == token {
+		p.seekLineMeasureStop = nil
+	}
+	p.mu.Unlock()
+	stop()
+	if cancelled {
+		return seekLinePlan{}, 0, ErrSeekLineRejected
+	}
+	if err != nil {
+		return seekLinePlan{}, 0, fmt.Errorf("%w: %v", ErrSeekLineUnsupported, err)
+	}
+	return plan, token, nil
+}
+
+// seekLineDispatchWithID opens the measured jump with the transport lock
+// held, after revalidating the occurrence and that this measurement is
+// still the latest. The confirmed position and source stay published
+// while the jump is pending: only the first presented sample promotes
+// the target (in the position poll), and an asynchronous open failure
+// before it restores the confirmed record instead of claiming the jump.
+func (p *Player) seekLineDispatchWithID(plan seekLinePlan, token uint64, generation uint64, hostID uint64) error {
 	restore := func(prevSeek time.Duration, prevPos time.Duration, prevURL string, prevPin *trackStream, prevAutoMixing bool, outcomeID uint64) player.State {
 		p.mu.Lock()
 		p.seekOffset = prevSeek
@@ -129,10 +256,15 @@ func (p *Player) seekLineLockedWithID(generation uint64, target time.Duration, h
 		p.mu.Unlock()
 		return ErrSeekLineStaleGeneration
 	}
+	if token != p.seekLineMeasureSeq {
+		p.mu.Unlock()
+		return ErrSeekLineRejected
+	}
 	if p.state.Track == nil || p.state.Loading || p.curStream == "" || p.curStreamURL == "" || p.streamer == nil {
 		p.mu.Unlock()
 		return ErrSeekLineNoStream
 	}
+	sink, hasSink := p.seekLineSink()
 	if !hasSink {
 		p.mu.Unlock()
 		return ErrSeekLineUnsupported
@@ -159,11 +291,6 @@ func (p *Player) seekLineLockedWithID(generation uint64, target time.Duration, h
 	if prevPin == nil {
 		prevPin = st
 	}
-	plan, err := seekLinePlanForServer(p.streamer, st, target, track.Duration)
-	if err != nil {
-		p.mu.Unlock()
-		return fmt.Errorf("%w: %v", ErrSeekLineUnsupported, err)
-	}
 	baseURL, _, _ := strings.Cut(streamURL, "?")
 	targetDur := samplesDuration(plan.targetSample, plan.rate)
 	beginAttempt := func() *seekLineAttempt {
@@ -175,6 +302,7 @@ func (p *Player) seekLineLockedWithID(generation uint64, target time.Duration, h
 		}
 		p.seekLinePending = att
 		p.seekLineFailed = nil
+		p.seekLineSettled = nil
 		p.state.SeekLineID = 0
 		p.state.SeekLineOK = false
 		p.state.Error = ""

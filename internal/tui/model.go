@@ -270,16 +270,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLog(line)
 		}
 		s.Logs = nil
-		if key, gen, seq, ok, matched := m.takeSeekLineOutcome(s); matched {
-			seekSettled = true
-			// The correlated settler of the browsed jump: follow or the
-			// localized retry, never the raw stream error on screen.
-			if st := m.lyricsStage(); st != nil {
-				st.LyricsJumpDone(key, gen, seq, ok)
+		if key, gen, seq, ok, matched, stale := m.takeSeekLineOutcome(s); matched || stale {
+			if matched {
+				seekSettled = true
+				// The correlated settler of the browsed jump: follow or the
+				// localized retry, never the raw stream error on screen.
+				if st := m.lyricsStage(); st != nil {
+					st.LyricsJumpDone(key, gen, seq, ok)
+				}
+				if s.Error != "" {
+					m.appendLog("[error] " + s.Error)
+				}
 			}
-			if s.Error != "" {
-				m.appendLog("[error] " + s.Error)
-			}
+			// A stale outcome (superseded, or a repeat broadcast of one
+			// already delivered) drops its raw error entirely and must
+			// not reset the seek burst a newer jump owns.
 			s.Error = ""
 			stateErr = false
 		}

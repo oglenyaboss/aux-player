@@ -113,21 +113,23 @@ func (m *Model) registerLyricsSeek(trackID string, pos time.Duration, gen uint64
 
 // takeSeekLineOutcome consumes the correlated outcome of the registered
 // stage jump from a player state, once per host sequence. A matched
-// failure clears the burst so a retry rebases on the real position; a
-// superseded outcome (a newer seek owns the burst) is dropped silently.
-func (m *Model) takeSeekLineOutcome(s player.State) (key string, gen, seq uint64, ok bool, matched bool) {
+// failure clears the burst so a retry rebases on the real position. An
+// outcome for a superseded or already-delivered jump is stale: it is
+// consumed silently so its raw error never surfaces and the newer burst
+// it arrives behind is never reset.
+func (m *Model) takeSeekLineOutcome(s player.State) (key string, gen, seq uint64, ok bool, matched bool, stale bool) {
 	if s.SeekLineID == 0 {
-		return "", 0, 0, false, false
+		return "", 0, 0, false, false, false
 	}
 	ss := &m.seek
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if s.SeekLineID == ss.outcomeID {
-		return "", 0, 0, false, false
+		return "", 0, 0, false, false, true
 	}
 	ss.outcomeID = s.SeekLineID
 	if ss.lyID == 0 || ss.lyID != s.SeekLineID {
-		return "", 0, 0, false, false
+		return "", 0, 0, false, false, true
 	}
 	key, gen, seq, ok = ss.lyKey, ss.lyGen, ss.lySeq, s.SeekLineOK
 	if !ok {
@@ -139,7 +141,7 @@ func (m *Model) takeSeekLineOutcome(s player.State) (key string, gen, seq uint64
 		ss.lyGen = 0
 		ss.lySeq = 0
 	}
-	return key, gen, seq, ok, true
+	return key, gen, seq, ok, true, false
 }
 
 // seekLinePlayerCmd lands playback on pos for playback generation gen

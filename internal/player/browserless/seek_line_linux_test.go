@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1056,4 +1057,278 @@ func TestSeekLinePromotedB(t *testing.T) {
 	streams := f.recordings(t)
 	seekLineMatchPresented(t, streams[len(streams)-1], seekLineRef(f.b.decoded), f.b.rate, time.Second)
 	f.assertQueue(t, "B", 1)
+}
+
+// F4: a late cue near the end of a long track must be planned against the
+// measured AU total, not the EXTINF-rounded estimate (60 nominal 6 s
+// segments of alternating 259/258 AUs, target 359.8 s). The estimate
+// totals 60x258 AUs and would clip the target to 359.397 s.
+func TestSeekLineLongTrackEndNotClippedByEstimate(t *testing.T) {
+	const rate = 44100
+	frame := []byte{0xff, 0xf0, 0x50, 0x80, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	var groups []int
+	var segData [][]byte
+	for i := 0; i < 60; i++ {
+		n := 258
+		if i%2 == 0 {
+			n = 259
+		}
+		groups = append(groups, n)
+		segData = append(segData, bytes.Repeat(frame, n))
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := range segData {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(segData[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+
+	server, err := NewStreamServer(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	server.decrypt = func(segData []byte, _ *trackStream) ([]byte, error) { return segData, nil }
+
+	st := &trackStream{trackID: "long", baseURI: upstream.URL + "/", totalDur: 360 * time.Second, createdAt: time.Now()}
+	for i := range segData {
+		st.segments = append(st.segments, segmentRef{uri: fmt.Sprintf("seg%d.aac", i), duration: 6.0})
+	}
+	st.setAudioConfig(fixtureAACInit(t, rate), true)
+
+	plan, err := seekLinePlanForServer(t.Context(), server, st, 359800*time.Millisecond, 360*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := int64(359800*time.Millisecond) * rate / int64(time.Second)
+	if plan.targetSample != want {
+		t.Fatalf("planned sample %d (%v), want %d (359.8s, measured end)", plan.targetSample, samplesDuration(plan.targetSample, rate), want)
+	}
+	if plan.segment != 59 {
+		t.Fatalf("planned segment %d, want 59", plan.segment)
+	}
+}
+
+// F1: segment 3 (index 2) serves the 14 s jump normally but the read-ahead
+// for segment 4 (index 3) fails after the first samples at 14 s have been
+// presented. The settled state must match the sink: once the failure is
+// reported the sink must stop presenting the selected line, and a rollback
+// to the pre-jump position must not leave the new audio playing.
+func TestSeekLineReadAheadFailureAfterPresentation(t *testing.T) {
+	f := newSeekLineFixture(t, false, []int{258, 258, 258, 258}, []int{100, 100}, 900)
+	initial := f.play(t, false)
+	gen := initial.Generation
+	time.Sleep(400 * time.Millisecond)
+	_ = f.p.Pause()
+	time.Sleep(200 * time.Millisecond)
+	before, _ := f.p.GetState()
+
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	gateEntered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/seg3.aac" {
+			select {
+			case gateEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			http.NotFound(w, r)
+			return
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
+	if f.p.streamer.segs != nil {
+		f.p.streamer.segs.drop(segKey(st.kid, st.segments[3]))
+	}
+
+	if err := f.p.SeekLineWithID(gen, 14*time.Second, 12); err != nil {
+		t.Fatal(err)
+	}
+	framesOf := func() int {
+		total := 0
+		for _, s := range f.recordings(t) {
+			total += len(s)
+		}
+		return total
+	}
+	beforeFrames := framesOf()
+	if err := f.p.Play(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gateEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("read-ahead for segment 4 never arrived")
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for framesOf() < beforeFrames+6000 {
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	releaseGate()
+
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		s, _ := f.p.GetState()
+		if s.SeekLineID == 12 && !s.Playing && s.Error != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read-ahead failure never settled: %+v", s)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	settledFrames := framesOf()
+	time.Sleep(1500 * time.Millisecond)
+	if got := framesOf(); got != settledFrames {
+		t.Fatalf("sink kept presenting after the failure settled: %d -> %d frames (state says stopped)", settledFrames, got)
+	}
+	s, _ := f.p.GetState()
+	if s.SeekLineOK {
+		if s.Position < 14*time.Second || s.Position > 16*time.Second {
+			t.Fatalf("confirmed jump position %v, want near 14s", s.Position)
+		}
+	} else if s.Position != before.Position {
+		t.Fatalf("rolled-back jump position %v, want confirmed %v", s.Position, before.Position)
+	}
+	streams := f.recordings(t)
+	seekLineMatchInOrder(t, streams, seekLineRef(f.a.decoded), f.a.rate, []time.Duration{14 * time.Second})
+	f.assertQueue(t, "A", 0)
+}
+
+// F5: measuring ambiguous segments for a line jump does network I/O; it
+// must not hold the transport or state locks, so Pause/GetState/Close stay
+// responsive while a measurement fetch is in flight.
+func TestSeekLineMeasurementOutsideLocks(t *testing.T) {
+	var groups []int
+	for i := 0; i < 12; i++ {
+		if i%2 == 0 {
+			groups = append(groups, 259)
+		} else {
+			groups = append(groups, 258)
+		}
+	}
+	f := newSeekLineFixture(t, false, groups, []int{100, 100}, 900)
+	f.p.streamer.mu.RLock()
+	st := f.p.streamer.streams[f.a.streamID]
+	f.p.streamer.mu.RUnlock()
+	if st == nil {
+		t.Fatal("fixture stream missing")
+	}
+	for i := range st.segments {
+		st.segments[i].duration = 6.0
+	}
+	st.totalDur = 72 * time.Second
+
+	entered := make(chan struct{}, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/seg9.aac" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			time.Sleep(1400 * time.Millisecond)
+		}
+		for i := range f.a.adts {
+			if r.URL.Path == fmt.Sprintf("/seg%d.aac", i) {
+				_, _ = w.Write(f.a.adts[i])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	st.baseURI = upstream.URL + "/"
+	clearAUCache := func() {
+		st.segAUMu.Lock()
+		st.segAU = make([]int64, len(st.segments))
+		st.segAUMu.Unlock()
+	}
+	clearAUCache()
+
+	initial := f.play(t, false)
+	gen := initial.Generation
+
+	done := make(chan error, 1)
+	go func() { done <- f.p.SeekLine(gen, 62*time.Second) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("measurement never fetched the delayed segment")
+	}
+	start := time.Now()
+	_ = f.p.Pause()
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("Pause blocked %v behind jump measurement", d)
+	}
+	start = time.Now()
+	s, _ := f.p.GetState()
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("GetState blocked %v behind jump measurement", d)
+	}
+	if s == nil {
+		t.Fatal("GetState returned nil")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("paused SeekLine after unblocked Pause: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SeekLine never returned after measurement")
+	}
+	s, _ = f.p.GetState()
+	if s.Playing || s.Position >= 10*time.Second {
+		t.Fatalf("paused jump state %+v, want still paused at the pre-jump position", s)
+	}
+
+	// Shutdown must also cancel an in-flight measurement instead of
+	// queueing behind it.
+	clearAUCache()
+	done2 := make(chan error, 1)
+	go func() { done2 <- f.p.SeekLine(gen, 62*time.Second) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second measurement never fetched the delayed segment")
+	}
+	start = time.Now()
+	_ = f.p.Close()
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("Close blocked %v behind jump measurement", d)
+	}
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatal("measurement cancelled by Close reported success")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled measurement never returned")
+	}
 }

@@ -946,3 +946,90 @@ func TestLyricsNilTrackThenReturnRestartsLookup(t *testing.T) {
 		t.Errorf("fetches = %d, want the cancelled one plus the restarted one", len(got))
 	}
 }
+
+// F3: a failed outcome for a superseded jump (a newer line jump owns the
+// burst) must be dropped silently — no raw host error on screen and no
+// reset of the newer seek, so its outcome still returns to follow.
+func TestLyricsSupersededSeekLineFailureDropped(t *testing.T) {
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+
+	pressLyricsKey(t, m, "down") // 14s bridge line
+	pressLyricsKey(t, m, "enter")
+	pressLyricsKey(t, m, "down") // 102s chorus two
+	pressLyricsKey(t, m, "enter")
+	_, targets, ids := lp.idCalls()
+	if len(ids) != 2 || targets[1] != 102*time.Second {
+		t.Fatalf("calls targets=%v ids=%v, want jumps to 14s then 102s", targets, ids)
+	}
+	m.seek.mu.Lock()
+	seqBefore := m.seek.seq
+	m.seek.mu.Unlock()
+
+	stale := lyricsPlayState("1", 12*time.Second, 7)
+	stale.SeekLineID = ids[0]
+	stale.SeekLineOK = false
+	stale.Error = "stream A: segment 3/4: fetch error"
+	m.Update(playerStateMsg(stale))
+
+	if m.errMsg != "" {
+		t.Fatalf("superseded failure surfaced raw error %q", m.errMsg)
+	}
+	m.seek.mu.Lock()
+	seqAfter := m.seek.seq
+	m.seek.mu.Unlock()
+	if seqAfter != seqBefore {
+		t.Fatalf("superseded failure reset the newest seek: seq %d -> %d", seqBefore, seqAfter)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "›") || strings.Contains(frame, "fetch error") {
+		t.Fatalf("superseded failure disturbed the browsing jump:\n%s", frame)
+	}
+
+	landed := lyricsPlayState("1", 102*time.Second, 7)
+	landed.SeekLineID = ids[1]
+	landed.SeekLineOK = true
+	m.Update(playerStateMsg(landed))
+	frame = auxFrame(m, 110, 32)
+	if strings.Contains(frame, "›") || strings.Contains(frame, "Enter jump") {
+		t.Errorf("newest jump outcome no longer returns to follow after the stale failure:\n%s", frame)
+	}
+}
+
+// F3: the same failed outcome arriving again (a repeated state broadcast,
+// e.g. after a volume change) stays one-shot: no raw error, the localized
+// stage retry survives and Enter still retries under a new host sequence.
+func TestLyricsRepeatedSeekLineFailureStaysLocalized(t *testing.T) {
+	lp := &lineSeekIDPlayer{mockPlayer: newMockPlayer()}
+	m := openChorusLyrics(t, lp)
+
+	pressLyricsKey(t, m, "down")
+	pressLyricsKey(t, m, "enter")
+	_, _, ids := lp.idCalls()
+	if len(ids) != 1 {
+		t.Fatalf("ids=%v, want one dispatched jump", ids)
+	}
+	failed := lyricsPlayState("1", 12*time.Second, 7)
+	failed.SeekLineID = ids[0]
+	failed.SeekLineOK = false
+	failed.Error = "stream A: segment 3/4: fetch error"
+	m.Update(playerStateMsg(failed))
+	if m.errMsg != "" {
+		t.Fatalf("matched failure surfaced raw error %q", m.errMsg)
+	}
+
+	m.Update(playerStateMsg(failed)) // repeated broadcast of the same outcome
+	if m.errMsg != "" {
+		t.Fatalf("repeated failure resurfaced raw error %q", m.errMsg)
+	}
+	frame := auxFrame(m, 110, 32)
+	if !strings.Contains(frame, "jump refused") || strings.Contains(frame, "fetch error") {
+		t.Errorf("repeated failure lost the localized retry:\n%s", frame)
+	}
+
+	pressLyricsKey(t, m, "enter")
+	_, targets, ids2 := lp.idCalls()
+	if len(targets) != 2 || targets[1] != 14*time.Second || ids2[1] == ids[0] {
+		t.Fatalf("retry after repeated failure = targets %v ids %v, want a second 14s jump under a new seq", targets, ids2)
+	}
+}

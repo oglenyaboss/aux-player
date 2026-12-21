@@ -473,46 +473,64 @@ func seekLineManifestFor(segments []segmentRef, duration time.Duration, rate int
 	return manifest, nil
 }
 
-// measuredSeekLineManifest resolves AU boundaries for a line jump: segments
-// whose EXTINF pins the AU count (within 0.06 AU of an integer) keep the
-// rounded estimate, ambiguous ones are measured from the actual ADTS
-// frames (cached on the trackStream once served or fetched here). It
-// returns the segment holding startAU and that segment's measured start.
-func (s *StreamServer) measuredSeekLineSegment(st *trackStream, startAU int64, rate int, est automixManifest) (int, int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+// measuredSeekLineBounds resolves AU boundaries for a line jump:
+// segments whose EXTINF pins the AU count (within 0.06 AU of an integer)
+// keep the rounded estimate, ambiguous ones are measured from the actual
+// ADTS frames (cached on the trackStream once served or fetched here).
+// It accumulates bounds from the first segment until startAU falls
+// inside the segment just measured, or every segment is measured;
+// pass math.MaxInt64 to measure the whole track. The returned bounds
+// always start at 0 and are partial exactly when startAU was found.
+// Fetching follows ctx (bounded to 15 s), so callers must not hold the
+// player locks across it.
+func (s *StreamServer) measuredSeekLineBounds(ctx context.Context, st *trackStream, startAU int64, rate int, est automixManifest) ([]int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	client := &http.Client{Timeout: 15 * time.Second}
+	bounds := make([]int64, 1, len(st.segments)+1)
 	bound := int64(0)
 	for i := range st.segments {
 		count, ok := st.segmentAUCount(i)
 		if !ok {
-			est := est.bounds[i+1] - est.bounds[i]
+			estCount := est.bounds[i+1] - est.bounds[i]
 			exact := st.segments[i].duration * float64(rate) / automixFramesPerAU
 			switch {
-			case math.Abs(exact-float64(est)) <= 0.06:
-				count = est
+			case math.Abs(exact-float64(estCount)) <= 0.06:
+				count = estCount
 				st.storeSegmentAU(i, count)
 			case s == nil:
-				count = est
+				count = estCount
 			default:
 				data, _, err := s.readSegment(ctx, client, st, i, 0)
 				if err != nil {
-					return 0, 0, err
+					return bounds, err
 				}
 				frames, err := scanAutomixADTS(data, rate, 0)
 				if err != nil {
-					return 0, 0, err
+					return bounds, err
 				}
 				count = int64(len(frames))
 				st.storeSegmentAU(i, count)
 			}
 		}
-		if startAU < bound+count {
-			return i, bound, nil
-		}
 		bound += count
+		bounds = append(bounds, bound)
+		if startAU < bound {
+			return bounds, nil
+		}
 	}
-	return 0, 0, errors.New("automix: AU outside manifest")
+	return bounds, nil
+}
+
+// seekLineSegmentForAU finds the segment holding au within measured
+// cumulative AU bounds.
+func seekLineSegmentForAU(bounds []int64, au int64) (int, error) {
+	for i := range bounds {
+		if au < bounds[i] {
+			return i - 1, nil
+		}
+	}
+	return 0, errors.New("automix: AU outside manifest")
 }
 
 // SeekTarget resolves a target playback timestamp into the starting HLS segment
