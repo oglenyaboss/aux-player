@@ -254,7 +254,7 @@ func (m *Model) labelKeys() (cur, prev string, wipe float64) {
 		if s.fillAt < 0 || m.t < s.landAt {
 			continue
 		}
-		prev, cur = cur, s.tr.Key()
+		prev, cur = cur, s.tr.coverKey()
 		wipe = easeOut(prog(m.t, s.landAt, 0.6))
 	}
 	return
@@ -268,7 +268,7 @@ func (m *Model) drawScan(f *fb) {
 	for i := range m.stacked() {
 		top := g.dv
 		top.cy -= stackZ(i) * math.Sin(top.tilt) * top.R
-		m.drawVinyl(f, top, m.slots[i].tr.Key(), m.spin-m.seatSpin, 1, 0)
+		m.drawVinyl(f, top, m.slots[i].tr.coverKey(), m.spin-m.seatSpin, 1, 0)
 	}
 	m.drawTonearm(f, g.dv)
 	m.drawScanPanel(f, g)
@@ -384,12 +384,12 @@ func (m *Model) drawDeck(f *fb, dv discView) {
 func (m *Model) vinylCol(key string) col {
 	var t Track
 	for _, c := range m.cands {
-		if c.tr.Key() == key {
+		if c.tr.coverKey() == key {
 			t = c.tr
 		}
 	}
 	for _, s := range m.slots {
-		if s.tr.Key() == key {
+		if s.tr.coverKey() == key {
 			t = s.tr
 		}
 	}
@@ -591,7 +591,7 @@ func (m *Model) drawCarry(f *fb, g scanGeom) {
 	e := easeInOut(p)
 	v := discView{cx: lerpf(from.cx, to.cx, e), cy: lerpf(from.cy, to.cy, e) - math.Sin(math.Pi*e)*to.R*0.12,
 		R: lerpf(from.R, to.R, e), tilt: lerpf(0, to.tilt, smooth(e)), focal: ttFocal}
-	m.drawVinyl(f, v, c.tr.Key(), 0, 1, 0)
+	m.drawVinyl(f, v, c.tr.coverKey(), 0, 1, 0)
 }
 
 func (m *Model) drawScanPanel(f *fb, g scanGeom) {
@@ -654,12 +654,12 @@ func (m *Model) drawAudition(f *fb, c *cand, x, y, w, cs int, g scanGeom) {
 	if keeper {
 		a *= 1 - smooth(prog(u, slideAt+slideLen, 0.5))
 		if p := prog(u, slideAt, slideLen); p > 0 && p < 1 {
-			m.drawVinyl(f, m.sleeveDisc(g, p), c.tr.Key(), 0, 1, 0)
+			m.drawVinyl(f, m.sleeveDisc(g, p), c.tr.coverKey(), 0, 1, 0)
 		}
 	}
 	if a > 0 {
-		cov := m.cover(c.tr.Key(), cs, cs)
-		_, real := m.covers[c.tr.Key()]
+		cov := m.cover(c.tr.coverKey(), cs, cs)
+		_, real := m.covers[c.tr.coverKey()]
 		for py := range cs {
 			f.pixel(x+cs, y*2+py+1, f.pixelAt(x+cs, y*2+py+1).mul(1-0.45*a))
 		}
@@ -763,7 +763,7 @@ func (m *Model) drawSide(f *fb, x, y, w, limit int) int {
 			y++
 			continue
 		}
-		g := m.cover(s.tr.Key(), 2, 2)
+		g := m.cover(s.tr.coverKey(), 2, 2)
 		for py := range 2 {
 			for px := range 2 {
 				f.pixel(x+px, y*2+py, g.at(px, py))

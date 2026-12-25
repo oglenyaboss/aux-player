@@ -132,7 +132,7 @@ func yeezusSpin(m *Model) float64 {
 // the turn would bring the tape of the cover onto the disc the opposite side shows;
 // under the tape the edge of the case repeats the row just above it.
 func yeezusCase(m *Model, f *fb, b yeezusBox) {
-	cg := m.cover(m.curTrack().Key(), b.cs, b.cs)
+	cg := m.cover(m.curTrack().coverKey(), b.cs, b.cs)
 	s := yeezusSpin(m)
 	n := float64(b.cs)
 	for py := b.cy; py < b.cy+b.cs; py++ {

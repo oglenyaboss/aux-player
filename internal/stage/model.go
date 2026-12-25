@@ -12,20 +12,31 @@ import (
 	"unicode"
 )
 
-// Track is one song on the screen; Key is its identity for covers, themes and the queue.
+// Track is one song on the screen; Key is its identity for the queue, ArtworkKey
+// the identity of the cover it shares with other tracks of one album.
 type Track struct {
 	ID, Artist, Title, Why string
 	Album                  string
+	ArtworkKey             string
 	Released               string  // release date as Apple gives it: "2020-12-25"
 	Dur                    float64 // seconds
 }
 
-// Key: ID when set, otherwise Artist + " " + Title. Covers, themes and queue slots are keyed by it.
+// Key: ID when set, otherwise Artist + " " + Title. Queue slots and egg rules are keyed by it.
 func (t Track) Key() string {
 	if t.ID != "" {
 		return t.ID
 	}
 	return t.Artist + " " + t.Title
+}
+
+// coverKey is the key of the artwork to draw: an album's row key when the track
+// belongs to one with known artwork, its own key otherwise.
+func (t Track) coverKey() string {
+	if t.ArtworkKey != "" {
+		return t.ArtworkKey
+	}
+	return t.Key()
 }
 
 // Question is a warm-up card or a mid-stream toast question.
@@ -545,7 +556,7 @@ func (m *Model) SetCover(key string, img image.Image) {
 	}
 	delete(m.themes, key)
 	m.evictCovers()
-	if m.ph == PhPlay && len(m.queue) > 0 && key == m.curTrack().Key() {
+	if m.ph == PhPlay && len(m.queue) > 0 && key == m.curTrack().coverKey() {
 		m.to = m.themeFor(*m.curTrack())
 	}
 }
@@ -1144,16 +1155,18 @@ func (m *Model) toPlay() bool {
 
 func (m *Model) curTrack() *Track { return &m.queue[m.cur] }
 
-// themeFor derives the track's palette once and caches it; SetCover drops the cache.
+// themeFor caches the cover palette by artwork key; an egg's own theme stays a
+// per-track override and never enters the shared cache. SetCover drops the palette.
 func (m *Model) themeFor(t Track) theme {
-	if th, ok := m.themes[t.Key()]; ok {
-		return th
+	k := t.coverKey()
+	th, ok := m.themes[k]
+	if !ok {
+		th = themeOf(m.cover(k, 24, 24))
+		m.themes[k] = th
 	}
-	th := themeOf(m.cover(t.Key(), 24, 24))
 	if e := m.eggOf(t); e != nil && e.theme != nil {
-		th = *e.theme
+		return *e.theme
 	}
-	m.themes[t.Key()] = th
 	return th
 }
 

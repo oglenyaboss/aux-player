@@ -825,25 +825,11 @@ func (m *Model) mlEnter() {
 			return
 		}
 		if l.it.Kind != MusicSong {
-			if m.mlPlaysAll(l.it) {
-				m.send(MusicPlayAll{Item: l.it})
-				return
-			}
 			m.mlPushColl(l.it)
 			return
 		}
 		m.mlPlay(l)
 	}
-}
-
-// mlPlaysAll is whether enter starts the row as a whole: an album of the search,
-// the top result included, or of the artist shelves instead of its tracklist.
-// A library album still opens.
-func (m *Model) mlPlaysAll(it MusicItem) bool {
-	if it.Kind != MusicAlbum {
-		return false
-	}
-	return m.mu.list.query != "" || m.artistRoot()
 }
 
 // mlPlay sends the row to the host: a song of a collection plays with it, a song of a
@@ -1526,6 +1512,15 @@ func (m *Model) mlDrawHero(f *fb, x, y, w int, l mlLine, sel bool) {
 		f.text(tx, y+1, trunc(it.Artist, room), dfg)
 	}
 	sub := it.Sub
+	if it.Shelf == ArtistLatestRelease {
+		sub = l.note
+		if acc := mlAccessory(it); acc != "" {
+			if sub != "" {
+				sub += " · "
+			}
+			sub += acc
+		}
+	}
 	if it.Kind == MusicSong {
 		sub = tr("песня", "song") + " · " + fmtDur(it.Dur)
 	} else if sub == "" {
@@ -1740,11 +1735,7 @@ func (m *Model) mlBarCaps() [][2]string {
 	case l.kind == mlMore:
 		caps = append(caps, [2]string{"↵", tr("показать все", "show all")})
 	case l.kind == mlEntry || (l.kind == mlSong && l.it.Kind != MusicSong) || (l.kind == mlTile && l.it.Kind != MusicSong):
-		label := tr("открыть", "open")
-		if m.mlPlaysAll(l.it) {
-			label = tr("играть всё", "play all")
-		}
-		caps = append(caps, [2]string{"↵", label})
+		caps = append(caps, [2]string{"↵", tr("открыть", "open")})
 	default:
 		caps = append(caps, [2]string{"↵", tr("играть", "play")})
 	}

@@ -184,12 +184,17 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 		}
 		frame := musicFrame(m, 0.4)
 		for _, want := range []string{
-			"artist playlists", "Travis Scott Essentials", "essential albums", "ASTROWORLD",
+			"latest release", "artist playlists", "Travis Scott Essentials", "essential albums", "ASTROWORLD",
 			"albums", "UTOPIA", "Apple Music Hip-Hop",
 		} {
 			if !strings.Contains(frame, want) {
 				t.Errorf("the artist scene loses %q:\n%s", want, frame)
 			}
+		}
+		latest := strings.Index(frame, "latest release")
+		playlists := strings.Index(frame, "artist playlists")
+		if latest < 0 || playlists < 0 || latest > playlists {
+			t.Fatalf("latest release at %d, artist playlists at %d; want the release first:\n%s", latest, playlists, frame)
 		}
 		if got := m.vibeAIP.m.artURL["549236696"]; got != "https://example.test/detail.jpg" {
 			t.Fatalf("detail artwork = %q, want the detail portrait", got)
@@ -199,6 +204,9 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 		}
 		if !strings.Contains(frame, "2018 · album · 17") {
 			t.Errorf("ASTROWORLD loses its year and count, or repeats the kind:\n%s", frame)
+		}
+		if !strings.Contains(frame, "2023 · album · 19") {
+			t.Errorf("the featured UTOPIA card loses its year and count:\n%s", frame)
 		}
 		if strings.Contains(frame, "album · album") {
 			t.Errorf("an artist album row repeats the kind:\n%s", frame)
@@ -250,8 +258,8 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 }
 
 // R3: a catalog playlist keeps its own loader and no playback, two esc keys walk
-// back to the artist and the original search, and an album uses the shared loader
-// and play-all queue.
+// back to the artist and the original search, and albums open without playback
+// while the menu's Play All still queues them.
 func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 	t.Run("playlist", func(t *testing.T) {
 		p := artistTestProvider()
@@ -259,6 +267,7 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 		musicFeed(t, m, press(m, "ctrl+o"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
+		musicFeed(t, m, press(m, "down"))
 		musicFeed(t, m, press(m, "enter"))
 
 		if !p.called("GetCatalogPlaylistTracks:pl.essentials") {
@@ -295,6 +304,7 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 		musicFeed(t, m, press(m, "down"))
+		musicFeed(t, m, press(m, "down"))
 		musicFeed(t, m, press(m, "enter"))
 
 		if !p.called("GetCatalogPlaylistTracks:pl.video") {
@@ -308,16 +318,58 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 		}
 	})
 
-	t.Run("album", func(t *testing.T) {
+	artistAlbum := func(t *testing.T, action func(*Model)) (*artistProvider, *Model, *mockPlayer) {
+		t.Helper()
 		p := artistTestProvider()
 		m, mp := artistTestModel(t, p)
 		musicFeed(t, m, press(m, "ctrl+o"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
-		for range 3 {
-			musicFeed(t, m, press(m, "down"))
+		action(m)
+		return p, m, mp
+	}
+
+	t.Run("album shelf", func(t *testing.T) {
+		p, m, mp := artistAlbum(t, func(m *Model) {
+			for range 3 {
+				musicFeed(t, m, press(m, "down"))
+			}
+			musicFeed(t, m, press(m, "enter"))
+		})
+
+		if !p.called("GetAlbumTracks:1699712635") {
+			t.Fatalf("provider calls = %v, want the catalog album tracks", p.calls)
 		}
-		musicFeed(t, m, press(m, "enter"))
+		if len(mp.setQueueIDs) != 0 {
+			t.Fatalf("setQueueIDs = %v, want no playback", mp.setQueueIDs)
+		}
+		if frame := musicFrame(m, 0.3); !strings.Contains(frame, "HYAENA") || !strings.Contains(frame, "THANK GOD") {
+			t.Fatalf("the album tracks are missing:\n%s", frame)
+		}
+	})
+
+	t.Run("latest release", func(t *testing.T) {
+		p, m, mp := artistAlbum(t, func(m *Model) {
+			musicFeed(t, m, press(m, "enter"))
+		})
+
+		if !p.called("GetAlbumTracks:1699712635") {
+			t.Fatalf("provider calls = %v, want the catalog album tracks", p.calls)
+		}
+		if len(mp.setQueueIDs) != 0 {
+			t.Fatalf("setQueueIDs = %v, want no playback from the release card", mp.setQueueIDs)
+		}
+		if frame := musicFrame(m, 0.3); !strings.Contains(frame, "HYAENA") || !strings.Contains(frame, "THANK GOD") {
+			t.Fatalf("the release card did not open its tracks:\n%s", frame)
+		}
+	})
+
+	t.Run("play all", func(t *testing.T) {
+		p, _, mp := artistAlbum(t, func(m *Model) {
+			musicFeed(t, m, press(m, "ctrl+k"))
+			musicFeed(t, m, press(m, "down"))
+			musicFeed(t, m, press(m, "enter"))
+		})
 
 		if !p.called("GetAlbumTracks:1699712635") {
 			t.Fatalf("provider calls = %v, want the catalog album tracks", p.calls)

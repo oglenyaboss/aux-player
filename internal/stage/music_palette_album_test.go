@@ -30,23 +30,33 @@ func mlSelectRow(t *testing.T, m *Model, id string) {
 	t.Fatalf("no row %q in the list", id)
 }
 
-// R1: enter on an album of the search starts the whole album, the top result
-// included, and never queues it.
-func TestPaletteSearchAlbumEnterPlaysAll(t *testing.T) {
+// mlPlayAllFromMenu takes the second action of the album menu after Open.
+func mlPlayAllFromMenu(m *Model) {
+	m.Key("ctrl+k", "")
+	m.Key("down", "")
+	m.Key("enter", "")
+}
+
+// R1: enter on an album of the search opens its tracks, the top result included,
+// and never plays it. The menu's Play All still starts the whole album.
+func TestPaletteSearchAlbumEnterOpens(t *testing.T) {
 	m, r := mlSearchSetup(t, "bl")
 	if l, ok := m.mlSelected(); !ok || l.it.ID != "alb-blonde" {
 		t.Fatalf("selection = %+v, want the Blonde hero", l)
 	}
 	m.Key("enter", "")
-	alls := recorded[MusicPlayAll](r)
-	if len(alls) != 1 || alls[0].Item.ID != "alb-blonde" {
-		t.Fatalf("play all = %+v, want MusicPlayAll{alb-blonde}", r.acts)
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.ID != "alb-blonde" {
+		t.Fatalf("load = %+v, want the tracks of Blonde", load)
 	}
 	if got := recorded[MusicAppend](r); len(got) != 0 {
 		t.Errorf("enter queued %+v, want no append", got)
 	}
 	if got := recorded[MusicPlay](r); len(got) != 0 {
-		t.Errorf("enter played %+v, want the play-all action alone", got)
+		t.Errorf("enter played %+v, want no playback", got)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("enter played all %+v, want no playback", got)
 	}
 
 	rows := []MusicItem{
@@ -57,12 +67,30 @@ func TestPaletteSearchAlbumEnterPlaysAll(t *testing.T) {
 	m2, r2 := mlSearchWithRows(t, "bl", rows)
 	mlSelectRow(t, m2, "alb-deluxe")
 	m2.Key("enter", "")
-	alls = recorded[MusicPlayAll](r2)
-	if len(alls) != 1 || alls[0].Item.ID != "alb-deluxe" {
-		t.Fatalf("play all = %+v, want the album of the row under the highlight", r2.acts)
+	load = mlLastLoad(t, r2)
+	if load.Parent == nil || load.Parent.ID != "alb-deluxe" {
+		t.Fatalf("load = %+v, want the tracks of the highlighted album", load)
 	}
 	if got := recorded[MusicAppend](r2); len(got) != 0 {
 		t.Errorf("enter queued %+v, want no append", got)
+	}
+	if got := recorded[MusicPlayAll](r2); len(got) != 0 {
+		t.Errorf("enter played all %+v, want no playback", got)
+	}
+
+	m3, r3 := mlSearchSetup(t, "bl")
+	mlPlayAllFromMenu(m3)
+	alls := recorded[MusicPlayAll](r3)
+	if len(alls) != 1 || alls[0].Item.ID != "alb-blonde" {
+		t.Fatalf("play all = %+v, want MusicPlayAll{alb-blonde}", r3.acts)
+	}
+
+	m4, r4 := mlSearchWithRows(t, "bl", rows)
+	mlSelectRow(t, m4, "alb-deluxe")
+	mlPlayAllFromMenu(m4)
+	alls = recorded[MusicPlayAll](r4)
+	if len(alls) != 1 || alls[0].Item.ID != "alb-deluxe" {
+		t.Fatalf("play all = %+v, want the album of the row under the highlight", r4.acts)
 	}
 }
 
@@ -267,12 +295,15 @@ func TestPaletteSearchAlbumBackRestoresResults(t *testing.T) {
 	}
 
 	m.Key("enter", "")
-	alls := recorded[MusicPlayAll](r)
-	if len(alls) != 1 || alls[0].Item.ID != "alb-blonde" {
-		t.Fatalf("play all = %+v, want MusicPlayAll{alb-blonde}", r.acts)
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.ID != "alb-blonde" {
+		t.Fatalf("load = %+v, want the tracks of the bl search album", load)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("enter played all %+v, want no playback", got)
 	}
 	if got := recorded[MusicPlay](r); len(got) != 0 {
-		t.Errorf("enter played %+v, want the album of the bl search", got)
+		t.Errorf("enter played %+v, want no playback", got)
 	}
 }
 
@@ -306,15 +337,18 @@ func TestPaletteSearchAlbumBackDropsLateSearch(t *testing.T) {
 	}
 
 	m.Key("enter", "")
-	alls := recorded[MusicPlayAll](r)
-	if len(alls) != 1 || alls[0].Item.ID != "alb-blonde" {
-		t.Fatalf("play all = %+v, want MusicPlayAll{alb-blonde}", r.acts)
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.ID != "alb-blonde" {
+		t.Fatalf("load = %+v, want the tracks of the bl search album", load)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("enter played all %+v, want no playback", got)
 	}
 }
 
-// R4: the bar names the new default on a search album, the old one elsewhere, and
-// the album menu still offers both actions in either language.
-func TestPaletteBarNamesSearchAlbumDefault(t *testing.T) {
+// R4: the bar names the open default on every album, and the album menu still
+// offers both actions in either language.
+func TestPaletteBarNamesAlbumOpenDefault(t *testing.T) {
 	t.Run("en", func(t *testing.T) {
 		m, r := paletteSetup(t, 160, 45, "palette")
 		m.JumpPlay(threeTracks(), 0, 0)
@@ -324,11 +358,11 @@ func TestPaletteBarNamesSearchAlbumDefault(t *testing.T) {
 		steps(m, 0.4)
 		m.MusicRows(mlLastLoad(t, r).Gen, mlBlondeRows(), "")
 		frame := stripANSI(m.View())
-		if !strings.Contains(frame, "play all") {
-			t.Errorf("the bar of a search album has no play all:\n%s", frame)
+		if !strings.Contains(frame, "open") {
+			t.Errorf("the bar of a search album has no open:\n%s", frame)
 		}
-		if strings.Contains(frame, "open") {
-			t.Errorf("the bar of a search album still says open:\n%s", frame)
+		if strings.Contains(frame, "play all") {
+			t.Errorf("the bar of a search album still says play all:\n%s", frame)
 		}
 		m.Key("ctrl+k", "")
 		frame = stripANSI(m.View())
@@ -348,11 +382,11 @@ func TestPaletteBarNamesSearchAlbumDefault(t *testing.T) {
 	t.Run("ru", func(t *testing.T) {
 		m, _ := mlSearchSetup(t, "bl")
 		frame := stripANSI(m.View())
-		if !strings.Contains(frame, "играть всё") {
-			t.Errorf("the bar of a search album has no играть всё:\n%s", frame)
+		if !strings.Contains(frame, "открыть") {
+			t.Errorf("the bar of a search album has no открыть:\n%s", frame)
 		}
-		if strings.Contains(frame, "открыть") {
-			t.Errorf("the bar of a search album still says открыть:\n%s", frame)
+		if strings.Contains(frame, "играть всё") {
+			t.Errorf("the bar of a search album still says играть всё:\n%s", frame)
 		}
 		m.Key("ctrl+k", "")
 		frame = stripANSI(m.View())

@@ -107,10 +107,10 @@ func (m *Model) evictCovers() {
 	}
 }
 
-// queuedKey reports whether a track in the queue carries the key.
+// queuedKey reports whether a track in the queue plays the cover under the key.
 func (m *Model) queuedKey(k string) bool {
 	for _, t := range m.queue {
-		if t.Key() == k {
+		if t.coverKey() == k {
 			return true
 		}
 	}

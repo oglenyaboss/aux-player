@@ -174,9 +174,19 @@ func TestPaletteSearchHeroActions(t *testing.T) {
 
 	m2, r2 := mlSearchSetup(t, "bl")
 	m2.Key("enter", "")
-	alls := recorded[MusicPlayAll](r2)
-	if len(alls) != 1 || alls[0].Item.Title != "Blonde" || len(recorded[MusicAppend](r2)) != 0 {
-		t.Fatalf("play all = %+v, want the whole Blonde and no append", r2.acts)
+	load := mlLastLoad(t, r2)
+	if load.Parent == nil || load.Parent.Title != "Blonde" {
+		t.Fatalf("load = %+v, want the Blonde tracks", r2.acts)
+	}
+	if got := recorded[MusicPlayAll](r2); len(got) != 0 {
+		t.Fatalf("enter played all %+v, want no playback", r2.acts)
+	}
+
+	m4, r4 := mlSearchSetup(t, "bl")
+	mlPlayAllFromMenu(m4)
+	alls := recorded[MusicPlayAll](r4)
+	if len(alls) != 1 || alls[0].Item.Title != "Blonde" || len(recorded[MusicAppend](r4)) != 0 {
+		t.Fatalf("play all = %+v, want the whole Blonde and no append", r4.acts)
 	}
 
 	m3, r3 := mlSearchSetup(t, "song 3")

@@ -353,11 +353,7 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 					m.vibeAI.followSongs = append(m.vibeAI.followSongs, vibeai.Song{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album})
 				}
 			}
-			cards := make([]stage.Track, len(tracks))
-			for i, t := range tracks {
-				cards[i] = musicStageTrack(t)
-			}
-			st.PortionDone(cards, "")
+			st.PortionDone(m.musicStageTracks(tracks, &msg.item), "")
 		} else {
 			cmd = m.musicPlayTracks(tracks, &msg.item)
 		}
@@ -377,10 +373,7 @@ func (m *Model) musicPlayTracks(tracks []provider.Track, from *stage.MusicItem) 
 	m.cancelVibeAI()
 	cmd := m.setQueue(tracks)
 	m.musicLast = &musicSelection{tracks: tracks, from: from}
-	cards := make([]stage.Track, len(tracks))
-	for i, t := range tracks {
-		cards[i] = musicStageTrack(t)
-	}
+	cards := m.musicStageTracks(tracks, from)
 	st := m.vibeAIP.m.st
 	st.JumpPlay(cards, 0, 0)
 	st.MusicNotice(stage.Tr("играет: ", "playing: ") + tracks[0].Title)
@@ -449,6 +442,28 @@ func musicFollowText(tracks []provider.Track, from *stage.MusicItem) string {
 
 func musicStageTrack(t provider.Track) stage.Track {
 	return stage.Track{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album, Dur: t.Duration.Seconds()}
+}
+
+// musicStageTracks builds playback cards. Tracks of an album whose cover the
+// screen already knows share its artwork key; otherwise each track's own URL is
+// registered for the key the stage will draw. Playback IDs stay unchanged.
+func (m *Model) musicStageTracks(tracks []provider.Track, from *stage.MusicItem) []stage.Track {
+	cards := make([]stage.Track, len(tracks))
+	v := m.vibeAIP.m
+	var artKey string
+	if from != nil && from.Kind == stage.MusicAlbum && from.ID != "" {
+		if u, ok := v.artURL[from.ID]; ok && u != "" {
+			artKey = from.ID
+		}
+	}
+	for i, t := range tracks {
+		cards[i] = musicStageTrack(t)
+		cards[i].ArtworkKey = artKey
+		if artKey == "" {
+			v.noteArt(PlaybackID(t), t.ArtworkURL)
+		}
+	}
+	return cards
 }
 
 // musicTrackFor is the provider track behind a row: the one its load brought, or a

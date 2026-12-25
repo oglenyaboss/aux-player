@@ -445,7 +445,8 @@ func TestMusicPlaySearchAlbum(t *testing.T) {
 		{"catalog order", []provider.Track{{ID: "201", Title: "Nikes"}, {ID: "202", Title: "Ivy"}}, []string{"201", "202"}, "playing: Nikes"},
 		{"empty album", nil, nil, "no playable tracks"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		searchAlbum := func(t *testing.T) (*musicProvider, *Model, *mockPlayer) {
+			t.Helper()
 			p := newMusicProvider()
 			p.searchRes.Albums[0].ID = "555"
 			p.collTracks["555"] = tc.tracks
@@ -454,6 +455,24 @@ func TestMusicPlaySearchAlbum(t *testing.T) {
 			musicFeed(t, m, press(m, "b"))
 			m.vibeAIP.m.st.Step(0.4)
 			musicFeed(t, m, m.vibeAIP.m.flush())
+			return p, m, mp
+		}
+
+		t.Run(tc.name+"/enter opens", func(t *testing.T) {
+			p, m, mp := searchAlbum(t)
+			if frame := musicFrame(m, 0.2); !strings.Contains(frame, "open") {
+				t.Fatalf("the search album bar does not say open:\n%s", frame)
+			}
+			musicFeed(t, m, press(m, "enter"))
+			if !p.called("GetAlbumTracks:555") || len(mp.setQueueIDs) != 0 {
+				t.Fatalf("calls = %v, queue = %v; want catalog album 555 opened with no playback", p.calls, mp.setQueueIDs)
+			}
+		})
+
+		t.Run(tc.name+"/play all", func(t *testing.T) {
+			p, m, mp := searchAlbum(t)
+			musicFeed(t, m, press(m, "ctrl+k"))
+			musicFeed(t, m, press(m, "down"))
 			musicFeed(t, m, press(m, "enter"))
 			if !p.called("GetAlbumTracks:555") || !slices.Equal(mp.setQueueIDs, tc.queue) {
 				t.Fatalf("calls = %v, queue = %v; want catalog album 555 and queue %v", p.calls, mp.setQueueIDs, tc.queue)

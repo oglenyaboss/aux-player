@@ -163,7 +163,7 @@ func mbdtfPainting(t Track) string {
 // mbdtfCanvasOf is the grid inside the frame: a painting, or the track cover for the mosaic.
 func mbdtfCanvasOf(m *Model, name string, n int) *pixgrid {
 	if name == "" {
-		return m.cover(m.curTrack().Key(), 200, 200)
+		return m.cover(m.curTrack().coverKey(), 200, 200)
 	}
 	key := "egg:mbdtf-" + name
 	if _, ok := m.covers[key]; !ok {

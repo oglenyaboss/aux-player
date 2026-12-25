@@ -39,9 +39,9 @@ func artistShelfLabel(s ArtistShelf) string {
 }
 
 var artistShelfOrder = [...]ArtistShelf{
+	ArtistLatestRelease,
 	ArtistFeaturedPlaylists,
 	ArtistFeaturedAlbums,
-	ArtistLatestRelease,
 	ArtistTopSongs,
 	ArtistAlbums,
 	ArtistSingles,
@@ -65,8 +65,12 @@ func (m *Model) mlArtistLines(c mlState) []mlLine {
 			out = append(out, mlLine{kind: mlGap, h: 1})
 		}
 		out = append(out, mlLine{kind: mlHead, h: 1, text: artistShelfLabel(shelf)})
-		for _, i := range rows {
-			out = append(out, mlLine{kind: mlSong, h: m.mlRowH(), it: c.items[i], pos: i, note: c.items[i].Sub})
+		for j, i := range rows {
+			line := mlLine{kind: mlSong, h: m.mlRowH(), it: c.items[i], pos: i, note: c.items[i].Sub}
+			if shelf == ArtistLatestRelease && j == 0 {
+				line.h, line.hero = m.mlHeroH(), true
+			}
+			out = append(out, line)
 		}
 	}
 	if len(out) == 0 {

@@ -87,11 +87,12 @@ func (m *Model) backdrop(f *fb) {
 	var e *egg
 	if f.w > 0 && f.h > 0 {
 		if m.ph == phPlay && m.queue != nil {
-			curGrid = m.cover(m.queue[m.cur].Key(), 6, 6)
-			if m.prev != m.cur {
-				prevGrid = m.cover(m.queue[m.prev].Key(), 6, 6)
+			cur := m.queue[m.cur]
+			curGrid = m.cover(cur.coverKey(), 6, 6)
+			if m.prev != m.cur && m.queue[m.prev].coverKey() != cur.coverKey() {
+				prevGrid = m.cover(m.queue[m.prev].coverKey(), 6, 6)
 			}
-			e = m.eggOf(*m.curTrack())
+			e = m.eggOf(cur)
 		}
 		if cutKey != "" {
 			cutGrid = m.cover(cutKey, 6, 6)
@@ -500,7 +501,7 @@ func (m *Model) drawTrackOptions(f *fb, q Question, x, y, w int, ca float64) {
 		}
 		cx := x + 3 + i*(colW+2)
 		ox := cx + (colW-cw)/2
-		g := m.cover(tk.Key(), cw, 2*ch)
+		g := m.cover(tk.coverKey(), cw, 2*ch)
 		for py := 0; py < 2*ch; py++ {
 			for px := range cw {
 				f.pixel(ox+px, (y+4)*2+py, g.at(px, py).mul(oa*(0.5+0.5*hl)))
@@ -549,7 +550,7 @@ func (m *Model) drawTrackList(f *fb, q Question, x, y, w int) {
 		if hl > 0.05 {
 			f.fade(x+2, ry, "▌", m.th.a1, hl*oa, false)
 		}
-		g := m.cover(tk.Key(), 4, 4)
+		g := m.cover(tk.coverKey(), 4, 4)
 		for py := range 4 {
 			for px := range 4 {
 				f.pixel(x+3+px, ry*2+py, g.at(px, py).mul(oa*(0.5+0.5*hl)))
@@ -748,7 +749,7 @@ func (m *Model) drawPlay(f *fb) {
 			if m.queueT > 0 {
 				rp = prog(m.t-m.queueT, 0.08*float64(k), 0.4)
 			}
-			tg := m.cover(next.Key(), 4, 4)
+			tg := m.cover(next.coverKey(), 4, 4)
 			for yy := range 4 {
 				for xx := range 4 {
 					if hash(xx, yy, k) < rp {
@@ -851,7 +852,7 @@ func (m *Model) drawNextStrip(f *fb, x, y, pw int) {
 			}
 		}
 		if i < len(n.gone) && d < 1 {
-			g := m.cover(n.gone[i].Key(), 4, 4)
+			g := m.cover(n.gone[i].coverKey(), 4, 4)
 			for yy := range 4 {
 				for xx := range 4 {
 					if hash(xx, yy, i+23) >= d {
@@ -865,7 +866,7 @@ func (m *Model) drawNextStrip(f *fb, x, y, pw int) {
 			if n.state == nextReady {
 				b = 0.7 + 0.15*easeOut(prog(m.t-n.at, 0, 0.4))
 			}
-			g := m.cover(n.tracks[i].Key(), 4, 4)
+			g := m.cover(n.tracks[i].coverKey(), 4, 4)
 			rp := prog(m.t-n.born[i], 0, 0.5)
 			for yy := range 4 {
 				for xx := range 4 {
@@ -915,12 +916,16 @@ func (m *Model) coverHalo(f *fb, key string, cx, cy, cw, ch int, k float64, clip
 
 // drawCover lays the cover into its box over a glow of its own colours.
 func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) {
-	m.coverHalo(f, tk.Key(), g.cx, g.cy, g.cw, g.ch, (0.4+0.6*reveal)*(1-m.pause), [4]int{0, 0, f.w, f.h})
+	sameArt := m.prev != m.cur && m.queue[m.prev].coverKey() == tk.coverKey()
+	if sameArt {
+		reveal = 1
+	}
+	m.coverHalo(f, tk.coverKey(), g.cx, g.cy, g.cw, g.ch, (0.4+0.6*reveal)*(1-m.pause), [4]int{0, 0, f.w, f.h})
 
-	cov := m.cover(tk.Key(), g.cw, g.ch*2)
+	cov := m.cover(tk.coverKey(), g.cw, g.ch*2)
 	var prev *pixgrid
-	if m.prev != m.cur {
-		prev = m.cover(m.queue[m.prev].Key(), g.cw, g.ch*2)
+	if m.prev != m.cur && !sameArt {
+		prev = m.cover(m.queue[m.prev].coverKey(), g.cw, g.ch*2)
 	}
 	skip := 0.0
 	if m.skipT > 0 {
@@ -935,7 +940,7 @@ func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) 
 				if e != nil && e.cover != nil {
 					c = e.cover(m, cov.at, px, py)
 				}
-				if es := reveal - thr; es >= 0 && es < 0.05 && reveal < 1 {
+				if es := reveal - thr; !sameArt && es >= 0 && es < 0.05 && reveal < 1 {
 					c = c.lerp(m.th.a2.lerp(white, 0.5), 1-es/0.05)
 				}
 			} else {
@@ -989,7 +994,7 @@ func (m *Model) drawToasts(f *fb) {
 						f.tint(xx, y+6, m.th.a1, 0.45*fl)
 					}
 				}
-				g := m.cover(tk.Key(), 6, 6)
+				g := m.cover(tk.coverKey(), 6, 6)
 				for py := range 6 {
 					for px := range 6 {
 						c := g.at(px, py)

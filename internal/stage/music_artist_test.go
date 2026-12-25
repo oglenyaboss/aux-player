@@ -33,7 +33,7 @@ func mlArtistRows() []MusicItem {
 		mlShelfRow("pl.sing", MusicPlaylist, "Travis Scott: Sing", "Apple Music", ArtistFeaturedPlaylists, 15),
 		mlShelfRow("1421241217", MusicAlbum, "ASTROWORLD", "2018", ArtistFeaturedAlbums, 17),
 		mlShelfRow("alb.birds", MusicAlbum, "Birds In The Trap Sing McKnight", "2016", ArtistFeaturedAlbums, 14),
-		mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", ArtistLatestRelease, 19),
+		{ID: "1699712635", Kind: MusicAlbum, Title: "UTOPIA", Artist: "Travis Scott", Sub: "2023", Shelf: ArtistLatestRelease, Count: 19},
 		mlShelfRow("1150135924", MusicSong, "goosebumps", "ASTROWORLD", ArtistTopSongs, 0),
 		mlShelfRow("s.sicko", MusicSong, "SICKO MODE", "ASTROWORLD", ArtistTopSongs, 0),
 		mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", ArtistAlbums, 19),
@@ -193,7 +193,7 @@ func TestPaletteArtistHeroPrecedence(t *testing.T) {
 }
 
 // R2/B: the scene keeps a square portrait rail, every tagged shelf in editorial
-// order with real metadata, and the shared input and action bar.
+// order, a featured first release, and the shared input and action bar.
 func TestArtistSceneShelvesAndPortrait(t *testing.T) {
 	m, r := mlArtistSearch(t)
 	mlSolidCover(t, m, "549236696", 255, 0, 0)
@@ -206,7 +206,7 @@ func TestArtistSceneShelvesAndPortrait(t *testing.T) {
 		}
 	}
 	wantHeads := []string{
-		"плейлисты артиста", "лучшие альбомы", "последний релиз",
+		"последний релиз", "плейлисты артиста", "лучшие альбомы",
 		"лучшие песни", "альбомы", "синглы и EP",
 	}
 	if got := mlHeads(m.mlLines()); !eqStrings(got, wantHeads) {
@@ -247,6 +247,47 @@ func TestArtistSceneShelvesAndPortrait(t *testing.T) {
 	if red < 300 {
 		t.Fatalf("the rail shows %d cells of the artist's cover, want a square pixel block", red)
 	}
+	lines := m.mlLines()
+	hero := -1
+	for i, l := range lines {
+		if l.kind == mlSong && l.it.Shelf == ArtistLatestRelease {
+			hero = i
+			break
+		}
+	}
+	if hero < 0 {
+		t.Fatal("no Latest Release line in the artist scene")
+	}
+	if hero != 1 || !lines[hero].hero || lines[hero].h != m.mlHeroH() {
+		t.Fatalf("the lead release line = %+v at %d, want one hero under the first heading", lines[hero], hero)
+	}
+	railW := min(30, max(22, w/4))
+	listX := x + 1 + railW + 2
+	heroY := y + 4
+	pix := 0
+	for yy := heroY; yy < heroY+4; yy++ {
+		for xx := listX + 2; xx < listX+10; xx++ {
+			if c := f.at(xx, yy); c != nil && c.pix {
+				pix++
+			}
+		}
+	}
+	if pix != 32 {
+		t.Errorf("the featured cover covers %d cells, want 32", pix)
+	}
+	for _, want := range []struct {
+		text string
+		row  int
+	}{
+		{"UTOPIA ›", heroY},
+		{"Travis Scott", heroY + 1},
+		{"2023 · альбом · 19", heroY + 2},
+	} {
+		if got := rowText(f, want.row, listX+12, m.w-listX-12); !strings.Contains(got, want.text) {
+			t.Errorf("the featured card row %d = %q, want %q", want.row, got, want.text)
+		}
+	}
+
 	row := mlRowOf(m, "ASTROWORLD")
 	if row < 0 || !strings.Contains(rowText(f, row+1, x, w), "2018 · альбом · 17") {
 		t.Errorf("ASTROWORLD loses its year and count:\n%s", frame)
@@ -309,38 +350,47 @@ func TestArtistSceneMissingShelvesAndScroll(t *testing.T) {
 	}
 }
 
-// R3: an album of the artist shelves uses the same defaults as the same album
-// in a direct search: play all on enter, open from ctrl+k, queue with ctrl+e.
-func TestArtistAlbumActionsMatchSearch(t *testing.T) {
-	for _, origin := range []string{"search", "artist"} {
+// R3: an album of a direct search, an artist shelf or the release card opens its
+// tracks on enter; ctrl+k keeps Open then Play All, and ctrl+e still queues it.
+func TestArtistAlbumActionsOpenLikeSearch(t *testing.T) {
+	for _, origin := range []string{"search", "artist", "release"} {
 		t.Run(origin, func(t *testing.T) {
 			newModel := func() (*Model, *recorder) {
-				if origin == "search" {
-					m, r := mlSearchWithRows(t, "utopia", []MusicItem{
+				switch origin {
+				case "search":
+					return mlSearchWithRows(t, "utopia", []MusicItem{
 						mlShelfRow("1699712635", MusicAlbum, "UTOPIA", "2023", 0, 19),
 					})
+				case "release":
+					m, r := mlArtistSearch(t)
+					mlEnterArtist(t, m, r, mlArtistRows())
+					mlSelectArtistRow(t, m, ArtistLatestRelease, "1699712635")
+					return m, r
+				default:
+					m, r := mlArtistSearch(t)
+					mlEnterArtist(t, m, r, mlArtistRows())
+					mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
 					return m, r
 				}
-				m, r := mlArtistSearch(t)
-				mlEnterArtist(t, m, r, mlArtistRows())
-				mlSelectArtistRow(t, m, ArtistAlbums, "1699712635")
-				return m, r
 			}
 
 			m, r := newModel()
 			m.Key("enter", "")
-			alls := recorded[MusicPlayAll](r)
-			if len(alls) != 1 || alls[0].Item.ID != "1699712635" {
-				t.Fatalf("play all = %+v, want UTOPIA 1699712635", r.acts)
+			load := mlLastLoad(t, r)
+			if load.Parent == nil || load.Parent.ID != "1699712635" {
+				t.Fatalf("load = %+v, want the UTOPIA tracklist", load)
+			}
+			if got := recorded[MusicPlayAll](r); len(got) != 0 {
+				t.Errorf("enter played all %+v, want no playback", got)
 			}
 			if got := recorded[MusicPlay](r); len(got) != 0 {
-				t.Errorf("enter played %+v, want play all alone", got)
+				t.Errorf("enter played %+v, want no playback", got)
 			}
 
 			m, r = newModel()
 			m.Key("ctrl+k", "")
 			m.Key("enter", "")
-			load := mlLastLoad(t, r)
+			load = mlLastLoad(t, r)
 			if load.Parent == nil || load.Parent.ID != "1699712635" {
 				t.Fatalf("load = %+v, want the UTOPIA tracklist", load)
 			}
@@ -352,12 +402,113 @@ func TestArtistAlbumActionsMatchSearch(t *testing.T) {
 			}
 
 			m, r = newModel()
+			mlPlayAllFromMenu(m)
+			alls := recorded[MusicPlayAll](r)
+			if len(alls) != 1 || alls[0].Item.ID != "1699712635" {
+				t.Fatalf("play all = %+v, want UTOPIA 1699712635", r.acts)
+			}
+
+			m, r = newModel()
 			m.Key("ctrl+e", "")
 			apps := recorded[MusicAppend](r)
 			if len(apps) != 1 || apps[0].Item.ID != "1699712635" {
 				t.Fatalf("appends = %+v, want MusicAppend{1699712635}", r.acts)
 			}
 		})
+	}
+}
+
+// R2: narrow windows keep the usual single-line row even for the lead release.
+func TestArtistLatestReleaseCompactFallback(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	mlEnterArtist(t, m, r, mlArtistRows())
+	m.SetSize(64, 30)
+	steps(m, 0.3)
+	if !m.mlCompact() {
+		t.Fatal("the 64-column scene is not compact")
+	}
+	lines := m.mlLines()
+	var lead mlLine
+	for _, l := range lines {
+		if l.kind == mlSong && l.it.Shelf == ArtistLatestRelease {
+			lead = l
+			break
+		}
+	}
+	if !lead.hero || lead.h != m.mlRowH() {
+		t.Fatalf("lead release = %+v, want a hero line collapsed to the row height %d", lead, m.mlRowH())
+	}
+	x, y, w, _ := m.mlArtistSceneGeom()
+	railW := min(30, max(22, w/4))
+	listX := x + 1 + railW + 2
+	f := m.render()
+	pix := 0
+	for yy := y + 3; yy < y+7; yy++ {
+		for xx := listX + 2; xx < listX+10; xx++ {
+			if c := f.at(xx, yy); c != nil && c.pix {
+				pix++
+			}
+		}
+	}
+	if pix != 0 {
+		t.Errorf("the compact release still draws %d cover cells, want the ordinary row", pix)
+	}
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "UTOPIA") {
+		t.Errorf("the compact scene lost the release card:\n%s", frame)
+	}
+}
+
+// R2: only the lead of a populated Latest Release shelf gets the large card; the
+// other releases stay ordinary rows above the rest of the shelves.
+func TestArtistLatestReleaseOnlyFirstIsHero(t *testing.T) {
+	m, r := mlArtistSearch(t)
+	rows := []MusicItem{
+		{ID: "rel.1", Kind: MusicAlbum, Title: "First", Artist: "Travis Scott", Shelf: ArtistLatestRelease, Count: 10},
+		{ID: "rel.2", Kind: MusicAlbum, Title: "Second", Artist: "Travis Scott", Sub: "2023", Shelf: ArtistLatestRelease, Count: 9},
+		mlShelfRow("pl.essentials", MusicPlaylist, "Travis Scott Essentials", "Apple Music", ArtistFeaturedPlaylists, 45),
+	}
+	mlEnterArtist(t, m, r, rows)
+	if got, want := mlHeads(m.mlLines()), []string{"последний релиз", "плейлисты артиста"}; !eqStrings(got, want) {
+		t.Fatalf("shelf heads = %q, want %q", got, want)
+	}
+	var releases []mlLine
+	for _, l := range m.mlLines() {
+		if l.kind == mlSong && l.it.Shelf == ArtistLatestRelease {
+			releases = append(releases, l)
+		}
+	}
+	if len(releases) != 2 {
+		t.Fatalf("Latest Release has %d lines, want two", len(releases))
+	}
+	if !releases[0].hero || releases[0].h != m.mlHeroH() {
+		t.Errorf("the first release = %+v, want the hero card", releases[0])
+	}
+	if releases[1].hero || releases[1].h != m.mlRowH() {
+		t.Errorf("the second release = %+v, want an ordinary row", releases[1])
+	}
+	x, y, w, _ := m.mlArtistSceneGeom()
+	railW := min(30, max(22, w/4))
+	listX := x + 1 + railW + 2
+	f := m.render()
+	count := func(top int) int {
+		n := 0
+		for yy := top; yy < top+4; yy++ {
+			for xx := listX + 2; xx < listX+10; xx++ {
+				if c := f.at(xx, yy); c != nil && c.pix {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	if got := count(y + 4); got != 32 {
+		t.Errorf("the first release covers %d cells, want 32", got)
+	}
+	if got := count(y + 8); got != 8 {
+		t.Errorf("the second release covers %d cells, want the ordinary 4x2 cover", got)
+	}
+	if got := rowText(f, y+6, listX+12, m.w-listX-12); !strings.Contains(got, "альбом · 10") {
+		t.Errorf("the hero metadata = %q, want альбом · 10", got)
 	}
 }
 
@@ -554,9 +705,19 @@ func TestArtistHeroKeepsNonArtistSearch(t *testing.T) {
 		t.Fatalf("selection = %+v, want the UTOPIA Deluxe album hero", l)
 	}
 	m.Key("enter", "")
-	alls := recorded[MusicPlayAll](r)
+	load := mlLastLoad(t, r)
+	if load.Parent == nil || load.Parent.ID != "alb.deluxe" {
+		t.Fatalf("load = %+v, want the album prefix hero's tracks", load)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the hero played all %+v, want no playback", got)
+	}
+
+	m2, r2 := mlSearchWithRows(t, "utopia", rows)
+	mlPlayAllFromMenu(m2)
+	alls := recorded[MusicPlayAll](r2)
 	if len(alls) != 1 || alls[0].Item.ID != "alb.deluxe" {
-		t.Fatalf("play all = %+v, want the album prefix hero", r.acts)
+		t.Fatalf("play all = %+v, want the album prefix hero", r2.acts)
 	}
 }
 
@@ -681,12 +842,25 @@ func TestArtistNestedArtistKeepsScene(t *testing.T) {
 
 	mlSelectArtistRow(t, m, ArtistAlbums, "alb.cudi")
 	m.Key("enter", "")
-	alls := recorded[MusicPlayAll](r)
-	if len(alls) != 1 || alls[0].Item.ID != "alb.cudi" {
-		t.Fatalf("play all = %+v, want the nested artist's album", r.acts)
+	child := mlLastLoad(t, r)
+	if child.Parent == nil || child.Parent.ID != "alb.cudi" {
+		t.Fatalf("load = %+v, want the nested artist's album tracks", child)
+	}
+	if got := recorded[MusicPlayAll](r); len(got) != 0 {
+		t.Errorf("the nested artist album played all %+v", got)
+	}
+	if got := recorded[MusicPlay](r); len(got) != 0 {
+		t.Errorf("the nested artist album played %+v", got)
 	}
 
 	loadsBeforeBack := len(recorded[MusicLoad](r))
+	m.Key("esc", "")
+	if m.mu.coll == nil || m.mu.coll.parent.ID != "987654321" {
+		t.Fatalf("collection after leaving the album = %+v, want the nested artist", m.mu.coll)
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.ID != "alb.cudi" || l.it.Shelf != ArtistAlbums {
+		t.Fatalf("selection after leaving the album = %+v, want the album shelf row", l)
+	}
 	m.Key("esc", "")
 	if m.mu.list.query != "kid cudi" {
 		t.Fatalf("query after esc = %q, want the temporary artist search", m.mu.list.query)

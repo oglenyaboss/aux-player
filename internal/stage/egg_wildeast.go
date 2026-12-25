@@ -318,7 +318,7 @@ func weHeadlights(m *Model, px, py int) float64 {
 // of it behind text, the queue art in black and white; then snow and words.
 func weOver(m *Model, f *fb, g playGeom) {
 	tr := weNow(m)
-	crowd := m.cover(m.curTrack().Key(), weGrid, weGrid)
+	crowd := m.cover(m.curTrack().coverKey(), weGrid, weGrid)
 	rows := m.h
 	if m.typing {
 		rows = m.h - 4

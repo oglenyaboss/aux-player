@@ -74,13 +74,13 @@ func (m *Model) musicArtistDetailRows(detail *provider.ArtistDetail, id string) 
 		}
 		out = append(out, items...)
 	}
+	add(stage.ArtistLatestRelease, m.musicArtistAlbumRows(detail.LatestRelease))
 	playlists := m.musicItems(nil, nil, detail.FeaturedPlaylists)
 	for i, p := range detail.FeaturedPlaylists {
 		playlists[i].Sub = p.Curator
 	}
 	add(stage.ArtistFeaturedPlaylists, playlists)
 	add(stage.ArtistFeaturedAlbums, m.musicArtistAlbumRows(detail.FeaturedAlbums))
-	add(stage.ArtistLatestRelease, m.musicArtistAlbumRows(detail.LatestRelease))
 	add(stage.ArtistTopSongs, m.musicItems(detail.TopSongs, nil, nil))
 	add(stage.ArtistAlbums, m.musicArtistAlbumRows(detail.Albums))
 	add(stage.ArtistSingles, m.musicArtistAlbumRows(detail.Singles))
