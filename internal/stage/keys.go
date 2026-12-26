@@ -380,7 +380,7 @@ func (m *Model) frameEntries() []keyEntry {
 			{"q", "q", tr("выход (дважды)", "quit (twice)"), ""},
 		}
 		if m.freshOn {
-			es = append(es, keyEntry{"", "ctrl+k", tr("остановить сбор нового потока", "stop gathering the new stream"), "stopGather"})
+			es = append(es, keyEntry{"", "enter", tr("остановить сбор нового потока", "stop gathering the new stream"), "stopGather"})
 		}
 		if m.cur+1 < len(m.queue) {
 			es = append(es,

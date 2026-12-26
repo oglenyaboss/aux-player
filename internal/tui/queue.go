@@ -866,7 +866,12 @@ func (m *Model) insertNextTracks(tracks []provider.Track, from *stage.MusicItem)
 		title = from.Title
 	}
 	return m.enqueueQueueOp(queueOp{kind: queueInsertNext, tracks: tracks, done: func() tea.Cmd {
-		m.vibeAIP.m.st.MusicNotice(m.nextBarText(tracks, title))
+		st := m.vibeAIP.m.st
+		st.MusicNotice(m.nextBarText(tracks, title))
+		if st.Phase() != stage.PhPlay {
+			idx := max(m.currentQueueIndex(m.playerState), 0)
+			st.JumpPlay(st.PortionTracks(), idx, m.playerState.Position.Seconds())
+		}
 		return nil
 	}})
 }
@@ -906,6 +911,12 @@ func (m *Model) resolvedInsertAt(tracks []provider.Track, cur int) int {
 func (m *Model) nextBarText(tracks []provider.Track, title string) string {
 	cur := m.currentQueueIndex(m.playerState)
 	start := m.resolvedInsertAt(tracks, cur)
+	if start >= 0 && cur >= start && cur < start+len(tracks) {
+		if len(tracks) > 1 {
+			return fmt.Sprintf(stage.Tr("играет: %s, %d трк", "playing: %s, %d tracks"), title, len(tracks))
+		}
+		return fmt.Sprintf(stage.Tr("играет: %s", "playing: %s"), title)
+	}
 	if start < 0 {
 		start = cur + 1
 	}
