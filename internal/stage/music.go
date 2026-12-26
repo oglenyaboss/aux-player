@@ -92,6 +92,12 @@ type MusicAppend struct {
 	Item MusicItem
 }
 
+// MusicNext asks the host to put one song, or a whole collection it expands,
+// right after the playing track.
+type MusicNext struct {
+	Item MusicItem
+}
+
 // MusicSave asks the host to put one song into the library or into Favorites.
 type MusicSave struct {
 	Item      MusicItem
@@ -204,6 +210,7 @@ type music struct {
 	selT    float64 // the highlight changed here: the preview title reveals
 
 	mode      mlMode // the palette talks to the agent or browses the music
+	fresh     bool   // the agent palette opened for a new stream (r), preselecting its row
 	menu      mlMenu // the actions menu of the highlighted row
 	detKey    string // the item the detail pane shows, and the one it fades from
 	detPrev   string
@@ -266,12 +273,15 @@ func (m *Model) openMusic(mode mlMode) {
 		return
 	}
 	m.mu.mode = mode
+	if mode == mlModeMusic {
+		m.mu.fresh = false
+	}
 	m.mu.menu = mlMenu{}
 	m.mu.open, m.mu.focus, m.mu.coll = true, false, nil
 	m.mu.notice = ""
 	m.mu.prevTo = m.to
 	m.mu.dimPrev = m.dim.to
-	m.recentOpen, m.help = false, false
+	m.help = false
 	if m.musicStyle() != musicStyleFull {
 		m.mu.list, m.mu.shut = musicList{root: true, openT: m.t}, false
 		m.mu.glideSnap, m.mu.cascT = true, m.t
@@ -382,8 +392,16 @@ func musicClamp(sel, n int) int {
 	return sel
 }
 
+// openAgentPalette opens the agent side of the palette over the player:
+// fresh preselects the new-stream row, otherwise the steer row.
+func (m *Model) openAgentPalette(fresh bool) {
+	m.closeLyrics()
+	m.openMusic(mlModeAgent)
+	m.mu.fresh = fresh
+}
+
 func (m *Model) closeMusic() {
-	m.mu.open, m.mu.focus, m.mu.notice = false, false, ""
+	m.mu.open, m.mu.focus, m.mu.notice, m.mu.fresh = false, false, "", false
 	m.mu.menu = mlMenu{}
 	if style := m.musicStyle(); style != musicStyleFull {
 		m.mu.list.shutT = m.t
@@ -590,6 +608,22 @@ func musicSongs(items []MusicItem, sel int) (out []MusicItem, start int) {
 	return out, at
 }
 
+func (m *Model) musicNextRow() {
+	v := m.musicViewState()
+	if v.sel < 0 || v.sel >= len(v.items) {
+		return
+	}
+	it := v.items[v.sel]
+	if it.Kind == MusicArtist {
+		return
+	}
+	if it.Unplayable != "" {
+		m.MusicNotice(it.Unplayable)
+		return
+	}
+	m.send(MusicNext{Item: it})
+}
+
 func (m *Model) musicAppend() {
 	v := m.musicViewState()
 	if v.sel < 0 || v.sel >= len(v.items) {
@@ -673,21 +707,27 @@ func (m *Model) musicKey(k, text string) bool {
 	case "end", "G":
 		m.musicSelect(len(m.musicViewState().items) - 1)
 	case "ctrl+s":
-		m.mlCycleSort()
+		m.send(Settings{})
+	case "ctrl+k":
+		return m.openActList()
 	case "left", "shift+tab":
 		m.musicSwitch(m.mu.tab - 1)
 	case "right", "tab":
 		m.musicSwitch(m.mu.tab + 1)
 	case "enter":
-		m.musicEnter()
+		if v := m.musicViewState(); v.err != "" {
+			m.musicRetry()
+		} else {
+			m.musicEnter()
+		}
+	case "ctrl+n":
+		m.musicNextRow()
 	case "a":
 		m.musicAppend()
 	case "/":
 		m.mu.coll = nil
 		m.mu.tab = MusicSearch
 		m.mu.focus = true
-	case "r":
-		m.musicRetry()
 	default:
 		return false
 	}

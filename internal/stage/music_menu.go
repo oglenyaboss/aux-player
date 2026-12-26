@@ -7,12 +7,15 @@ type mlMenuKind int
 const (
 	mlMenuPlay mlMenuKind = iota
 	mlMenuOpen
+	mlMenuNext
 	mlMenuQueue
 	mlMenuLibrary
 	mlMenuFavorite
 	mlMenuPlayAll
 	mlMenuFollow
 	mlMenuSettings
+	mlMenuSort
+	mlMenuRefresh
 )
 
 type mlMenuEntry struct {
@@ -30,30 +33,39 @@ type mlMenu struct {
 // offers the settings.
 func (m *Model) mlMenuItems() []mlMenuEntry {
 	settings := mlMenuEntry{mlMenuSettings, tr("настройки", "settings")}
+	refresh := mlMenuEntry{mlMenuRefresh, tr("обновить", "refresh")}
+	tail := []mlMenuEntry{{mlMenuFollow, m.mlFollowLabel()}}
+	if canSort(m) {
+		tail = append(tail, mlMenuEntry{mlMenuSort, tr("сортировка: ", "sort: ") + m.mu.tabs[m.mu.tab].sort.label()})
+	}
+	if m.mlRefreshable() {
+		tail = append(tail, refresh)
+	}
+	tail = append(tail, settings)
 	l, ok := m.mlSelected()
 	if !ok || (l.kind != mlSong && l.kind != mlTile) {
-		return []mlMenuEntry{settings}
+		return tail
 	}
 	if l.it.Kind == MusicArtist {
-		return []mlMenuEntry{{mlMenuOpen, tr("открыть", "open")}, settings}
+		return append([]mlMenuEntry{{mlMenuOpen, tr("открыть", "open")}}, tail...)
 	}
 	if l.it.Kind == MusicSong {
-		return []mlMenuEntry{
+		items := []mlMenuEntry{
 			{mlMenuPlay, tr("играть", "play")},
 			{mlMenuQueue, tr("в очередь", "add to queue")},
 			{mlMenuLibrary, tr("в библиотеку", "add to library")},
 			{mlMenuFavorite, tr("в избранное", "add to favorites")},
-			{mlMenuFollow, m.mlFollowLabel()},
-			settings,
+			{mlMenuNext, tr("играть следующим", "play next")},
 		}
+		return append(items, tail...)
 	}
-	return []mlMenuEntry{
+	items := []mlMenuEntry{
 		{mlMenuOpen, tr("открыть", "open")},
 		{mlMenuPlayAll, tr("играть всё", "play all")},
 		{mlMenuQueue, tr("в очередь", "add to queue")},
-		{mlMenuFollow, m.mlFollowLabel()},
-		settings,
+		{mlMenuNext, tr("играть следующим", "play next")},
 	}
+	return append(items, tail...)
 }
 
 // mlMenuHint is the key that runs the entry, drawn at the right of its row.
@@ -61,10 +73,16 @@ func mlMenuHint(k mlMenuKind) string {
 	switch k {
 	case mlMenuPlay, mlMenuOpen:
 		return "↵"
+	case mlMenuNext:
+		return "ctrl+n"
 	case mlMenuQueue:
 		return "ctrl+e"
-	case mlMenuFollow:
-		return "ctrl+n"
+	case mlMenuLibrary:
+		return "ctrl+l"
+	case mlMenuFavorite:
+		return "ctrl+f"
+	case mlMenuSettings:
+		return "ctrl+s"
 	}
 	return ""
 }
@@ -97,9 +115,9 @@ func (m *Model) mlMenuKey(k string) bool {
 	switch k {
 	case "esc", "ctrl+k":
 		m.mu.menu.open = false
-	case "up":
+	case "up", "k":
 		m.mu.menu.sel = max(0, min(m.mu.menu.sel-1, len(items)-1))
-	case "down":
+	case "down", "j":
 		m.mu.menu.sel = min(len(items)-1, m.mu.menu.sel+1)
 	case "enter":
 		m.mlMenuChoose()
@@ -120,8 +138,19 @@ func (m *Model) mlMenuChoose() {
 	x := items[max(0, min(m.mu.menu.sel, len(items)-1))]
 	m.mu.menu.open = false
 	if x.kind == mlMenuSettings {
-		m.closeMusic()
 		m.send(Settings{})
+		return
+	}
+	if x.kind == mlMenuSort {
+		m.mlCycleSort()
+		return
+	}
+	if x.kind == mlMenuRefresh {
+		m.mlRetry()
+		return
+	}
+	if x.kind == mlMenuFollow {
+		m.mlToggleFollow()
 		return
 	}
 	l, ok := m.mlSelected()
@@ -137,20 +166,20 @@ func (m *Model) mlMenuChoose() {
 			return
 		}
 		m.mlPushColl(l.it)
+	case mlMenuNext:
+		m.mlNext()
 	case mlMenuQueue:
 		m.mlAppend()
 	case mlMenuLibrary:
-		m.send(MusicSave{Item: l.it})
+		m.mlSave(l, false)
 	case mlMenuFavorite:
-		m.send(MusicSave{Item: l.it, Favorites: true})
+		m.mlSave(l, true)
 	case mlMenuPlayAll:
 		if l.it.Unplayable != "" {
 			m.MusicNotice(l.it.Unplayable)
 			return
 		}
 		m.send(MusicPlayAll{Item: l.it})
-	case mlMenuFollow:
-		m.mlToggleFollow()
 	}
 }
 

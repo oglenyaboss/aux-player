@@ -283,12 +283,15 @@ func TestSettingsEntries(t *testing.T) {
 	if len(items) == 0 || items[len(items)-1].kind != mlMenuSettings {
 		t.Fatalf("menu = %+v, want the settings entry", items)
 	}
+	for range len(items) - 1 {
+		m2.Key("down", "")
+	}
 	m2.Key("enter", "")
 	if got := recorded[Settings](r2); len(got) != 1 {
 		t.Fatalf("the menu sent %v, want Settings", r2.acts)
 	}
-	if m2.mu.open {
-		t.Error("the palette stayed open after the settings entry")
+	if !m2.mu.open {
+		t.Error("the palette closed after the settings entry, want it kept underneath")
 	}
 }
 

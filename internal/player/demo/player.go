@@ -5,6 +5,7 @@
 package demo
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -38,11 +39,13 @@ func New() *Player {
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
+	first := p.queue[0]
 	p.state = player.State{
-		Track:   &p.queue[0],
-		Playing: true,
-		Volume:  0.8,
-		Bitrate: audioquality.HighKbps,
+		Track:    &first,
+		Playing:  true,
+		Volume:   0.8,
+		Bitrate:  audioquality.HighKbps,
+		QueuePos: 1,
 	}
 	go p.run()
 	return p
@@ -79,12 +82,26 @@ func (p *Player) advance() {
 		p.state.Track = nil
 		p.state.Position = 0
 		p.state.Playing = false
+		p.state.QueuePos = 0
 		return
 	}
 	p.idx = (p.idx + 1) % len(p.queue)
 	t := p.queue[p.idx]
 	p.state.Track = &t
 	p.state.Position = 0
+	p.state.QueuePos = p.idx + 1
+}
+
+func (p *Player) syncQueuePosLocked() {
+	if p.state.Track == nil || p.idx < 0 || p.idx >= len(p.queue) {
+		p.state.QueuePos = 0
+		return
+	}
+	p.state.QueuePos = p.idx + 1
+}
+
+func trackMatchesID(t provider.Track, id string) bool {
+	return id != "" && (t.ID == id || t.CatalogID == id)
 }
 
 func (p *Player) broadcast(st player.State) {
@@ -149,6 +166,7 @@ func (p *Player) Previous() error {
 		p.state.Track = &t
 		p.state.Position = 0
 	}
+	p.syncQueuePosLocked()
 	st := p.state
 	p.mu.Unlock()
 	p.broadcast(st)
@@ -204,6 +222,7 @@ func (p *Player) SetQueue(ids []string) error {
 	p.state.Track = &t
 	p.state.Position = 0
 	p.state.Playing = true
+	p.syncQueuePosLocked()
 	st := p.state
 	p.mu.Unlock()
 	p.broadcast(st)
@@ -222,6 +241,7 @@ func (p *Player) SetPlaylist(_ string, startIdx int) error {
 	p.state.Track = &t
 	p.state.Position = 0
 	p.state.Playing = true
+	p.syncQueuePosLocked()
 	st := p.state
 	p.mu.Unlock()
 	p.broadcast(st)
@@ -232,6 +252,7 @@ func (p *Player) AppendQueue(ids []string) error {
 	extra := tracksForIDs(ids)
 	p.mu.Lock()
 	p.queue = append(p.queue, extra...)
+	p.syncQueuePosLocked()
 	st := p.state
 	p.mu.Unlock()
 	p.broadcast(st)
@@ -277,6 +298,7 @@ func (p *Player) syncTrackAfterQueueMutation() {
 		p.state.Track = nil
 		p.state.Position = 0
 		p.state.Playing = false
+		p.state.QueuePos = 0
 		return
 	}
 	if p.idx >= len(p.queue) {
@@ -290,6 +312,7 @@ func (p *Player) syncTrackAfterQueueMutation() {
 	if p.state.Position > t.Duration {
 		p.state.Position = 0
 	}
+	p.syncQueuePosLocked()
 }
 
 func (p *Player) MoveInQueue(from, to int) error {
@@ -298,16 +321,107 @@ func (p *Player) MoveInQueue(from, to int) error {
 		t := p.queue[from]
 		p.queue = append(p.queue[:from], p.queue[from+1:]...)
 		p.queue = append(p.queue[:to], append([]provider.Track{t}, p.queue[to:]...)...)
+		switch {
+		case p.idx == from:
+			p.idx = to
+		case from < p.idx && to >= p.idx:
+			p.idx--
+		case from > p.idx && to <= p.idx:
+			p.idx++
+		}
+		p.syncQueuePosLocked()
 	}
 	p.mu.Unlock()
+	return nil
+}
+
+var _ player.QueueEditor = (*Player)(nil)
+
+func (p *Player) InsertNext(tracks []provider.Track) error {
+	if len(tracks) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	pos := p.idx + 1
+	start := len(p.queue) == 0
+	switch {
+	case start:
+		pos = 0
+	case pos > len(p.queue):
+		pos = len(p.queue)
+	case pos < 0:
+		pos = 0
+	}
+	inserted := append([]provider.Track(nil), tracks...)
+	p.queue = slices.Insert(p.queue, pos, inserted...)
+	if start {
+		p.idx = 0
+		t := p.queue[0]
+		p.state.Track = &t
+		p.state.Position = 0
+		p.state.Playing = true
+	}
+	p.syncQueuePosLocked()
+	st := p.state
+	p.mu.Unlock()
+	p.broadcast(st)
+	return nil
+}
+
+func (p *Player) RemoveAt(idx int, id string) error {
+	p.mu.Lock()
+	if idx < 0 || idx >= len(p.queue) || !trackMatchesID(p.queue[idx], id) {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
+	if p.state.Track != nil && idx == p.idx {
+		p.mu.Unlock()
+		return player.ErrQueueCommitted
+	}
+	p.queue = slices.Delete(p.queue, idx, idx+1)
+	if len(p.queue) == 0 {
+		p.idx = 0
+		p.state.Track = nil
+		p.state.Position = 0
+		p.state.Playing = false
+		p.state.QueuePos = 0
+	} else {
+		if idx < p.idx {
+			p.idx--
+		}
+		p.syncQueuePosLocked()
+	}
+	st := p.state
+	p.mu.Unlock()
+	p.broadcast(st)
+	return nil
+}
+
+func (p *Player) PlayAt(idx int, id string) error {
+	p.mu.Lock()
+	if idx < 0 || idx >= len(p.queue) || !trackMatchesID(p.queue[idx], id) {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
+	p.idx = idx
+	t := p.queue[p.idx]
+	p.state.Track = &t
+	p.state.Position = 0
+	p.state.Playing = true
+	p.syncQueuePosLocked()
+	st := p.state
+	p.mu.Unlock()
+	p.broadcast(st)
 	return nil
 }
 
 func (p *Player) ClearQueue() error {
 	p.mu.Lock()
 	p.queue = []provider.Track{}
+	p.idx = 0
 	p.state.Track = nil
 	p.state.Playing = false
+	p.state.QueuePos = 0
 	st := p.state
 	p.mu.Unlock()
 	p.broadcast(st)
@@ -315,6 +429,12 @@ func (p *Player) ClearQueue() error {
 }
 
 func (p *Player) SetEqualizer(_ []player.EQBand) error { return nil }
+
+func (p *Player) Queue() []provider.Track {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return slices.Clone(p.queue)
+}
 
 func (p *Player) GetState() (*player.State, error) {
 	p.mu.RLock()

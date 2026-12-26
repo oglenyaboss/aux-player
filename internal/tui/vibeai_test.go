@@ -232,6 +232,7 @@ func TestVibeAILateAskAfterDoneIgnored(t *testing.T) {
 func TestVibeAI_StreamAppendsWhileOn(t *testing.T) {
 	m := openVibeWithPortion(t)
 	m.playerState.Track = &m.queueTracks[len(m.queueTracks)-1]
+	m.playerState.QueuePos = len(m.queueTracks)
 	next := []vibeai.Track{{ID: "4", Artist: "D", Title: "Four"}, {ID: "5", Artist: "E", Title: "Five"}}
 	done := func() vibeAIDoneMsg {
 		return vibeAIDoneMsg{gen: startVibeTurn(m), tracks: next, elapsed: time.Second}
@@ -257,6 +258,7 @@ func TestVibeAI_PlayFromCursor(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("play from an index must run")
 	}
+	_, _ = m.Update(cmd())
 	if len(m.queueTracks) != 2 || m.queueIDs[0] != "2" || m.playerState.Track.Title != "Two" {
 		t.Fatalf("queue = %v, now playing %v", m.queueIDs, m.playerState.Track)
 	}
@@ -284,18 +286,29 @@ func TestVibeAI_ProviderTracks(t *testing.T) {
 
 func TestVibeAI_SaveTwiceSamePortion(t *testing.T) {
 	m := openVibeWithPortion(t)
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
+	p := &sqFakeProvider{}
+	m.provider = p
+	cmd := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
 		t.Fatal("first save should run")
 	}
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) != nil {
-		t.Error("saving the same portion twice should be a no-op")
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 1 || sqIDs(p.creates[0].ids) != "1,2,3" {
+		t.Fatalf("creates = %+v, want the whole queue 1,2,3", p.creates)
 	}
-	m.handleVibeAIMsg(vibeAISavedMsg{gen: m.vibeAI.gen, id: "p.1", name: "AUX · x", n: 3, created: true})
+	if got := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}); got != nil {
+		t.Error("saving the same queue twice should be a no-op")
+	}
 	m.vibeAITurnCmd("", false, false)
-	m.handleVibeAIMsg(vibeAIDoneMsg{gen: m.vibeAI.gen, tracks: vibeTracks(), elapsed: time.Second})
-	m.Update(playerStateMsg{Track: &provider.Track{ID: "3"}})
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
-		t.Error("a new portion should append to the linked playlist")
+	m.queueTracks = append(m.queueTracks, provider.Track{ID: "4", CatalogID: "4", Title: "Four"})
+	m.queueIDs = append(m.queueIDs, "4")
+	cmd = m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
+		t.Fatal("a new tail should append to the linked playlist")
+	}
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 1 || len(p.adds) != 1 || p.adds[0] != (sqAdd{playlistID: "p.1", trackID: "4"}) {
+		t.Fatalf("creates = %+v adds = %+v, want 4 only appended", p.creates, p.adds)
 	}
 }
 
@@ -327,6 +340,7 @@ func TestVibeAI_Outcome(t *testing.T) {
 func TestVibeAI_FeedPlayFromIndex(t *testing.T) {
 	m := openVibeWithPortion(t)
 	m.playerState.Track = &m.queueTracks[len(m.queueTracks)-1]
+	m.playerState.QueuePos = len(m.queueTracks)
 	next := []vibeai.Track{{ID: "4", Artist: "D", Title: "Four"}, {ID: "5", Artist: "E", Title: "Five"}}
 	m.handleVibeAIMsg(vibeAIDoneMsg{gen: startVibeTurn(m), tracks: next, elapsed: time.Second})
 	if len(m.vibeAI.feed.tracks) != 5 {
@@ -868,6 +882,7 @@ func TestVibeAI_StagedUntilLastTrack(t *testing.T) {
 func TestVibeAI_HandoffAtDoneOnLastTrack(t *testing.T) {
 	m := openVibeWithPortion(t)
 	m.playerState.Track = &m.queueTracks[2]
+	m.playerState.QueuePos = 3
 	gen := startVibeTurn(m)
 	m.handleVibeAIMsg(vibeAIDoneMsg{gen: gen, tracks: []vibeai.Track{
 		{ID: "4", Artist: "D", Title: "Four"},
@@ -1158,8 +1173,11 @@ func TestVibeAI_RateMsgPending(t *testing.T) {
 
 func TestVibeAI_LessSkipsPlayingTrack(t *testing.T) {
 	m := openVibeWithPortion(t)
+	m.player = newMockPlayer()
 	m.vibeAI.stream = false
-	m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAIPlay, Index: 0})
+	if cmd := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAIPlay, Index: 0}); cmd != nil {
+		m.Update(cmd())
+	}
 	m.Update(playerStateMsg{Track: m.playerState.Track, Position: 10 * time.Second})
 	if cmd := m.handleVibeAIMsg(VibeAIRateMsg{Index: 0, Rating: -1}); cmd == nil {
 		t.Fatal("less on the playing track must skip to the next one")
@@ -1232,7 +1250,7 @@ func TestVibeAIFlushOnReady(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("vibeAIFlushPending returned nil with pending ids and a player")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	if !reflect.DeepEqual(mp.setQueueIDs, want) {
 		t.Fatalf("setQueueIDs = %v, want %v", mp.setQueueIDs, want)
 	}
@@ -1257,7 +1275,7 @@ func TestVibeAIPlayWithPlayer(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("vibeAIPlay with a player returned nil")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	want := []string{"a1", "a2"}
 	if !reflect.DeepEqual(mp.setQueueIDs, want) {
 		t.Fatalf("setQueueIDs = %v, want %v", mp.setQueueIDs, want)
@@ -1384,7 +1402,14 @@ func TestVibeAIPlaylistEventStopsAutoplay(t *testing.T) {
 	m := newModel(mp)
 	m.vibeAITurnCmd("плейлист", true, false)
 	gen := m.vibeAI.gen
-	acceptPick(m, gen, "1", "A", "One")
+	pickCmd := m.handleVibeAIMsg(vibeAIPickMsg{gen: gen, pick: vibeai.Pick{
+		Track:    vibeai.Track{ID: "1", Artist: "A", Title: "One"},
+		Name:     "A — One",
+		Accepted: true,
+	}})
+	for _, msg := range vibeAICmdMsgs(pickCmd) {
+		_, _ = m.Update(msg)
+	}
 	if len(m.queueIDs) != 1 || m.queueIDs[0] != "1" {
 		t.Fatalf("queue = %v, want auto-start of the first pick", m.queueIDs)
 	}
@@ -1507,12 +1532,21 @@ func TestVibeAIListenPlaysSide(t *testing.T) {
 
 func TestVibeAIStreamSaveErrorAllowsRetry(t *testing.T) {
 	m := openVibeWithPortion(t)
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
+	p := &sqFakeProvider{createErr: errors.New("status 403")}
+	m.provider = p
+	cmd := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
 		t.Fatal("first save should run")
 	}
-	m.handleVibeAIMsg(vibeAISavedMsg{gen: m.vibeAI.gen, err: errors.New("boom")})
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
-		t.Error("a failed stream save must be retryable")
+	musicFeed(t, m, cmd)
+	p.createErr = nil
+	cmd = m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
+		t.Fatal("a failed stream save must be retryable")
+	}
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 2 {
+		t.Fatalf("creates = %+v, want the retry to create again", p.creates)
 	}
 }
 

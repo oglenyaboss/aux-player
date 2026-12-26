@@ -695,8 +695,9 @@ func TestLyricsJumpNearTargetWaitsForOutcome(t *testing.T) {
 	}
 }
 
-// F8: a scene reset (r) keeps the precise-seek capability, so line jumps
-// stay offered on the next track of the same engine session.
+// F8: a scene reset keeps the precise-seek capability, so line jumps
+// stay offered on the next track of the same engine session. (r in the
+// player opens the agent palette now, so drive the reset directly.)
 func TestLyricsResetKeepsPreciseSeek(t *testing.T) {
 	lyLang(t, "en")
 	tr := lyTracks()
@@ -704,7 +705,7 @@ func TestLyricsResetKeepsPreciseSeek(t *testing.T) {
 	m.SetLyricsSeekPrecise(true)
 	m.SetLyrics(gen, lyDoc(t, lyChorusTTML, 200*time.Second))
 
-	m.Key("r", "r")
+	m.reset()
 	if !m.ly.precise {
 		t.Fatal("precise seek lost across the scene reset")
 	}

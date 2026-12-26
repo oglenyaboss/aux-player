@@ -6,17 +6,20 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
 	"github.com/oglenyaboss/aux-player/internal/stage"
 	"github.com/oglenyaboss/aux-player/internal/vibeai"
 )
 
-// shutMusic closes the music screen if it is open.
+// shutMusic closes the music screen if it is open: esc removes one layer at
+// a time, so it presses until the palette is gone.
 func shutMusic(t *testing.T, m *Model) {
 	t.Helper()
-	if m.vibeAIP.m.st.MusicOpen() {
-		musicFeed(t, m, press(m, "ctrl+o"))
+	for m.vibeAIP.m.st.MusicOpen() {
+		musicFeed(t, m, press(m, "esc"))
 	}
 }
 
@@ -30,20 +33,21 @@ func playBlonde(t *testing.T, m *Model) {
 	musicFeed(t, m, press(m, "enter"))
 }
 
-// toggleFollow presses ctrl+n on the music screen, opening it first if needed.
+// toggleFollow flips the switch from the actions menu at the palette root,
+// where the follow entry is first.
 func toggleFollow(t *testing.T, m *Model) {
 	t.Helper()
-	if !m.vibeAIP.m.st.MusicOpen() {
-		musicFeed(t, m, press(m, "ctrl+o"))
-	}
-	musicFeed(t, m, press(m, "ctrl+n"))
+	shutMusic(t, m)
+	musicFeed(t, m, press(m, "m"))
+	musicFeed(t, m, press(m, "ctrl+k"))
+	musicFeed(t, m, press(m, "enter"))
 }
 
 func followOn(t *testing.T, m *Model) {
 	t.Helper()
 	toggleFollow(t, m)
 	if !m.vibeAIP.m.st.Following() {
-		t.Fatal("ctrl+n did not turn the switch on")
+		t.Fatal("the follow entry did not turn the switch on")
 	}
 	shutMusic(t, m)
 }
@@ -52,11 +56,37 @@ func playing(t *testing.T, m *Model, id string) {
 	t.Helper()
 	for _, tr := range m.queueTracks {
 		if PlaybackID(tr) == id {
-			_, _ = m.Update(playerStateMsg(player.State{Playing: true, Track: &tr, Position: time.Second}))
+			_, cmd := m.Update(playerStateMsg(player.State{Playing: true, Track: &tr, Position: time.Second}))
+			feedModelCmds(m, cmd)
 			return
 		}
 	}
 	t.Fatalf("%s is not in the queue", id)
+}
+
+// feedModelCmds delivers a command tree's messages back through Update a
+// few levels deep, so a handoff append lands before the next assertion.
+// Blocking waits are abandoned by vibeAICmdMsgs.
+func feedModelCmds(m *Model, cmd tea.Cmd) {
+	cmds := []tea.Cmd{cmd}
+	for range 4 {
+		var next []tea.Cmd
+		for _, c := range cmds {
+			for _, msg := range vibeAICmdMsgs(c) {
+				if msg == nil {
+					continue
+				}
+				_, nc := m.Update(msg)
+				if nc != nil {
+					next = append(next, nc)
+				}
+			}
+		}
+		if len(next) == 0 {
+			return
+		}
+		cmds = next
+	}
 }
 
 // With the switch off a manual play stays finite: no agent turn starts.

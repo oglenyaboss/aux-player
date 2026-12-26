@@ -225,7 +225,13 @@ func TestRatedUIFlow(t *testing.T) {
 	if strings.Contains(frame, "A — T1") {
 		t.Errorf("the disliked tab shows a liked track:\n%s", frame)
 	}
-	m.Key("space", "")
+	if m.Key("space", " ") {
+		t.Fatal("space in the ratings was taken by the stage, want it declined to the host")
+	}
+	if sets = recorded[RatedSet](r); len(sets) != 2 {
+		t.Fatalf("space flipped a rating: %+v", sets)
+	}
+	m.Key("enter", "")
 	sets = recorded[RatedSet](r)
 	if len(sets) != 3 || sets[2] != (RatedSet{ID: "3", Artist: "C", Title: "T3", Kind: "more"}) {
 		t.Fatalf("RatedSet = %+v, want C T3 flipped to more", sets)
@@ -449,8 +455,12 @@ func TestMemEditCursorAndOps(t *testing.T) {
 	m.Key("right", "")
 	m.Key("right", "")
 	m.Key("ctrl+k", "")
-	if s := m.settings.mem; string(s.buf) != " w" || s.cur != 2 {
-		t.Fatalf("after ctrl+k buf = %q cur = %d", string(s.buf), s.cur)
+	if s := m.settings.mem; !m.help || string(s.buf) != " world" || s.cur != 2 {
+		t.Fatalf("after ctrl+k help = %v buf = %q cur = %d, want the action list over the intact edit", m.help, string(s.buf), s.cur)
+	}
+	m.Key("esc", "")
+	if m.help {
+		t.Fatal("esc did not close the action list over the memory edit")
 	}
 
 	m.SetMemory([]MemoryEntry{{Text: strings.Repeat("a", 295)}}, "")

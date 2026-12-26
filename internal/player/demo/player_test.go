@@ -1,11 +1,13 @@
 package demo_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/player/demo"
+	"github.com/oglenyaboss/aux-player/internal/provider"
 	demodp "github.com/oglenyaboss/aux-player/internal/provider/demo"
 )
 
@@ -522,6 +524,228 @@ func TestSubscribe_ReceivesState(t *testing.T) {
 }
 
 // --- Close ---
+
+func queueEditor(t *testing.T, p *demo.Player) player.QueueEditor {
+	t.Helper()
+	ed, ok := any(p).(player.QueueEditor)
+	if !ok {
+		t.Fatal("demo Player does not implement player.QueueEditor")
+	}
+	return ed
+}
+
+func queueEditSetQueue(t *testing.T, p *demo.Player, idxs ...int) []provider.Track {
+	t.Helper()
+	ids := make([]string, len(idxs))
+	var want []provider.Track
+	for i, idx := range idxs {
+		ids[i] = demodp.Tracks[idx].ID
+		want = append(want, demodp.Tracks[idx])
+	}
+	if err := p.SetQueue(ids); err != nil {
+		t.Fatal(err)
+	}
+	return want
+}
+
+func queueEditAdvance(t *testing.T, p *demo.Player, want provider.Track, wantPos int) {
+	t.Helper()
+	if err := p.Next(); err != nil {
+		t.Fatal(err)
+	}
+	st := state(t, p)
+	if st.Track == nil || st.Track.ID != want.ID {
+		t.Fatalf("after Next: Track = %+v, want %q", st.Track, want.ID)
+	}
+	if st.QueuePos != wantPos {
+		t.Fatalf("after Next: QueuePos = %d, want %d", st.QueuePos, wantPos)
+	}
+}
+
+// R1: InsertNext puts the track straight after the playing one.
+func TestQueueEditInsertNextPlaysInsertedBeforeWaiting(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1)
+	if st := state(t, p); st.QueuePos != 1 {
+		t.Fatalf("QueuePos = %d, want 1 for the first track", st.QueuePos)
+	}
+	if err := ed.InsertNext([]provider.Track{demodp.Tracks[2]}); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(t, p); st.Track.ID != demodp.Tracks[0].ID || st.QueuePos != 1 {
+		t.Fatalf("after InsertNext: Track = %+v QueuePos %d, want first track at 1", st.Track, st.QueuePos)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[2], 2)
+	queueEditAdvance(t, p, demodp.Tracks[1], 3)
+}
+
+// R2: RemoveAt drops a waiting track; the following track plays next.
+func TestQueueEditRemoveAtPlaysFollowingTrack(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1, 2)
+	if err := ed.RemoveAt(1, demodp.Tracks[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[2], 2)
+}
+
+// R3: PlayAt starts the addressed track, keeps the queue, sets QueuePos.
+func TestQueueEditPlayAtStartsTrackAndKeepsQueue(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1, 2)
+	if err := ed.PlayAt(2, demodp.Tracks[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	st := state(t, p)
+	if st.Track == nil || st.Track.ID != demodp.Tracks[2].ID || !st.Playing {
+		t.Fatalf("after PlayAt: %+v playing=%v, want third track playing", st.Track, st.Playing)
+	}
+	if st.QueuePos != 3 {
+		t.Fatalf("QueuePos = %d, want 3", st.QueuePos)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[0], 1)
+}
+
+// R4: a position and ID that disagree return ErrQueueChanged and change nothing.
+func TestQueueEditMismatchedIDReturnsErrQueueChanged(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1, 2)
+	if err := ed.RemoveAt(1, demodp.Tracks[2].ID); !errors.Is(err, player.ErrQueueChanged) {
+		t.Fatalf("RemoveAt mismatch err = %v, want ErrQueueChanged", err)
+	}
+	if err := ed.PlayAt(1, demodp.Tracks[2].ID); !errors.Is(err, player.ErrQueueChanged) {
+		t.Fatalf("PlayAt mismatch err = %v, want ErrQueueChanged", err)
+	}
+	if err := ed.RemoveAt(9, demodp.Tracks[1].ID); !errors.Is(err, player.ErrQueueChanged) {
+		t.Fatalf("RemoveAt out of range err = %v, want ErrQueueChanged", err)
+	}
+	if st := state(t, p); st.Track.ID != demodp.Tracks[0].ID || st.QueuePos != 1 {
+		t.Fatalf("state changed after mismatched edits: %+v QueuePos %d", st.Track, st.QueuePos)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[1], 2)
+}
+
+// R5 (demo side): removing the playing track returns ErrQueueCommitted.
+func TestQueueEditRemoveCurrentReturnsErrQueueCommitted(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1, 2)
+	if err := ed.RemoveAt(0, demodp.Tracks[0].ID); !errors.Is(err, player.ErrQueueCommitted) {
+		t.Fatalf("RemoveAt(current) err = %v, want ErrQueueCommitted", err)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[1], 2)
+}
+
+// R8 (demo side): InsertNext on an empty queue starts the first inserted track.
+func TestQueueEditInsertNextOnEmptyStartsInserted(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	if err := p.ClearQueue(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.InsertNext([]provider.Track{demodp.Tracks[1], demodp.Tracks[2]}); err != nil {
+		t.Fatal(err)
+	}
+	st := state(t, p)
+	if st.Track == nil || st.Track.ID != demodp.Tracks[1].ID || !st.Playing || st.QueuePos != 1 {
+		t.Fatalf("after InsertNext on empty: Track = %+v playing=%v QueuePos=%d, want second demo track playing at 1", st.Track, st.Playing, st.QueuePos)
+	}
+	queueEditAdvance(t, p, demodp.Tracks[2], 2)
+}
+
+// Trap: the same track twice in the queue; position disambiguates the row.
+func TestQueueEditDuplicateTrackQueuePos(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1, 0)
+	if err := ed.PlayAt(2, demodp.Tracks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(t, p); st.QueuePos != 3 {
+		t.Fatalf("QueuePos = %d, want 3 for the second occurrence", st.QueuePos)
+	}
+	if err := ed.RemoveAt(2, demodp.Tracks[0].ID); !errors.Is(err, player.ErrQueueCommitted) {
+		t.Fatalf("RemoveAt(second occurrence, current) err = %v, want ErrQueueCommitted", err)
+	}
+}
+
+// The expected ID may be the catalog ID while the row keeps the library ID.
+func TestQueueEditMatchesCatalogID(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0)
+	lib := provider.Track{ID: "i.lib", CatalogID: "cat-1", Title: "Library", Duration: time.Minute}
+	if err := ed.InsertNext([]provider.Track{lib}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.PlayAt(1, "cat-1"); err != nil {
+		t.Fatalf("PlayAt by CatalogID: %v", err)
+	}
+	if st := state(t, p); st.Track == nil || st.Track.ID != "i.lib" || st.QueuePos != 2 {
+		t.Fatalf("after PlayAt by CatalogID: Track = %+v QueuePos %d, want i.lib at 2", st.Track, st.QueuePos)
+	}
+}
+
+// F4: a fresh player's Track must not alias the queue backing array.
+func TestQueueEditFreshMoveKeepsTrackIdentity(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	before, err := p.GetState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialID := before.Track.ID
+	if err := p.MoveInQueue(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	after := state(t, p)
+	if after.Track == nil || after.Track.ID != initialID {
+		t.Fatalf("after MoveInQueue(0,1): Track = %+v, want initial track %q", after.Track, initialID)
+	}
+	if after.QueuePos != 2 {
+		t.Fatalf("QueuePos = %d, want 2 after moving the playing track to index 1", after.QueuePos)
+	}
+	if before.Track.ID != initialID {
+		t.Fatalf("earlier snapshot changed to %q, want %q", before.Track.ID, initialID)
+	}
+	if err := ed.RemoveAt(1, initialID); !errors.Is(err, player.ErrQueueCommitted) {
+		t.Fatalf("RemoveAt(1, initial) err = %v, want ErrQueueCommitted", err)
+	}
+}
+
+func TestQueueEditFreshQueueReturnsLockedCopyInOrder(t *testing.T) {
+	p := newPlayer(t)
+	queueEditSetQueue(t, p, 0, 1, 2)
+	q := p.Queue()
+	if len(q) != 3 || q[0].ID != demodp.Tracks[0].ID || q[1].ID != demodp.Tracks[1].ID || q[2].ID != demodp.Tracks[2].ID {
+		t.Fatalf("Queue() = %v, want first three demo tracks in order", q)
+	}
+	q[0].ID = "mutated"
+	if again := p.Queue(); again[0].ID != demodp.Tracks[0].ID {
+		t.Fatalf("Queue() aliases the live queue: first ID = %q", again[0].ID)
+	}
+}
+
+// F6: PlayAt on the current row restarts it; the committed error is RemoveAt-only.
+func TestQueueEditPlayAtCurrentRestarts(t *testing.T) {
+	p := newPlayer(t)
+	ed := queueEditor(t, p)
+	queueEditSetQueue(t, p, 0, 1)
+	if err := p.Seek(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.PlayAt(0, demodp.Tracks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	st := state(t, p)
+	if st.Track == nil || st.Track.ID != demodp.Tracks[0].ID || st.Position != 0 || st.QueuePos != 1 {
+		t.Fatalf("after PlayAt(current): Track = %+v pos = %v QueuePos = %d, want restart at 0/1", st.Track, st.Position, st.QueuePos)
+	}
+}
 
 func TestClose_Idempotent(t *testing.T) {
 	// Close is handled by t.Cleanup in newPlayer; call it early explicitly.

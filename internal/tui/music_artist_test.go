@@ -118,8 +118,9 @@ func artistSearch(t *testing.T, m *Model) {
 }
 
 func artistRetry(m *Model) tea.Cmd {
-	_, cmd := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
-	return cmd
+	press(m, "ctrl+k")
+	press(m, "down")
+	return press(m, "enter")
 }
 
 // R1: search artists become selectable rows with their own artwork, and the
@@ -127,7 +128,7 @@ func artistRetry(m *Model) tea.Cmd {
 func TestMusicArtistSearchRowsCached(t *testing.T) {
 	p := artistTestProvider()
 	m, _ := artistTestModel(t, p)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	artistSearch(t, m)
 
 	frame := musicFrame(m, 0.4)
@@ -175,7 +176,7 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 	t.Run("detail", func(t *testing.T) {
 		p := artistTestProvider()
 		m, _ := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 
@@ -217,7 +218,7 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 		p := artistTestProvider()
 		p.detail = nil
 		m, _ := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 
@@ -238,7 +239,7 @@ func TestMusicArtistDetailAndFallback(t *testing.T) {
 				TrackCount: 19, ReleaseDate: "2023-07-28"}},
 		}
 		m, _ := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 
@@ -264,7 +265,7 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 	t.Run("playlist", func(t *testing.T) {
 		p := artistTestProvider()
 		m, mp := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 		musicFeed(t, m, press(m, "down"))
@@ -300,7 +301,7 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 			ID: "pl.video", Name: "Travis Scott Video Essentials", TrackCount: 5,
 		})
 		m, mp := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 		musicFeed(t, m, press(m, "down"))
@@ -322,7 +323,7 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 		t.Helper()
 		p := artistTestProvider()
 		m, mp := artistTestModel(t, p)
-		musicFeed(t, m, press(m, "ctrl+o"))
+		musicFeed(t, m, press(m, "m"))
 		artistSearch(t, m)
 		musicFeed(t, m, press(m, "enter"))
 		action(m)
@@ -381,18 +382,18 @@ func TestMusicArtistNestedOpenAndPlayback(t *testing.T) {
 	})
 }
 
-// R4: a failed artist load reaches the ordinary error view, and ctrl+r asks for
+// R4: a failed artist load reaches the ordinary error view, and enter asks for
 // the same artist again before showing the shelves.
 func TestMusicArtistLoadErrorRetry(t *testing.T) {
 	p := artistTestProvider()
 	p.detailErr = errors.New("catalog unavailable")
 	m, _ := artistTestModel(t, p)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	artistSearch(t, m)
 	musicFeed(t, m, press(m, "enter"))
 
 	frame := musicFrame(m, 0.2)
-	if !strings.Contains(frame, "catalog unavailable") || !strings.Contains(frame, "ctrl+r") {
+	if !strings.Contains(frame, "catalog unavailable") || !strings.Contains(frame, "enter retry") {
 		t.Fatalf("the artist error has no retry:\n%s", frame)
 	}
 

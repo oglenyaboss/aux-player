@@ -412,7 +412,7 @@ func TestStageAppleConnect(t *testing.T) {
 	}
 }
 
-// R1: tab on the AUX intro opens the settings overlay over it.
+// R1: tab on the AUX intro opens Music; ctrl+s opens the settings overlay over it.
 func TestStageTabOpensSettings(t *testing.T) {
 	isolatedHome(t)
 	m := newModel(nil)
@@ -421,11 +421,16 @@ func TestStageTabOpensSettings(t *testing.T) {
 		t.Fatalf("phase = %d, want intro", st.Phase())
 	}
 	m.vibeAIP.m.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab})
+	if !st.MusicOpen() {
+		t.Fatal("tab did not open Music")
+	}
+	m.vibeAIP.m.HandleKey(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m.vibeAIP.m.HandleKey(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if !st.SettingsOpen() {
-		t.Fatal("tab did not open the settings overlay")
+		t.Fatal("ctrl+s did not open the settings overlay")
 	}
 	if st.Phase() != stage.PhIntro {
-		t.Fatalf("phase after tab = %d, want the intro under the overlay", st.Phase())
+		t.Fatalf("phase after ctrl+s = %d, want the intro under the overlay", st.Phase())
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/provider"
+	"github.com/oglenyaboss/aux-player/internal/vibeai"
 )
 
 // PlaybackID returns the best ID to use for MusicKit queue descriptors.
@@ -45,7 +46,12 @@ type VibeAIAnswersMsg struct{ Answers []string }
 
 // VibeAILaterMsg reports an answer to a mid-stream question: Raw is the option
 // number the user typed ("1".."N"); esc dismisses the question without a msg.
-type VibeAILaterMsg struct{ Raw string }
+type VibeAILaterMsg struct {
+	Raw     string
+	Run     *vibeAIRun
+	Session int
+	Q       *vibeai.Question
+}
 
 type VibeAICancelMsg struct{}
 

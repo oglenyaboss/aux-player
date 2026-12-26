@@ -22,7 +22,7 @@ const (
 )
 
 // mlSort is the row order of a song tab: the host's rows newest first, or one of
-// the orders the listener cycles with ctrl+s.
+// the orders the listener cycles from the actions menu.
 type mlSort int
 
 const (
@@ -115,7 +115,8 @@ const (
 	mlAgent                // the agent fallback under the query
 	mlStatus               // what the agent is doing, top of the agent mode
 	mlSteer                // a quick word for the agent
-	mlQuery                // the query sent whole to the agent
+	mlQuery                // the query sent whole to the agent (steer)
+	mlFresh                // the query as a new stream gathered beside the playing one
 	mlBusy                 // a placeholder while the rows load
 	mlEmpty                // the dim line of an empty list
 	mlErr                  // the failed load
@@ -137,7 +138,7 @@ func (l mlLine) height() int { return max(1, l.h) }
 
 func mlSelectable(k mlKind) bool {
 	switch k {
-	case mlEntry, mlSong, mlTile, mlMore, mlAgent, mlStatus, mlSteer, mlQuery:
+	case mlEntry, mlSong, mlTile, mlMore, mlAgent, mlStatus, mlSteer, mlQuery, mlFresh:
 		return true
 	}
 	return false
@@ -421,7 +422,11 @@ func (m *Model) mlAgentLines(c mlState) []mlLine {
 		if !m.mlCompact() {
 			h = 2
 		}
-		return []mlLine{{kind: mlQuery, h: h, text: c.query}}
+		out := []mlLine{{kind: mlQuery, h: h, text: c.query}}
+		if m.ph == PhPlay && !m.o.NoAgent {
+			out = append(out, mlLine{kind: mlFresh, h: h, text: c.query})
+		}
+		return out
 	}
 	out := []mlLine{{kind: mlStatus, h: 1, text: m.mlStatusText()}}
 	out = append(out, mlLine{kind: mlHead, h: 1, text: tr("быстро", "quick")})
@@ -558,6 +563,13 @@ func (m *Model) mlTypeQuery(q string) {
 	switch {
 	case l.query == "":
 		l.qSel = l.sel
+		if m.mu.mode == mlModeAgent && m.ph == PhPlay && !m.o.NoAgent {
+			if m.mu.fresh {
+				l.sel = 1
+			} else {
+				l.sel = 0
+			}
+		}
 	case q == "":
 		l.sel = l.qSel
 	}
@@ -574,6 +586,13 @@ func (m *Model) mlToggleMode() {
 		m.mu.mode = mlModeMusic
 	} else {
 		m.mu.mode = mlModeAgent
+		if m.mu.list.query != "" && m.ph == PhPlay && !m.o.NoAgent {
+			if m.mu.fresh {
+				m.mu.list.sel = 1
+			} else {
+				m.mu.list.sel = 0
+			}
+		}
 	}
 	m.mu.menu.open = false
 	m.mu.glideSnap, m.mu.cascT = true, m.t
@@ -778,6 +797,24 @@ func (m *Model) mlRetry() {
 	}
 }
 
+func (m *Model) mlRefreshable() bool {
+	c := m.mlState()
+	switch {
+	case c.query != "":
+		t := &m.mu.tabs[MusicSearch]
+		return t.err != "" || !t.sent
+	case c.coll != nil:
+		col := c.coll
+		return col.err != "" || col.parent.Kind == MusicArtist || !col.loading
+	case c.root:
+		return true
+	case c.err != "":
+		return true
+	default:
+		return !c.loading && m.mu.tabs[m.mu.tab].sent
+	}
+}
+
 // mlReselect puts the highlight back on the row keyed key after the rows changed
 // under it, or settles it when the row left.
 func (m *Model) mlReselect(key string) {
@@ -795,6 +832,10 @@ func (m *Model) mlReselect(key string) {
 // mlEnter opens the row under the highlight: a section, a collection, a track, the
 // agent, or one of its quick words.
 func (m *Model) mlEnter() {
+	if c := m.mlState(); c.err != "" {
+		m.mlRetry()
+		return
+	}
 	l, ok := m.mlSelected()
 	if !ok {
 		return
@@ -808,6 +849,8 @@ func (m *Model) mlEnter() {
 		m.mlAgentSend(l.text)
 	case mlQuery:
 		m.mlAsk()
+	case mlFresh:
+		m.mlFreshSend(l.text)
 	case mlMore:
 		if m.mu.list.more == nil {
 			m.mu.list.more = map[MusicKind]bool{}
@@ -866,9 +909,46 @@ func (m *Model) mlAppend() {
 	m.send(MusicAppend{Item: l.it})
 }
 
+// mlNext puts the row under the highlight right after the playing track: one
+// song, or the whole collection, which the host expands. The palette stays open.
+func (m *Model) mlNext() {
+	l, ok := m.mlSelected()
+	if !ok || (l.kind != mlSong && l.kind != mlTile) {
+		return
+	}
+	if l.it.Kind == MusicArtist {
+		return
+	}
+	if l.it.Unplayable != "" {
+		m.MusicNotice(l.it.Unplayable)
+		return
+	}
+	m.send(MusicNext{Item: l.it})
+}
+
 // mlAsk hands the query to the agent: over the intro the palette closes and the
 // screen's own launch takes the line, in the player it is the confirmation and Say.
 func (m *Model) mlAsk() { m.mlAgentSend(m.mu.list.query) }
+
+// mlFreshSend hands the query to the agent as a new stream.
+func (m *Model) mlFreshSend(line string) {
+	q := strings.TrimSpace(line)
+	if q == "" {
+		return
+	}
+	intro := m.ph == phIntro
+	m.closeMusic()
+	if m.o.NoAgent {
+		m.OnboardAgent()
+		return
+	}
+	if intro {
+		m.input = []rune(q)
+		m.launch()
+		return
+	}
+	m.send(NewStream{Text: q})
+}
 
 // mlAgentSend sends one line to the agent and closes the palette.
 func (m *Model) mlAgentSend(line string) {
@@ -939,6 +1019,9 @@ func (m *Model) mlPage() int { return max(1, m.mlRowCap()) }
 func (m *Model) musicListKey(k, text string) bool {
 	palette := m.musicStyle() == musicStylePalette
 	if m.mu.menu.open {
+		if k == "space" {
+			return false
+		}
 		if m.mlMenuKey(k) {
 			return true
 		}
@@ -954,8 +1037,6 @@ func (m *Model) musicListKey(k, text string) bool {
 		}
 	}
 	switch k {
-	case "ctrl+o":
-		m.closeMusic()
 	case "esc":
 		m.mlBack()
 	case "up":
@@ -985,15 +1066,17 @@ func (m *Model) musicListKey(k, text string) bool {
 	case "ctrl+k":
 		if palette {
 			m.mlMenuOpenAt()
+		} else {
+			m.openActList()
 		}
+	case "ctrl+n":
+		m.mlNext()
 	case "ctrl+e":
 		m.mlAppend()
-	case "ctrl+n":
-		if l, ok := m.mlSelected(); !ok || l.it.Kind != MusicArtist {
-			m.mlToggleFollow()
-		}
+	case "ctrl+l", "ctrl+f":
+		m.mlSaveSelected(k == "ctrl+f")
 	case "ctrl+s":
-		m.mlCycleSort()
+		m.send(Settings{})
 	case "right":
 		if !palette {
 			return false
@@ -1012,8 +1095,6 @@ func (m *Model) musicListKey(k, text string) bool {
 			break
 		}
 		m.mlBack()
-	case "ctrl+r":
-		m.mlRetry()
 	case "space":
 		if m.mu.list.query == "" && m.ph == phPlay {
 			return false
@@ -1026,6 +1107,23 @@ func (m *Model) musicListKey(k, text string) bool {
 		m.mlTypeQuery(m.mu.list.query + text)
 	}
 	return true
+}
+
+func (m *Model) mlSave(l mlLine, favorite bool) {
+	if l.it.Unplayable != "" {
+		m.MusicNotice(l.it.Unplayable)
+		return
+	}
+	m.send(MusicSave{Item: l.it, Favorites: favorite})
+}
+
+// mlSaveSelected saves the highlighted song to the library or Favorites.
+func (m *Model) mlSaveSelected(favorite bool) {
+	l, ok := m.mlSelected()
+	if !ok || (l.kind != mlSong && l.kind != mlTile) || l.it.Kind != MusicSong {
+		return
+	}
+	m.mlSave(l, favorite)
 }
 
 // mlAgentKey is the agent mode: the whole field is its line, tab goes back to the
@@ -1057,9 +1155,11 @@ func (m *Model) mlAgentKey(k, text string) bool {
 			break
 		}
 		m.closeMusic()
-	case "ctrl+r":
-		m.mlRetry()
-	case "left", "right", "ctrl+k":
+	case "ctrl+k":
+		m.openActList()
+	case "ctrl+s":
+		m.send(Settings{})
+	case "left", "right":
 	case "space":
 		m.mlTypeQuery(m.mu.list.query + " ")
 	default:
@@ -1334,14 +1434,21 @@ func (m *Model) mlDrawLine(f *fb, x, y, w int, l mlLine, sel bool) {
 		if w > 8 {
 			f.put(x+w-1, y, '↵', m.th.dim)
 		}
-	case mlQuery:
+	case mlQuery, mlFresh:
 		m.mlRowTint(f, x, y, w, l.height(), sel, false)
-		f.textS(x+2, y, trunc("✦ "+l.text, w-4), m.th.a1, true, false)
+		title, sub := "✦ "+l.text, tr("отправить агенту", "send to the agent")
+		if m.ph == PhPlay && !m.o.NoAgent {
+			title, sub = "✦ "+tr("повернуть этот поток", "steer this stream"), "«"+l.text+"»"
+			if l.kind == mlFresh {
+				title = "↻ " + tr("новый поток", "new stream")
+			}
+		}
+		f.textS(x+2, y, trunc(title, w-4), m.th.a1, true, false)
 		if w > 8 {
 			f.put(x+w-1, y, '↵', m.th.dim)
 		}
 		if l.height() > 1 {
-			f.text(x+4, y+1, trunc(tr("отправить агенту", "send to the agent"), w-6), m.th.dim)
+			f.text(x+4, y+1, trunc(sub, w-6), m.th.dim)
 		}
 	case mlBusy:
 		b := 0.18 + 0.14*(0.5+0.5*math.Sin(m.t*3-float64(y)*0.8))
@@ -1356,7 +1463,7 @@ func (m *Model) mlDrawLine(f *fb, x, y, w int, l mlLine, sel bool) {
 		}
 		f.text(x+max(0, (w-len([]rune(msg)))/2), y, msg, m.th.dim)
 	case mlErr:
-		hint := "ctrl+r " + tr("повторить", "retry")
+		hint := "enter " + tr("повторить", "retry")
 		room := w - 2 - len([]rune(hint)) - 2
 		f.text(x+2, y, trunc(l.text, max(0, room)), m.th.bad)
 		if w > len([]rune(hint))+6 {
@@ -1606,7 +1713,8 @@ func (m *Model) mlDrawInput(f *fb, x, y, w int) {
 			}
 		}
 		f.fade(qx+2, y, "▎", m.th.a1, 0.35+0.65*(0.5+0.5*math.Sin(m.t*6)), false)
-		f.text(qx+3, y, trunc(placeholder, room-2), m.th.dim)
+		ph := trunc(placeholder, room-2)
+		f.text(qx+3, y, ph, m.dimOn(f, qx+3, y, len([]rune(ph))))
 	} else {
 		f.text(qx+2, y, string(shown), m.th.text)
 		if cx := qx + 2 + len(shown); cx < x+w-crumbW-1 {
@@ -1626,30 +1734,34 @@ func (m *Model) mlDrawBar(f *fb, x, y, w int) {
 	}
 	caps := m.mlBarCaps()
 	barText := 16 // the room the now-playing line keeps before a cap goes
-	if m.musicNoticeVisible() {
-		if n := len([]rune(m.mu.notice)) + 2; n > barText {
-			barText = n
-		}
+	if n := len([]rune(m.mlBarText())) + 2; n > barText {
+		barText = n
 	}
-	for _, drop := range []string{"ctrl+n", "tab", "esc", "ctrl+k", "ctrl+e"} {
-		if mlCapsWidth(caps) <= w-barText {
-			break
+	if m.w < 120 || m.musicStyle() != musicStylePalette {
+		for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+k", "ctrl+n"} {
+			if mlCapsWidth(caps) <= w-barText {
+				break
+			}
+			caps = mlDropCap(caps, drop)
 		}
-		caps = mlDropCap(caps, drop)
-	}
-	if len(caps) > 1 && mlCapsWidth(caps) > w-barText {
-		caps = caps[:1]
+		if len(caps) > 1 && mlCapsWidth(caps) > w-barText {
+			caps = caps[:1]
+		}
 	}
 	cw := mlCapsWidth(caps)
 	if room := w - cw - 2; room > 0 {
-		f.text(x, y, trunc(m.mlBarText(), room), m.th.dim)
+		fg := m.th.dim
+		if c := f.at(x, y); c != nil {
+			fg = fitOnWCAG(m.th.dim, c.bg)
+		}
+		f.text(x, y, trunc(m.mlBarText(), room), fg)
 	}
 	cx := x + w - cw
 	for i, c := range caps {
 		if i > 0 {
 			cx += 2
 		}
-		cx += m.mlCap(f, cx, y, c[0], c[1])
+		cx += m.mlCapFit(f, cx, y, c[0], c[1], true)
 	}
 }
 
@@ -1679,16 +1791,125 @@ func mlDropCap(caps [][2]string, key string) [][2]string {
 	return out
 }
 
+func lumWCAG(c col) float64 {
+	lin := func(v float64) float64 {
+		v = clamp01(v)
+		if v <= 0.04045 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.r) + 0.7152*lin(c.g) + 0.0722*lin(c.b)
+}
+
+func ratioOf(la, lb float64) float64 {
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05)
+}
+
+func pairOK(fg, bg col) bool {
+	return ratioOf(lumWCAG(fg), lumWCAG(bg)) >= 4.6 && ratioOf(fg.lum(), bg.lum()) >= 4.6
+}
+
+func capColors(th theme) (fg, bg col) {
+	fg, bg = th.text, th.a1.mul(0.35)
+	for !pairOK(fg, bg) {
+		bg = bg.mul(0.85)
+		if bg.lum() < 0.01 {
+			fg = white
+		}
+	}
+	return fg, bg
+}
+
+func fitOn(fg col, bgs ...col) col {
+	ok := func(c col) bool {
+		for _, bg := range bgs {
+			if !pairOK(c, bg) {
+				return false
+			}
+		}
+		return true
+	}
+	if ok(fg) {
+		return fg
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(white, min(k, 1))) {
+			return fg.lerp(white, min(k, 1))
+		}
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(col{}, min(k, 1))) {
+			return fg.lerp(col{}, min(k, 1))
+		}
+	}
+	return fg
+}
+
+func fitOnWCAG(fg col, bgs ...col) col {
+	ok := func(c col) bool {
+		for _, bg := range bgs {
+			if ratioOf(lumWCAG(c), lumWCAG(bg)) < 4.6 {
+				return false
+			}
+		}
+		return true
+	}
+	if ok(fg) {
+		return fg
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(white, min(k, 1))) {
+			return fg.lerp(white, min(k, 1))
+		}
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(col{}, min(k, 1))) {
+			return fg.lerp(col{}, min(k, 1))
+		}
+	}
+	best, bestScore := fg, -1.0
+	for _, c := range []col{white, {}} {
+		score := math.Inf(1)
+		for _, bg := range bgs {
+			score = min(score, ratioOf(lumWCAG(c), lumWCAG(bg)))
+		}
+		if score > bestScore {
+			best, bestScore = c, score
+		}
+	}
+	return best
+}
+
 // mlCap draws " key " on the cap background and the label after one plain space.
 func (m *Model) mlCap(f *fb, x, y int, key, label string) int {
-	bg := m.th.a1.mul(0.35)
+	return m.mlCapFit(f, x, y, key, label, false)
+}
+
+func (m *Model) mlCapFit(f *fb, x, y int, key, label string, fitLabel bool) int {
+	fg, bg := capColors(m.th)
 	for i, r := range []rune(" " + key + " ") {
 		if c := f.at(x+i, y); c != nil {
-			c.ch, c.fg, c.bg, c.pix, c.bold, c.ital = r, m.th.text, bg, false, false, false
+			c.ch, c.fg, c.bg, c.pix, c.bold, c.ital = r, fg, bg, false, false, false
 		}
 	}
 	n := len([]rune(key)) + 2
-	f.text(x+n+1, y, label, m.th.dim)
+	labelFg := m.th.dim
+	if fitLabel {
+		var bgs []col
+		for i := range len([]rune(label)) {
+			if c := f.at(x+n+1+i, y); c != nil {
+				bgs = append(bgs, c.bg)
+			}
+		}
+		if len(bgs) > 0 {
+			labelFg = fitOnWCAG(m.th.dim, bgs...)
+		}
+	}
+	f.text(x+n+1, y, label, labelFg)
 	return n + 1 + len([]rune(label))
 }
 
@@ -1739,19 +1960,20 @@ func (m *Model) mlBarCaps() [][2]string {
 	default:
 		caps = append(caps, [2]string{"↵", tr("играть", "play")})
 	}
-	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
-		caps = append(caps, [2]string{"ctrl+n", m.mlFollowLabel()})
-	}
 	if m.musicStyle() == musicStylePalette {
 		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
-			caps = append(caps, [2]string{"ctrl+e", tr("в очередь", "queue")})
+			caps = append(caps,
+				[2]string{"ctrl+n", tr("следующим", "next")},
+			)
 		}
-		if !ok || l.kind != mlMore {
-			caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})
-		}
+		caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})
 		caps = append(caps, [2]string{"tab", tr("агент", "agent")})
+	} else if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind == MusicSong {
+		caps = append(caps,
+			[2]string{"ctrl+l", tr("библиотека", "library")},
+			[2]string{"ctrl+f", tr("Favorites", "Favorites")},
+		)
 	}
-	caps = append(caps, [2]string{"esc", tr("назад", "back")})
 	return caps
 }
 

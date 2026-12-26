@@ -224,14 +224,27 @@ func (s *stageScreen) refreshSettings() { s.st.OpenSettings(s.host.settingsInfo(
 func vibeMemoryPath() string  { return filepath.Join(vibeMemDir(), "vibe-memory.md") }
 func vibeSignalsPath() string { return filepath.Join(vibeMemDir(), "vibe-signals.jsonl") }
 
+func (m *Model) lockRunGate(r *vibeAIRun) func() {
+	if r == nil {
+		return func() {}
+	}
+	if r.turnShared != nil {
+		r.turnShared.Lock()
+	}
+	r.mu.Lock()
+	return func() {
+		r.mu.Unlock()
+		if r.turnShared != nil {
+			r.turnShared.Unlock()
+		}
+	}
+}
+
 // loadMemoryCmd reads the picker's memory for the settings' memory sub-screen.
 func (m *Model) loadMemoryCmd() tea.Cmd {
 	r := m.vibeAI
 	return func() tea.Msg {
-		if r != nil {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-		}
+		defer m.lockRunGate(r)()
 		st, err := memory.Open(vibeMemoryPath(), memory.DefaultLimit)
 		if err != nil {
 			return stageMemoryMsg{err: err.Error()}
@@ -245,10 +258,7 @@ func (m *Model) loadMemoryCmd() tea.Cmd {
 func (m *Model) mutateMemoryCmd(fn func(*memory.Store) error) tea.Cmd {
 	r := m.vibeAI
 	return func() tea.Msg {
-		if r != nil {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-		}
+		defer m.lockRunGate(r)()
 		st, err := memory.Open(vibeMemoryPath(), memory.DefaultLimit)
 		if err != nil {
 			return stageMemoryMsg{err: err.Error()}

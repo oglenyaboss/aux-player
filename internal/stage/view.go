@@ -21,15 +21,12 @@ func (m *Model) render() *fb {
 		}
 		m.drawMusic(f)
 	}
-	if m.recentOpen {
-		m.drawRecent(f)
-	}
-	if m.help {
-		m.drawHelp(f)
-	}
 	if m.settings != nil {
 		m.mlVeil(f, 0.55)
 		m.drawSettings(f)
+	}
+	if m.help {
+		m.drawHelp(f)
 	}
 	m.lastShot = f
 	return f
@@ -89,7 +86,7 @@ func (m *Model) backdrop(f *fb) {
 		if m.ph == phPlay && m.queue != nil {
 			cur := m.queue[m.cur]
 			curGrid = m.cover(cur.coverKey(), 6, 6)
-			if m.prev != m.cur && m.queue[m.prev].coverKey() != cur.coverKey() {
+			if m.prev != m.cur && m.prev >= 0 && m.prev < len(m.queue) && m.queue[m.prev].coverKey() != cur.coverKey() {
 				prevGrid = m.cover(m.queue[m.prev].coverKey(), 6, 6)
 			}
 			e = m.eggOf(cur)
@@ -170,6 +167,19 @@ func (m *Model) logoColor(tx, x0, x1 float64) col {
 	return m.th.a1.lerp(m.th.a2, 0.25).lerp(white, 0.8*boost)
 }
 
+func (m *Model) dimOn(f *fb, x, y, n int) col {
+	var bgs []col
+	for i := range n {
+		if c := f.at(x+i, y); c != nil {
+			bgs = append(bgs, c.bg)
+		}
+	}
+	if len(bgs) == 0 {
+		return m.th.dim
+	}
+	return fitOnWCAG(m.th.dim, bgs...)
+}
+
 func (m *Model) drawIntro(f *fb) {
 	x0, x1 := m.logoBounds()
 	ly := 0.0
@@ -189,14 +199,16 @@ func (m *Model) drawIntro(f *fb) {
 	}
 	cx := m.w / 2
 	tag := tr("скажи, что хочешь услышать", "say what you want to hear")
-	f.fade(cx-len([]rune(tag))/2, int(ly/2)+2, tag, m.th.dim, easeOut(prog(m.pt, 1.5, 0.8)), false)
+	tagX, tagY := cx-len([]rune(tag))/2, int(ly/2)+2
+	f.fade(tagX, tagY, tag, m.dimOn(f, tagX, tagY, len([]rune(tag))), easeOut(prog(m.pt, 1.5, 0.8)), false)
 
 	bx, by, bw := m.inputBox()
 	a := easeOut(prog(m.pt, 1.7, 0.7))
 	m.glowBox(f, bx, by, bw, 3, a)
 	f.fade(bx+2, by+1, "›", m.th.a1, a, true)
 	if len(m.input) == 0 {
-		f.fade(bx+4, by+1, tr("что хочется послушать?", "what do you feel like hearing?"), m.th.dim, a*0.8, false)
+		ph := tr("что хочется послушать?", "what do you feel like hearing?")
+		f.fade(bx+5, by+1, ph, m.dimOn(f, bx+5, by+1, len([]rune(ph))), a, false)
 	} else {
 		in := m.input
 		if over := len(in) - (bw - 7); over > 0 {
@@ -217,14 +229,12 @@ func (m *Model) drawIntro(f *fb) {
 		hint = tr("например: ", "e.g. ") + m.o.Example()
 	}
 	if hint = trunc(hint, m.w-6); hint != "" {
-		f.fade(cx-len([]rune(hint))/2, by+4, hint, m.th.dim, a*0.6, false)
+		hx := cx - len([]rune(hint))/2
+		f.fade(hx, by+4, hint, m.dimOn(f, hx, by+4, len([]rune(hint))), a, false)
 	}
-	hint = tr("tab настройки", "tab settings")
+	hint = "tab " + tr("музыка", "music") + " · ctrl+s " + tr("настройки", "settings")
 	hx := m.w - 3 - len([]rune(hint))
-	f.fade(hx, m.h-2, hint, m.th.dim, a*0.7, false)
-	if mh := "ctrl+o " + tr("музыка", "music"); hx-2-len([]rune(mh)) > 0 {
-		f.fade(hx-2-len([]rune(mh)), m.h-2, mh, m.th.dim, a*0.55, false)
-	}
+	f.fade(hx, m.h-2, hint, m.dimOn(f, hx, m.h-2, len([]rune(hint))), a, false)
 }
 
 func (m *Model) drawLaunch(f *fb) {
@@ -728,6 +738,7 @@ func (m *Model) drawPlay(f *fb) {
 
 	m.drawNextLine(f, x, y, pw)
 
+	queueDrawn := false
 	if !g.mini && !g.noQueue {
 		bottom := m.h - 3
 		if !g.side {
@@ -743,8 +754,18 @@ func (m *Model) drawPlay(f *fb) {
 		if strip {
 			limit = bottom - 2
 		}
-		for k := 1; y+1 < limit && m.cur+k < len(m.queue); k++ {
-			next := m.queue[m.cur+k]
+		rowsFit := 0
+		for yy := y; yy+1 < limit; yy += 2 {
+			rowsFit++
+		}
+		start := m.cur + 1
+		if m.qsel >= start && m.qsel-start >= rowsFit && rowsFit > 0 {
+			start = m.qsel - rowsFit + 1
+		}
+		for idx := start; y+1 < limit && idx < len(m.queue); idx++ {
+			queueDrawn = true
+			k := idx - m.cur
+			next := m.queue[idx]
 			rp := 1.0
 			if m.queueT > 0 {
 				rp = prog(m.t-m.queueT, 0.08*float64(k), 0.4)
@@ -758,8 +779,14 @@ func (m *Model) drawPlay(f *fb) {
 				}
 			}
 			fade := max(0.4, 1-0.12*float64(k))
-			f.fade(x+6, y, trunc(next.Title, pw-6), m.th.dim.lerp(m.th.text, 0.6*fade), easeOut(rp), false)
-			f.fade(x+6, y+1, trunc(next.Artist, pw-6), m.th.dim, rp*0.7*fade, false)
+			if idx == m.qsel {
+				f.put(x+5, y, '▸', m.th.a1)
+				f.textS(x+6, y, trunc(next.Title, pw-6), m.th.text, true, false)
+				f.text(x+6, y+1, trunc(next.Artist, pw-6), m.th.text)
+			} else {
+				f.fade(x+6, y, trunc(next.Title, pw-6), m.th.dim.lerp(m.th.text, 0.6*fade), easeOut(rp), false)
+				f.fade(x+6, y+1, trunc(next.Artist, pw-6), m.th.dim, rp*0.7*fade, false)
+			}
 			y += 2
 		}
 		if strip && y+1 < bottom {
@@ -773,12 +800,22 @@ func (m *Model) drawPlay(f *fb) {
 		f.fade(m.w-3-len([]rune(help)), m.h-2, help, m.th.dim, 0.7, false)
 	}
 	m.eggOverlay(f, g)
+	if (g.mini || g.noQueue || !queueDrawn) && m.qsel > m.cur && m.qsel < len(m.queue) {
+		if y := m.h - 3; y > 0 {
+			nx := m.queue[m.qsel]
+			f.style(x, y, '▸', m.th.a1, true, false)
+			f.textS(x+2, y, trunc(nx.Title+" — "+nx.Artist, max(1, pw-2)), m.th.text, true, false)
+		}
+	}
 	m.drawToasts(f)
 }
 
 // nextLineText is what drawNextLine says: the standing portion or the owner's words
 // while it gathers, the ready line, and the failure while it still shows.
 func (m *Model) nextLineText() (string, bool) {
+	if m.freshOn {
+		return fmt.Sprintf(tr("собираю новый поток: «%s»", "gathering a new stream: \"%s\""), trunc(m.freshReply, 24)), true
+	}
 	switch m.next.state {
 	case nextGathering:
 		var s string
@@ -809,7 +846,7 @@ func (m *Model) nextLineText() (string, bool) {
 // drawNextLine is the play-phase line under the progress bar: what the agent is doing
 // with the next portion.
 func (m *Model) drawNextLine(f *fb, x, y, pw int) {
-	if m.next.state == nextOff || y-1 >= m.h-2 {
+	if !m.freshOn && m.next.state == nextOff || y-1 >= m.h-2 {
 		return
 	}
 	s, ok := m.nextLineText()
@@ -817,6 +854,10 @@ func (m *Model) drawNextLine(f *fb, x, y, pw int) {
 		return
 	}
 	sy := y - 1
+	if m.freshOn {
+		m.wave(f, x, sy, trunc(s, pw), m.th.a1)
+		return
+	}
 	switch m.next.state {
 	case nextGathering:
 		m.wave(f, x, sy, trunc(s, pw), m.th.a1)
@@ -916,7 +957,7 @@ func (m *Model) coverHalo(f *fb, key string, cx, cy, cw, ch int, k float64, clip
 
 // drawCover lays the cover into its box over a glow of its own colours.
 func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) {
-	sameArt := m.prev != m.cur && m.queue[m.prev].coverKey() == tk.coverKey()
+	sameArt := m.prev != m.cur && m.prev >= 0 && m.prev < len(m.queue) && m.queue[m.prev].coverKey() == tk.coverKey()
 	if sameArt {
 		reveal = 1
 	}
@@ -924,7 +965,7 @@ func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) 
 
 	cov := m.cover(tk.coverKey(), g.cw, g.ch*2)
 	var prev *pixgrid
-	if m.prev != m.cur && !sameArt {
+	if m.prev != m.cur && !sameArt && m.prev >= 0 && m.prev < len(m.queue) {
 		prev = m.cover(m.queue[m.prev].coverKey(), g.cw, g.ch*2)
 	}
 	skip := 0.0
@@ -1033,25 +1074,31 @@ func (m *Model) drawToasts(f *fb) {
 }
 
 func (m *Model) drawHelp(f *fb) {
-	keys := [][2]string{
-		{"/", tr("сказать агенту", "talk to the agent")},
-		{"t", tr("слова", "lyrics")},
-		{"+", tr("больше такого", "more like this")},
-		{"-", tr("меньше такого", "less like this")},
-		{"n", tr("следующий", "next")},
-		{"w", tr("в плейлист", "save to playlist")},
-		{"l", tr("в библиотеку", "add to library")},
-		{"f", tr("в Favorites", "add to Favorites")},
-		{"h", tr("недавние треки", "recently played")},
-		{"m", tr("музыка", "music")},
-		{"ctrl+o", tr("музыка", "music")},
-		{"r", tr("заново", "start over")},
-		{"q", tr("выход", "quit")},
+	entries := m.frameEntries()
+	w, captionW, labelW := 30, 0, 0
+	for _, e := range entries {
+		captionW = max(captionW, cellsWidth(e.caption))
+		labelW = max(labelW, cellsWidth(e.label))
 	}
-	w, h := 30, len(keys)+4
-	x, y := (m.w-w)/2, (m.h-h)/2
+	w = max(w, captionW+labelW+7)
+	w = min(w, max(10, m.w-2))
+	labelX := 3 + captionW + 2
+	h := min(len(entries)+4, max(1, m.h))
+	visible := len(entries)
+	if h < len(entries)+4 {
+		visible = max(1, h-4)
+	}
+	sel := max(0, min(m.helpSel, len(entries)-1))
+	off := 0
+	if sel >= visible {
+		off = sel - visible + 1
+	}
+	off = max(0, min(off, max(0, len(entries)-visible)))
+	x, y := (m.w-w)/2, max(0, (m.h-h)/2)
 	bg := m.th.bg.lerp(m.th.text, 0.06)
-	for yy := y; yy < y+h; yy++ {
+	hlBg := bg.lerp(m.th.a1, 0.08)
+	captionFg := fitOn(m.th.a1, bg, hlBg)
+	for yy := y; yy < y+h && yy < f.h; yy++ {
 		for xx := x; xx < x+w; xx++ {
 			if p := f.at(xx, yy); p != nil {
 				p.bg, p.ch, p.pix = bg, ' ', false
@@ -1059,48 +1106,18 @@ func (m *Model) drawHelp(f *fb) {
 		}
 	}
 	m.glowBox(f, x, y, w, h, 1)
-	for i, k := range keys {
-		f.textS(x+3, y+2+i, k[0], m.th.a1, true, false)
-		f.text(x+6, y+2+i, k[1], m.th.text)
-	}
-}
-
-func (m *Model) drawRecent(f *fb) {
-	visible := min(10, max(0, m.h-8))
-	shown := min(len(m.recentRows), visible)
-	w := min(m.w-4, 56)
-	h := shown + 7
-	x, y := (m.w-w)/2, (m.h-h)/2
-	bg := m.th.bg.lerp(m.th.text, 0.06)
-	for yy := y; yy < y+h; yy++ {
-		for xx := x; xx < x+w; xx++ {
-			if p := f.at(xx, yy); p != nil {
-				p.bg, p.ch, p.pix = bg, ' ', false
+	for vi := 0; vi < visible && off+vi < len(entries); vi++ {
+		i, e, yy := off+vi, entries[off+vi], y+2+vi
+		if i == sel {
+			for xx := x + 1; xx < x+w-1; xx++ {
+				if p := f.at(xx, yy); p != nil && !p.pix {
+					p.bg = hlBg
+				}
 			}
 		}
+		f.textS(x+3, yy, e.caption, captionFg, true, false)
+		f.text(x+labelX, yy, trunc(e.label, max(1, w-labelX-2)), m.th.text)
 	}
-	m.glowBox(f, x, y, w, h, 1)
-	f.textS(x+3, y+2, trunc(tr("недавние треки", "recently played"), w-6), m.th.a1, true, false)
-	if len(m.recentRows) == 0 {
-		f.text(x+3, y+4, trunc(tr("пока ничего", "nothing yet"), w-6), m.th.text)
-	} else {
-		sel := max(0, min(m.recentSel, len(m.recentRows)-1))
-		top := 0
-		if shown > 0 && len(m.recentRows) > shown {
-			top = max(0, min(sel-shown/2, len(m.recentRows)-shown))
-		}
-		for i := range shown {
-			row := m.recentRows[top+i]
-			yy := y + 4 + i
-			marker, fg := " ", m.th.text
-			if top+i == sel {
-				marker, fg = "›", m.th.a1
-			}
-			f.text(x+2, yy, marker, fg)
-			f.textS(x+4, yy, trunc(row.Title+" — "+row.Artist, w-6), fg, top+i == sel, false)
-		}
-	}
-	f.text(x+3, y+5+shown, trunc(tr("l библиотека · f Favorites · esc закрыть", "l library · f Favorites · esc close"), w-6), m.th.dim)
 }
 
 func (m *Model) orb(f *fb, cx, cy, grow float64) {

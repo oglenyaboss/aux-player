@@ -50,36 +50,54 @@ Run `aux`. The onboarding walks through four screens:
 3. **Agent**: enter the API address and key of your LLM provider, pick a model that supports tools, then the reasoning effort. The screen checks the provider and fetches its model list.
 4. **Last.fm**: optional scrobbling. `enter` connects with API credentials from `last.fm/api/account/create`; `tab` skips the step.
 
-`tab` on the intro reopens these screens as settings. Settings also hold the **Easter eggs** switch (saved as `vibe_eggs` in the config).
+`ctrl+s` reopens these screens as settings. Settings also hold the **Easter eggs** switch (saved as `vibe_eggs` in the config).
 
 ## Keys
 
+One set of keys works on every screen, on English and Russian keyboard layouts alike: a letter acts as the Latin letter on the same physical key (`т` is `n`, `.` is `/`, `,` is `?`), except in a text field, where letters stay text. `ctrl+k` (and `?` in the player) lists the keys that work on the screen you are on; `esc` removes one layer at a time.
+
 | Key | Action |
 |-----|--------|
-| `space` | Play / pause |
+| `space` | Play / pause (on every screen that is not taking text) |
 | `n` | Next track |
 | `p` | Previous track |
 | `←` / `→` | Seek backward / forward 10 s |
 | `/` | Talk to the agent |
+| `m` | Music |
+| `t` | Lyrics |
 | `+` | More like this |
 | `-` | Less like this |
-| `w` | Save the queue as a playlist |
-| `l` | Add the playing track to the Apple Music library |
-| `f` | Add the playing track to Favorites |
-| `h` | Recently played this launch |
-| `r` | Start over |
-| `?` | Toggle the key help |
-| `esc` | Close help / step back |
-| `tab` | Settings on the intro; skip the Last.fm step during onboarding |
-| `q`, `ctrl+c` | Quit |
+| `w` | Save the whole queue as a playlist, in order. Pressing it again adds only tracks appended at the end; after a middle edit it saves a new playlist |
+| `↑` / `↓` (or `k` / `j`) | Move the queue cursor over the waiting tracks |
+| `enter` | Play the track under the queue cursor |
+| `d` | Remove the track under the queue cursor |
+| `esc` | Drop the queue cursor |
+| `l` | Add the playing track (or the one under the cursor) to the Apple Music library |
+| `f` | Add the playing track (or the one under the cursor) to Favorites |
+| `s`, `ctrl+s` | Settings |
+| `r` | New stream: gather another stream beside this one; it replaces the queue when its first portion is ready |
+| `?`, `ctrl+k` | List of keys that work here |
+| `esc` | Step back / close one layer |
+| `tab` | Music on the intro; switch music/agent in the palette; skip the Last.fm step during onboarding |
+| `q` twice, `ctrl+c` | Quit |
+
+In the music palette:
+
+| Key | Action |
+|-----|--------|
+| `ctrl+l` | Add the selected track to the library |
+| `ctrl+f` | Add the selected track to Favorites |
+| `ctrl+e` | Queue the selected track last |
+| `ctrl+n` | Play the selected track (or a whole album/playlist) next |
+| `ctrl+k` | Actions for the selected row (play, queue, save, agent continues, sort, refresh, settings) |
 
 When the agent asks a question with track cards:
 
 | Key | Action |
 |-----|--------|
-| `←` `→` `↑` `↓` or `h` `l` `k` `j` | Move between options |
+| `←` `→` `↑` `↓` or `k` `j` | Move between options |
 | `1`–`9` | Pick an option by number |
-| `enter`, `space` | Choose |
+| `enter` | Choose |
 | `a` | Take all options |
 | `/` | Answer in your own words |
 | `esc` | None of these |

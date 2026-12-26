@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,27 +30,37 @@ func stageKeyMsg(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
 		return tea.KeyPressMsg{Code: tea.KeyDown}
-	case "ctrl+o", "ctrl+e", "ctrl+k":
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "ctrl+o", "ctrl+e", "ctrl+k", "ctrl+l", "ctrl+f", "ctrl+s", "ctrl+n", "ctrl+r", "ctrl+c":
 		return tea.KeyPressMsg{Code: []rune(k)[5], Mod: tea.ModCtrl}
 	}
 	return tea.KeyPressMsg{Code: []rune(k)[0], Text: k}
 }
 
 // stageMsgs flattens the cmd the stage produced: single messages and BatchMsg
-// alike; tick commands execute into a timeout msg and are skipped.
+// alike; tick commands execute into a timeout msg and are skipped. Every
+// command executes exactly once.
 func stageMsgs(t *testing.T, cmd tea.Cmd) []tea.Msg {
 	t.Helper()
 	if cmd == nil {
 		return nil
 	}
-	msg := cmd()
+	return flattenStageMsg(t, cmd())
+}
+
+func flattenStageMsg(t *testing.T, msg tea.Msg) []tea.Msg {
+	t.Helper()
+	if _, isTick := msg.(stageTickMsg); isTick {
+		return nil
+	}
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		var out []tea.Msg
 		for _, c := range batch {
-			if _, isTick := c().(stageTickMsg); isTick {
+			if c == nil {
 				continue
 			}
-			out = append(out, stageMsgs(t, c)...)
+			out = append(out, flattenStageMsg(t, c())...)
 		}
 		return out
 	}
@@ -380,19 +391,43 @@ func TestStagePlayActions(t *testing.T) {
 	if !ok || later.Raw != "1" {
 		t.Fatalf("toast answer = %#v, want raw 1", later)
 	}
-	msgs = stageMsgs(t, press(m, "w"))
+	p := &sqFakeProvider{}
+	m.provider = p
+	cmd := press(m, "w")
+	if cmd == nil {
+		t.Fatal("w in the player produced no save command")
+	}
+	if len(p.creates) != 0 {
+		t.Fatalf("creates = %+v, want no provider IO inside Update", p.creates)
+	}
+	msgs = stageMsgs(t, cmd)
+	if len(p.creates) != 1 || sqIDs(p.creates[0].ids) != "1,2,3" {
+		t.Fatalf("creates = %+v, want the confirmed queue 1,2,3", p.creates)
+	}
 	if len(msgs) != 1 {
 		t.Fatalf("save msgs = %#v, want one", msgs)
 	}
-	if msgs[0] != (VibeAIActionMsg{Action: VibeAISave}) {
-		t.Fatalf("save = %#v", msgs[0])
+	done, ok := msgs[0].(saveQueueDoneMsg)
+	if !ok {
+		t.Fatalf("save result = %#v, want saveQueueDoneMsg", msgs[0])
 	}
+	_, next := m.Update(done)
+	musicFeed(t, m, next)
+	// r in the player opens the agent palette for a new stream; nothing is
+	// sent and the player stays on screen.
 	msgs = stageMsgs(t, press(m, "r"))
-	if len(msgs) != 1 || msgs[0] != (VibeAICancelMsg{}) {
-		t.Fatalf("restart = %#v", msgs)
+	if len(msgs) != 0 {
+		t.Fatalf("r msgs = %#v, want none until a request is sent", msgs)
 	}
-	if m.vibeAIP.m.st.Phase() != stage.PhIntro {
-		t.Errorf("phase = %d, want intro after restart", m.vibeAIP.m.st.Phase())
+	if !m.vibeAIP.m.st.MusicOpen() {
+		t.Fatal("r did not open the agent palette")
+	}
+	if m.vibeAIP.m.st.Phase() != stage.PhPlay {
+		t.Errorf("phase = %d, want play after r", m.vibeAIP.m.st.Phase())
+	}
+	_ = press(m, "esc")
+	if m.vibeAIP.m.st.MusicOpen() || m.vibeAIP.m.st.Phase() != stage.PhPlay {
+		t.Error("esc did not return to the same player")
 	}
 }
 
@@ -460,5 +495,88 @@ func TestUpdateNotice_ToastsOnceInThePlayer(t *testing.T) {
 	stepScene(m, 1)
 	if frame := ansi.Strip(m.vibeAIP.m.Frame(160, 45)); strings.Contains(frame, "AUX updated to v1.2.3") {
 		t.Fatal("the notice must show exactly once")
+	}
+}
+
+// FrameKeys R4: ? then down then enter runs the next entry, calling the
+// player's Next exactly once.
+func TestFrameKeysListNextCallsPlayer(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	stageIntoPlayer(m)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	press(m, "?")
+	press(m, "down")
+	cmd := press(m, "enter")
+	if cmd == nil {
+		t.Fatal("enter on the next entry sent nothing")
+	}
+	_ = stageMsgs(t, cmd)
+	if !mp.nextCalled {
+		t.Fatal("the next entry did not reach the player")
+	}
+}
+
+// FrameKeys R2: space on a card reaches the host player as pause and does
+// not answer the card.
+func TestFrameKeysSpaceOnCardPauses(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	m.playerState.Playing = true
+	vibeAITypeText(m, "x")
+	m.vibeAIP.m.st.Ask([]stage.Question{{
+		Title:   "куда?",
+		Options: []string{"воздух", "соул"},
+		Tracks: []stage.Track{
+			{ID: "t1", Artist: "Frank Ocean", Title: "Self Control"},
+			{ID: "t2", Artist: "Dijon", Title: "Annie"},
+		},
+	}})
+	stepScene(m, 3)
+	if m.vibeAIP.m.st.Phase() != stage.PhAsk {
+		t.Fatalf("phase = %v, want PhAsk", m.vibeAIP.m.st.Phase())
+	}
+	cmd := press(m, "space")
+	if cmd == nil {
+		t.Fatal("space on a card sent nothing to the host")
+	}
+	for _, msg := range stageMsgs(t, cmd) {
+		if _, ok := msg.(VibeAIAnswersMsg); ok {
+			t.Fatalf("space answered the card: %#v", msg)
+		}
+	}
+	if !mp.pauseCalled {
+		t.Fatal("space on a card did not pause the player")
+	}
+	if _, answered := m.vibeAIP.m.st.Asking(); answered || m.vibeAIP.m.st.Phase() != stage.PhAsk {
+		t.Fatal("the card is no longer up after space")
+	}
+}
+
+// FrameKeys R1: Russian-layout keys reach the host player (т = next), and
+// ctrl+с quits at once.
+func TestFrameKeysRussianHostKeys(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	stageIntoPlayer(m)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	cmd := press(m, "т")
+	if cmd == nil {
+		t.Fatal("т on the Russian layout sent nothing")
+	}
+	_ = stageMsgs(t, cmd)
+	if !mp.nextCalled {
+		t.Fatal("т did not reach the player as next")
+	}
+
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'с', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("ctrl+с sent nothing")
+	}
+	if got := cmd(); got == nil {
+		t.Fatal("ctrl+с produced no quit message")
+	} else if name := fmt.Sprintf("%T", got); !strings.Contains(name, "Quit") {
+		t.Fatalf("ctrl+с produced %T, want a quit", got)
 	}
 }

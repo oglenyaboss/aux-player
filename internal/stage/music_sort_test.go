@@ -26,6 +26,44 @@ func sortTitles(m *Model) []string {
 	return out
 }
 
+// cycleSortMenu runs the sort entry of the actions menu once.
+func cycleSortMenu(t *testing.T, m *Model) {
+	t.Helper()
+	m.Key("ctrl+k", "")
+	idx := -1
+	for i, it := range m.mlMenuItems() {
+		if it.kind == mlMenuSort {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatal("the menu has no sort entry")
+	}
+	for range idx {
+		m.Key("down", "")
+	}
+	m.Key("enter", "")
+}
+
+// cycleSortList runs the sort entry of the action list (the full look) once.
+func cycleSortList(t *testing.T, m *Model) {
+	t.Helper()
+	m.Key("ctrl+k", "")
+	idx := -1
+	for i, e := range m.frameEntries() {
+		if e.kind == "sort" {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatal("the action list has no sort entry")
+	}
+	for range idx {
+		m.Key("down", "")
+	}
+	m.Key("enter", "")
+}
+
 func wantTitles(t *testing.T, m *Model, want ...string) {
 	t.Helper()
 	got := sortTitles(m)
@@ -34,12 +72,12 @@ func wantTitles(t *testing.T, m *Model, want ...string) {
 	}
 }
 
-// B1: ctrl+s cycles the song tab's sort: fresh (the host's order), title, artist,
+// B1: the menu sort entry cycles the song tab's sort: fresh (the host's order), title, artist,
 // favorites first, and the crumb names the mode.
 func TestMusicSortCycle(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	for range 3 {
 		m.Key("down", "")
@@ -50,45 +88,58 @@ func TestMusicSortCycle(t *testing.T) {
 	if got := m.mlCrumb(); got != "songs · recent" {
 		t.Fatalf("crumb = %q, want the fresh sort named", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	wantTitles(t, m, "one", "Three", "Two", "Two Half")
 	if got := m.mlCrumb(); got != "songs · title" {
 		t.Fatalf("crumb = %q, want the title sort named", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	wantTitles(t, m, "one", "Two Half", "Two", "Three")
 	if got := m.mlCrumb(); got != "songs · artist" {
 		t.Fatalf("crumb = %q, want the artist sort named", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	wantTitles(t, m, "Three", "Two", "one", "Two Half")
 	if got := m.mlCrumb(); got != "songs · favorites" {
 		t.Fatalf("crumb = %q, want the favorites sort named", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	wantTitles(t, m, "Two", "one", "Three", "Two Half")
 	if got := m.mlCrumb(); got != "songs · recent" {
 		t.Fatalf("crumb = %q, want the cycle back to fresh", got)
 	}
 }
 
-// B1: a grid tab keeps its own order; ctrl+s does nothing there.
+// B1: a grid tab keeps its own order; ctrl+s is settings there and the menu has no sort entry.
 func TestMusicSortSkipsGridTabs(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	m.Key("down", "")
 	m.Key("down", "")
 	m.Key("enter", "")
 	rows := []MusicItem{musicAlbum("a1", "Beta", "Zeta", 2), musicAlbum("a2", "Alpha", "Able", 3)}
 	m.MusicRows(mlLastLoad(t, r).Gen, rows, "")
-	m.Key("ctrl+s", "")
 	if got := m.mlCrumb(); got != "albums" {
 		t.Fatalf("crumb = %q, want no sort named on a grid tab", got)
 	}
+	m.Key("ctrl+k", "")
+	for _, it := range m.mlMenuItems() {
+		if it.kind == mlMenuSort {
+			t.Fatal("the menu offers sort on a grid tab")
+		}
+	}
+	m.Key("esc", "")
 	if len(m.mlState().items) != 2 || m.mlState().items[0].Title != "Zeta" {
 		t.Fatalf("rows = %v, want the host's order untouched", m.mlState().items)
+	}
+	m.Key("ctrl+s", "")
+	if len(recorded[Settings](r)) != 1 {
+		t.Fatalf("ctrl+s on a grid tab: actions = %v, want Settings, not sort", r.acts)
+	}
+	if len(m.mlState().items) != 2 || m.mlState().items[0].Title != "Zeta" {
+		t.Fatalf("rows after ctrl+s = %v, want the host's order untouched", m.mlState().items)
 	}
 }
 
@@ -96,7 +147,7 @@ func TestMusicSortSkipsGridTabs(t *testing.T) {
 func TestMusicSortKeepsHighlight(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	for range 3 {
 		m.Key("down", "")
@@ -107,7 +158,7 @@ func TestMusicSortKeepsHighlight(t *testing.T) {
 	if got := mlMarked(m); !strings.Contains(got, "one") {
 		t.Fatalf("highlight = %q, want the second row", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	if got := mlMarked(m); !strings.Contains(got, "one") {
 		t.Fatalf("highlight = %q, want the same row after the sort", got)
 	}
@@ -118,26 +169,26 @@ func TestMusicSortKeepsHighlight(t *testing.T) {
 func TestMusicUpdateKeepsSort(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	for range 3 {
 		m.Key("down", "")
 	}
 	m.Key("enter", "")
 	m.MusicRows(mlLastLoad(t, r).Gen, sortSongs(), "")
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
 	m.MusicUpdate(MusicSongs, "", []MusicItem{
 		musicSong("s9", "Zeta", "Wan", 100),
 		musicSong("s1", "Beta", "Two", 200),
 	})
 	wantTitles(t, m, "Two", "Wan")
-	m.Key("ctrl+s", "")
-	m.Key("ctrl+s", "")
-	m.Key("ctrl+s", "")
+	cycleSortMenu(t, m)
+	cycleSortMenu(t, m)
+	cycleSortMenu(t, m)
 	wantTitles(t, m, "Wan", "Two")
 }
 
-// B1: the full screen sorts the same way and names the mode on its tab.
+// B1: the full look sorts from the action list and names the mode on its tab.
 func TestMusicSortFullStyle(t *testing.T) {
 	m, r := musicSetup(t, 110, 32)
 	m.JumpPlay(threeTracks(), 0, 0)
@@ -150,7 +201,7 @@ func TestMusicSortFullStyle(t *testing.T) {
 	if got := musicSelected(m); !strings.Contains(got, "one") {
 		t.Fatalf("selection = %q, want the second row before the sort", got)
 	}
-	m.Key("ctrl+s", "")
+	cycleSortList(t, m)
 	var got []string
 	for _, it := range m.musicViewState().items {
 		got = append(got, it.Title)

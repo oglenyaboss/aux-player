@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/oglenyaboss/aux-player/internal/config"
@@ -76,7 +78,146 @@ func (m *mockPlayer) GetState() (*player.State, error) {
 	return &s, m.err
 }
 func (m *mockPlayer) Subscribe() <-chan player.State { return m.stateCh }
-func (m *mockPlayer) Close() error                   { m.closeCalled = true; return m.err }
+
+// queueEditorFake is a player that owns its queue and can edit it by
+// position, like the real QueueEditor engines. calls records every edit.
+type queueEditorFake struct {
+	*mockPlayer
+	queue        []provider.Track
+	curIdx       int
+	committedIdx int // -1: no committed successor; otherwise InsertNext lands after it
+	insertErr    error
+	removeErr    error
+	playErr      error
+	setErr       error
+	appendErr    error
+	calls        []string
+	inserts      [][]provider.Track
+	removes      []struct {
+		Idx int
+		ID  string
+	}
+	playAts []struct {
+		Idx int
+		ID  string
+	}
+}
+
+func newQueueEditorFake(tracks []provider.Track) *queueEditorFake {
+	return &queueEditorFake{mockPlayer: newMockPlayer(), queue: append([]provider.Track(nil), tracks...), committedIdx: -1}
+}
+
+func fakeTracksByID(ids []string) []provider.Track {
+	out := make([]provider.Track, len(ids))
+	for i, id := range ids {
+		out[i] = provider.Track{ID: id}
+	}
+	return out
+}
+
+func (f *queueEditorFake) SetQueue(ids []string) error {
+	f.queue = fakeTracksByID(ids)
+	f.curIdx = 0
+	return f.mockPlayer.SetQueue(ids)
+}
+
+func (f *queueEditorFake) SetQueueTracks(tracks []provider.Track) error {
+	if f.setErr != nil {
+		return f.setErr
+	}
+	f.queue = append([]provider.Track(nil), tracks...)
+	f.curIdx = 0
+	ids := make([]string, len(tracks))
+	for i, t := range tracks {
+		ids[i] = PlaybackID(t)
+	}
+	f.setQueueIDs = ids
+	return nil
+}
+
+func (f *queueEditorFake) AppendQueue(ids []string) error {
+	f.queue = append(f.queue, fakeTracksByID(ids)...)
+	return f.mockPlayer.AppendQueue(ids)
+}
+
+func (f *queueEditorFake) AppendQueueTracks(tracks []provider.Track) error {
+	if f.appendErr != nil {
+		return f.appendErr
+	}
+	f.queue = append(f.queue, tracks...)
+	ids := make([]string, len(tracks))
+	for i, t := range tracks {
+		ids[i] = PlaybackID(t)
+	}
+	f.appendQueueIDs = append(f.appendQueueIDs, ids)
+	return nil
+}
+
+func (f *queueEditorFake) InsertNext(tracks []provider.Track) error {
+	ids := make([]string, len(tracks))
+	for i, t := range tracks {
+		ids[i] = PlaybackID(t)
+	}
+	f.calls = append(f.calls, "InsertNext:"+joinIDs(ids))
+	f.inserts = append(f.inserts, append([]provider.Track(nil), tracks...))
+	if f.insertErr != nil {
+		return f.insertErr
+	}
+	at := max(f.curIdx, f.committedIdx)
+	if len(f.queue) == 0 {
+		at = -1
+	}
+	out := make([]provider.Track, 0, len(f.queue)+len(tracks))
+	out = append(out, f.queue[:at+1]...)
+	out = append(out, tracks...)
+	f.queue = append(out, f.queue[at+1:]...)
+	return nil
+}
+
+func (f *queueEditorFake) RemoveAt(idx int, id string) error {
+	f.calls = append(f.calls, fmt.Sprintf("RemoveAt:%d:%s", idx, id))
+	f.removes = append(f.removes, struct {
+		Idx int
+		ID  string
+	}{idx, id})
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	if idx < 0 || idx >= len(f.queue) || PlaybackID(f.queue[idx]) != id {
+		return player.ErrQueueChanged
+	}
+	f.queue = append(f.queue[:idx], f.queue[idx+1:]...)
+	if idx < f.curIdx {
+		f.curIdx--
+	}
+	if f.curIdx >= len(f.queue) {
+		f.curIdx = max(0, len(f.queue)-1)
+	}
+	return nil
+}
+
+func (f *queueEditorFake) PlayAt(idx int, id string) error {
+	f.calls = append(f.calls, fmt.Sprintf("PlayAt:%d:%s", idx, id))
+	f.playAts = append(f.playAts, struct {
+		Idx int
+		ID  string
+	}{idx, id})
+	if f.playErr != nil {
+		return f.playErr
+	}
+	if idx < 0 || idx >= len(f.queue) || PlaybackID(f.queue[idx]) != id {
+		return player.ErrQueueChanged
+	}
+	f.curIdx = idx
+	return nil
+}
+
+func (f *queueEditorFake) Queue() []provider.Track {
+	return append([]provider.Track(nil), f.queue...)
+}
+
+func joinIDs(ids []string) string  { return strings.Join(ids, ",") }
+func (m *mockPlayer) Close() error { m.closeCalled = true; return m.err }
 
 // --- mock provider ---
 

@@ -60,7 +60,8 @@ func (u *sceneUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		u.s.m.Step(min(dt, 0.1))
 		return u, tick()
 	case tea.KeyPressMsg:
-		if msg.String() == "ctrl+c" {
+		msg.BaseCode = 0
+		if stage.MapKey(msg.String()) == "ctrl+c" {
 			return u, tea.Quit
 		}
 		u.s.m.Key(msg.String(), msg.Text)

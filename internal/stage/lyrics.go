@@ -260,7 +260,6 @@ func (m *Model) toggleLyrics() {
 	}
 	m.ly.open = true
 	m.help = false
-	m.recentOpen = false
 	m.ly.browse = false
 	m.ly.sel = -1
 	if m.ly.doc == nil && !m.ly.loading {
@@ -509,9 +508,6 @@ func (m *Model) lyricsKey(k string) (handled, pass bool) {
 		if !m.o.SelfPlay {
 			return false, true
 		}
-		return false, false
-	case "h":
-		m.closeLyrics()
 		return false, false
 	}
 	return false, false

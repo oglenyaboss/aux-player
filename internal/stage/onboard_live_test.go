@@ -349,7 +349,8 @@ func TestOnboardLoadingEscLateReply(t *testing.T) {
 	}
 }
 
-// R1: tab on the intro sends Settings and leaves the input empty.
+// R1: tab on the intro opens Music and ctrl+s sends Settings, both leaving
+// the input empty.
 func TestIntroTabSettings(t *testing.T) {
 	r := &recorder{}
 	m := New(Options{OnAction: r.on})
@@ -358,6 +359,11 @@ func TestIntroTabSettings(t *testing.T) {
 		t.Fatalf("phase %v, want PhIntro", m.Phase())
 	}
 	m.Key("tab", "")
+	if !m.MusicOpen() {
+		t.Fatalf("tab on the intro did not open Music: %v", r.acts)
+	}
+	m.Key("esc", "")
+	m.Key("ctrl+s", "")
 	if got := recorded[Settings](r); len(got) != 1 {
 		t.Fatalf("want one Settings, recorded %v", r.acts)
 	}
@@ -396,8 +402,8 @@ func TestIntroSettingsHint(t *testing.T) {
 	m := New(Options{})
 	m.SetSize(110, 32)
 	steps(m, 3)
-	if frame := stripANSI(m.View()); !strings.Contains(frame, "tab settings") {
-		t.Errorf("frame without the tab settings hint:\n%s", frame)
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "ctrl+s settings") {
+		t.Errorf("frame without the ctrl+s settings hint:\n%s", frame)
 	}
 }
 

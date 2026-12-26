@@ -252,6 +252,20 @@ gboolean aux_mix_withdraw(AuxMix *m, guint64 parent, guint64 id, const gchar *fa
     return ok;
 }
 
+gboolean aux_mix_withdraw_next_uri(AuxMix *m, const gchar *uri) {
+    if (!m || !uri) return TRUE;
+    g_mutex_lock(&m->mu);
+    gboolean taken = (m->dispatch && m->dispatch->uri && !strcmp(m->dispatch->uri, uri)) ||
+        (m->current && m->current->uri && !strcmp(m->current->uri, uri)) ||
+        (m->whole && m->whole->uri && !strcmp(m->whole->uri, uri)) ||
+        (m->tail && m->tail->uri && !strcmp(m->tail->uri, uri)) ||
+        (m->bridge && m->bridge->uri && !strcmp(m->bridge->uri, uri));
+    if (!taken && m->ordinary && !strcmp(m->ordinary, uri))
+        g_clear_pointer(&m->ordinary, g_free);
+    g_mutex_unlock(&m->mu);
+    return !taken;
+}
+
 void aux_mix_set_next(AuxMix *m, const gchar *uri) {
     g_mutex_lock(&m->mu);
     g_clear_pointer(&m->whole, input_unref);

@@ -63,6 +63,7 @@ extern gboolean aux_mix_cancel(AuxMix *, guint64);
 extern gboolean aux_mix_live(AuxMix *);
 extern gboolean aux_mix_exact(AuxMix *);
 extern void aux_mix_set_next(AuxMix *, const gchar *);
+extern gboolean aux_mix_withdraw_next_uri(AuxMix *, const gchar *);
 extern gchar *aux_mix_next(AuxMix *, gboolean *);
 extern void aux_mix_assigned(AuxMix *);
 extern void aux_mix_quiesce(AuxMix *);
@@ -77,6 +78,7 @@ typedef struct {
     GstPad *filter_pad;
     gulong mode_probe;
     gchar* next_uri;
+    gchar* taken_uri;
     gboolean trim_next; // the next stream to start is a whole track
     gboolean trim_cur;  // the current stream's first segment still needs trimming
     guint64 seek_trim_next;
@@ -678,7 +680,13 @@ static void on_about_to_finish(GstElement* playbin, gpointer user_data) {
     AuxMix *mix = st->mix;
     gboolean claimed = FALSE;
     if (mix) uri = aux_mix_next(mix, &claimed);
-    if (!claimed) uri = g_steal_pointer(&st->next_uri);
+    if (!claimed) {
+        uri = g_steal_pointer(&st->next_uri);
+        if (uri) {
+            g_free(st->taken_uri);
+            st->taken_uri = g_strdup(uri);
+        }
+    }
     gboolean ordinary = !claimed || !aux_mix_exact(mix);
     if (ordinary && uri) st->trim_next = aux_uri_is_whole_track(uri);
     g_mutex_unlock(&st->mu);
@@ -700,6 +708,30 @@ static AuxGstState* aux_gst_state_new(void) {
     return st;
 }
 
+static int aux_gst_state_withdraw_next_uri(AuxGstState* st, const char* uri) {
+    if (!st || !uri) return 0;
+    g_mutex_lock(&st->mu);
+    int not_taken = 1;
+    if (st->taken_uri && strcmp(st->taken_uri, uri) == 0) not_taken = 0;
+    else {
+        if (st->next_uri && strcmp(st->next_uri, uri) == 0) {
+            g_free(st->next_uri);
+            st->next_uri = NULL;
+        }
+        if (st->mix && !aux_mix_withdraw_next_uri(st->mix, uri)) not_taken = 0;
+    }
+    g_mutex_unlock(&st->mu);
+    return not_taken;
+}
+
+static void aux_gst_state_clear_taken_uri(AuxGstState* st) {
+    if (!st) return;
+    g_mutex_lock(&st->mu);
+    g_free(st->taken_uri);
+    st->taken_uri = NULL;
+    g_mutex_unlock(&st->mu);
+}
+
 static void aux_gst_state_set_next_uri(AuxGstState* st, const char* uri) {
     if (!st) return;
     g_mutex_lock(&st->mu);
@@ -716,6 +748,8 @@ static void aux_gst_state_free(AuxGstState* st) {
     g_mutex_lock(&st->mu);
     g_free(st->next_uri);
     st->next_uri = NULL;
+    g_free(st->taken_uri);
+    st->taken_uri = NULL;
     g_mutex_unlock(&st->mu);
     if (st->filter_pad) gst_object_unref(st->filter_pad);
     g_mutex_clear(&st->mu);
@@ -1042,6 +1076,8 @@ static void aux_gst_set_uri(GstElement* p, AuxGstState* st, const char* uri, Aux
         aux_gst_mix_mode(p, st, next);
     }
     g_mutex_lock(&st->mu);
+    g_free(st->taken_uri);
+    st->taken_uri = NULL;
     st->trim_next = aux_uri_is_whole_track(uri);
     st->seek_trim_next = aux_uri_seek_trim(uri);
     if (st->seek_trim_next) st->trim_next = TRUE;
@@ -1258,6 +1294,17 @@ func (p *Player) SetNextURI(uri string) {
 	p.mu.Unlock()
 }
 
+func (p *Player) WithdrawNextURI(uri string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.st == nil || uri == "" || p.committedURI == uri {
+		return false
+	}
+	cs := C.CString(uri)
+	defer C.free(unsafe.Pointer(cs))
+	return C.aux_gst_state_withdraw_next_uri(p.st, cs) != 0
+}
+
 // PlayURI loads the given URI (https:// or file://) and starts playback.
 func (p *Player) PlayURI(uri string) {
 	p.mu.Lock()
@@ -1391,6 +1438,7 @@ func (p *Player) stopLocked() {
 	p.retireMixLocked()
 	p.staging.Unlock()
 	C.aux_gst_state_set_next_uri(p.st, nil)
+	C.aux_gst_state_clear_taken_uri(p.st)
 	p.committedURI = ""
 	p.primaryPending = false
 	if p.st.mix != nil {
@@ -1558,10 +1606,21 @@ func (p *Player) popLocked(session *mixSession) (bool, func()) {
 		}
 		if session == nil && p.committedURI != "" {
 			uri := p.committedURI
-			p.committedURI = ""
 			if cb := p.onStreamStart; cb != nil {
-				return true, func() { cb(uri) }
+				return true, func() {
+					cb(uri)
+					p.mu.Lock()
+					if p.committedURI == uri {
+						p.committedURI = ""
+						if p.st != nil {
+							C.aux_gst_state_clear_taken_uri(p.st)
+						}
+					}
+					p.mu.Unlock()
+				}
 			}
+			p.committedURI = ""
+			C.aux_gst_state_clear_taken_uri(p.st)
 		}
 	case C.GST_MESSAGE_EOS:
 		if session != nil {

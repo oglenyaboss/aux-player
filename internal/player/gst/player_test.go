@@ -107,6 +107,33 @@ func TestEmbeddedGoodPluginsFallback(t *testing.T) {
 	}
 }
 
+func TestWithdrawNextURI(t *testing.T) {
+	t.Setenv("AUX_NULL_AUDIO", "1")
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Destroy()
+	uri := "http://127.0.0.1:9/stream/next/tok.aac"
+	p.SetNextURI(uri)
+	if !p.WithdrawNextURI(uri) {
+		t.Fatal("WithdrawNextURI(staged) = false, want true")
+	}
+	if !p.WithdrawNextURI(uri) {
+		t.Fatal("WithdrawNextURI(absent after withdraw) = false, want true (not taken)")
+	}
+	if !p.WithdrawNextURI(uri + "-other") {
+		t.Fatal("WithdrawNextURI(unstaged URI) = false, want true (not taken)")
+	}
+	p.SetNextURI(uri)
+	if !p.WithdrawNextURI(uri + "-other") {
+		t.Fatal("WithdrawNextURI(other URI) = false, want true (not taken)")
+	}
+	if !p.WithdrawNextURI(uri) {
+		t.Fatal("WithdrawNextURI(staged after unrelated withdraw) = false, want true")
+	}
+}
+
 func TestURIIsWholeTrack(t *testing.T) {
 	cases := []struct {
 		name string

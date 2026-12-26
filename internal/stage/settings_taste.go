@@ -309,9 +309,6 @@ func (m *Model) memEditKey(k, text string) {
 		s.buf = append(s.buf[:0], s.buf[s.cur:]...)
 		s.cur = 0
 		s.errMsg = ""
-	case "ctrl+k":
-		s.buf = s.buf[:s.cur]
-		s.errMsg = ""
 	default:
 		if text == "" {
 			return
@@ -360,7 +357,7 @@ func (m *Model) settingsRatedKey(k, text string) {
 		s.sel = max(0, s.sel-1)
 	case "down", "j":
 		s.sel = min(max(0, len(vis)-1), s.sel+1)
-	case "enter", "space":
+	case "enter":
 		if t, ok := picked(); ok {
 			kind := "more"
 			if t.Kind == "more" {

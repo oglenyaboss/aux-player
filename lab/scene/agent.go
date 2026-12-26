@@ -67,6 +67,12 @@ func (s *scene) onAction(a stage.Action) {
 		s.clock, s.said, s.emit = 0, 0, true
 	case stage.Say:
 		s.rebuild()
+	case stage.NewStream:
+		s.m.NextGatheringFresh(a.Text)
+		s.clock, s.said, s.emit = 0, 0, true
+	case stage.StopGathering:
+		s.m.NextFreshClear()
+		s.clock, s.said, s.emit = 0, 0, false
 	case stage.LaterPick:
 		s.rebuild()
 	case stage.ConnectApple:
@@ -85,6 +91,8 @@ func (s *scene) onAction(a stage.Action) {
 		s.mus.play(a)
 	case stage.MusicAppend:
 		s.mus.append(a)
+	case stage.MusicNext:
+		s.mus.next(a)
 	case stage.MusicSave:
 		s.mus.save(a)
 	case stage.MusicPlayAll:
@@ -131,4 +139,5 @@ func (s *scene) stream(dt float64) {
 		}
 	}
 	s.m.PortionDone(accepted, portionNote())
+	s.m.NextFreshClear()
 }

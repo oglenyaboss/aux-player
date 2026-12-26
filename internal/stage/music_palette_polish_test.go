@@ -67,7 +67,7 @@ func TestCountOf(t *testing.T) {
 func TestPaletteRootEntries(t *testing.T) {
 	m, r := paletteRU(t, 160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.25)
 	f := m.render()
 	y := mlRowOf(m, "избранное")
@@ -252,10 +252,11 @@ func TestPaletteGridMenuAnchor(t *testing.T) {
 	if c := f.at(x0-2, row-2); c == nil || c.ch != '╭' {
 		t.Errorf("the menu of the last tile does not start at its x: cell %d,%d is %q", x0-2, row-2, string(c.ch))
 	}
-	if row-2 != tileY+mlTileH+2 {
-		t.Errorf("the menu top %d does not hang under the tile %d", row-2, tileY)
+	h := len(m.mlMenuItems()) + 2
+	if row-2 != tileY-h {
+		t.Errorf("the menu top %d does not flip above the tile %d (full menu height %d)", row-2, tileY, h)
 	}
-	if row+1 > py+mlPanelRows(t, m)-1 || x0-2 < px || x0+len("play all") > px+m.mlPaletteW()-1 {
+	if row-2 < py || row-2+h > py+mlPanelRows(t, m) || x0-2 < px || x0+len("play all") > px+m.mlPaletteW()-1 {
 		t.Errorf("the menu of the last tile is not inside the panel")
 	}
 }
@@ -295,7 +296,7 @@ func TestPaletteQueueKey(t *testing.T) {
 	}
 }
 
-// A8: the bar offers ctrl+e on a song and drops tab before it.
+// A8: the palette bar carries exactly the applicable four caps.
 func TestPaletteQueueCap(t *testing.T) {
 	m, r := paletteRU(t, 160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
@@ -305,7 +306,10 @@ func TestPaletteQueueCap(t *testing.T) {
 	m.MusicRows(mlLastLoad(t, r).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
 	steps(m, 0.1)
 	frame := stripANSI(m.View())
-	for _, want := range []string{"ctrl+e", "в очередь"} {
+	if strings.Contains(frame, "ctrl+e") {
+		t.Errorf("the bar of a song still offers ctrl+e:\n%s", frame)
+	}
+	for _, want := range []string{"ctrl+n", "ctrl+k", "tab"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("the bar of a song has no %q:\n%s", want, frame)
 		}
@@ -319,11 +323,13 @@ func TestPaletteQueueCap(t *testing.T) {
 	m2.MusicRows(mlLastLoad(t, r2).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
 	steps(m2, 0.1)
 	frame = stripANSI(m2.View())
-	if !strings.Contains(frame, "ctrl+e") {
-		t.Errorf("the narrow bar lost ctrl+e:\n%s", frame)
+	if !strings.Contains(frame, "tab") {
+		t.Errorf("the narrow bar lost tab:\n%s", frame)
 	}
-	if strings.Contains(frame, "tab") {
-		t.Errorf("the narrow bar dropped ctrl+e before tab:\n%s", frame)
+	for _, gone := range []string{"ctrl+f", "ctrl+l", "ctrl+s"} {
+		if strings.Contains(frame, gone) {
+			t.Errorf("the narrow bar kept %q:\n%s", gone, frame)
+		}
 	}
 }
 

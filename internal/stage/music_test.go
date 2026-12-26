@@ -77,14 +77,14 @@ func TestMusicOpenFromPlay(t *testing.T) {
 	}
 }
 
-// A2: ctrl+o opens the screen from the intro; without it m still types into the input.
+// A2: tab opens the screen from the intro; without it m still types into the input.
 func TestMusicIntroKeys(t *testing.T) {
 	m, _ := musicSetup(t, 110, 32)
-	if !m.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro not taken")
+	if !m.Key("tab", "") {
+		t.Fatal("tab on the intro not taken")
 	}
 	if !m.MusicOpen() {
-		t.Fatal("ctrl+o did not open the music screen")
+		t.Fatal("tab did not open the music screen")
 	}
 	m.Key("esc", "")
 	if m.MusicOpen() {
@@ -225,7 +225,7 @@ func TestMusicCollectionDrill(t *testing.T) {
 // A8: a on a song appends it; a on a collection appends the whole of it.
 func TestMusicAppend(t *testing.T) {
 	m, r := musicSetup(t, 110, 32)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	m.MusicRows(1, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
 	m.Key("a", "")
 	app := recorded[MusicAppend](r)
@@ -245,7 +245,7 @@ func TestMusicAppend(t *testing.T) {
 // A9: an unplayable row never plays or queues, and says why.
 func TestMusicUnplayable(t *testing.T) {
 	m, r := musicSetup(t, 160, 45)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	up := MusicItem{ID: "u1", Kind: MusicSong, Title: "voice memo 03", Artist: "me", Dur: 42,
 		Unplayable: "upload without catalog match — can't play on Linux"}
 	m.MusicRows(1, []MusicItem{musicSong("s1", "Alpha", "One", 200), up}, "")
@@ -265,7 +265,7 @@ func TestMusicUnplayable(t *testing.T) {
 // esc gives the keys back.
 func TestMusicSearchTyping(t *testing.T) {
 	m, r := musicSetup(t, 110, 32)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	if !m.Key("/", "/") {
 		t.Fatal("/ not taken")
 	}
@@ -298,7 +298,7 @@ func TestMusicSearchTyping(t *testing.T) {
 // first song and walks into the album group.
 func TestMusicSearchGroups(t *testing.T) {
 	m, _ := musicSetup(t, 110, 32)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	m.Key("/", "/")
 	m.Key("g", "g")
 	m.Key("enter", "")
@@ -326,7 +326,7 @@ func TestMusicSearchGroups(t *testing.T) {
 // A12: empty and failed loads are drawn, and r asks again with a new generation.
 func TestMusicEmptyAndError(t *testing.T) {
 	m, r := musicSetup(t, 110, 32)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	m.MusicRows(1, nil, "")
 	if body := musicBodyText(m); !strings.Contains(body, "nothing here") {
 		t.Errorf("no empty state:\n%s", body)
@@ -342,10 +342,10 @@ func TestMusicEmptyAndError(t *testing.T) {
 	m.Key("left", "")
 	m.MusicRows(3, nil, "Apple Music: 503")
 	body := musicBodyText(m)
-	if !strings.Contains(body, "503") || !strings.Contains(body, "r — retry") {
+	if !strings.Contains(body, "503") || !strings.Contains(body, "enter — retry") {
 		t.Errorf("no error with a retry hint:\n%s", body)
 	}
-	m.Key("r", "")
+	m.Key("enter", "")
 	loads := recorded[MusicLoad](r)
 	last := loads[len(loads)-1]
 	if last.Gen != 4 || last.Section != MusicSongs || last.Parent != nil {
@@ -406,7 +406,7 @@ func musicRowOf(f *fb, m *Model, title string) int {
 // R3: a long list scrolls with the selection, and the rows carry thumbs, titles and length.
 func TestMusicScrollKeepsSelection(t *testing.T) {
 	m, _ := musicSetup(t, 110, 32)
-	m.Key("ctrl+o", "")
+	m.Key("tab", "")
 	rows := make([]MusicItem, 0, 40)
 	for i := range 40 {
 		rows = append(rows, musicSong(fmt.Sprintf("s%02d", i), "Artist", fmt.Sprintf("Track %02d", i), 200))
@@ -477,7 +477,7 @@ func TestMusicPreviewTheme(t *testing.T) {
 
 	m2, _ := musicSetup(t, 110, 32)
 	before := m2.to
-	m2.Key("ctrl+o", "")
+	m2.Key("tab", "")
 	m2.MusicRows(1, []MusicItem{musicSong("s9", "Gamma", "Nine", 200)}, "")
 	m2.Step(0.05)
 	if m2.to == before {

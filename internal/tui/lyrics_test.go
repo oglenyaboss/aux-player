@@ -168,7 +168,7 @@ func driveLyricsCmd(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
 	for _, msg := range stageMsgs(t, cmd) {
 		switch msg.(type) {
-		case lyricsDoneMsg, lyricsJumpDoneMsg, errMsg:
+		case lyricsDoneMsg, lyricsJumpDoneMsg, errMsg, queueDoneMsg:
 			_, next := m.Update(msg)
 			driveLyricsCmd(t, m, next)
 		}

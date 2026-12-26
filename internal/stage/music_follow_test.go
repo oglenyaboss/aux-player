@@ -5,25 +5,53 @@ import (
 	"testing"
 )
 
-// The switch starts off, ctrl+n flips it, and it outlives closing the screen.
+// followMenuIdx is where the actions menu keeps the follow switch.
+func followMenuIdx(t *testing.T, m *Model) int {
+	t.Helper()
+	for i, it := range m.mlMenuItems() {
+		if it.kind == mlMenuFollow {
+			return i
+		}
+	}
+	t.Fatal("the menu has no follow entry")
+	return -1
+}
+
+func toggleFollowMenu(t *testing.T, m *Model) {
+	t.Helper()
+	m.Key("ctrl+k", "")
+	for range followMenuIdx(t, m) {
+		m.Key("down", "")
+	}
+	m.Key("enter", "")
+}
+
+func closePalette(m *Model) {
+	for m.MusicOpen() {
+		m.Key("esc", "")
+	}
+}
+
+// The switch starts off, the menu entry flips it, and it outlives closing the screen.
 func TestMusicFollowToggle(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, musicStylePalette)
 	if m.Following() {
 		t.Fatal("the switch is on at launch")
 	}
 	refreshSongs(m, r, t, musicSong("a", "A", "Alpha", 100))
-	m.Key("ctrl+n", "")
+	toggleFollowMenu(t, m)
 	if !m.Following() {
-		t.Fatal("ctrl+n did not turn the switch on")
+		t.Fatal("the menu entry did not turn the switch on")
 	}
-	m.Key("ctrl+o", "")
+	closePalette(m)
 	m.OpenMusic()
+	mlOpenSection(t, m, MusicSongs)
 	if !m.Following() {
 		t.Fatal("the switch did not survive closing the screen")
 	}
-	m.Key("ctrl+n", "")
+	toggleFollowMenu(t, m)
 	if m.Following() {
-		t.Fatal("the second ctrl+n did not turn the switch off")
+		t.Fatal("the second menu run did not turn the switch off")
 	}
 	got := recorded[MusicFollow](r)
 	if len(got) != 2 || !got[0].On || got[1].On {
@@ -31,17 +59,30 @@ func TestMusicFollowToggle(t *testing.T) {
 	}
 }
 
-// The bar names the key and the state on a playable row.
+// The menu names the switch with its state on a playable row, and no bar
+// caption names a key for it.
 func TestMusicFollowInBar(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, musicStylePalette)
 	refreshSongs(m, r, t, musicSong("a", "A", "Alpha", 100))
-	if txt := m.renderText(); !strings.Contains(txt, "ctrl+n") || !strings.Contains(txt, "agent continues: off") {
-		t.Fatalf("the bar does not offer the switch:\n%s", txt)
+	if txt := m.renderText(); !strings.Contains(txt, "ctrl+n") {
+		t.Fatalf("the bar does not name ctrl+n for play next:\n%s", txt)
 	}
 	m.Key("ctrl+n", "")
-	m.MusicNotice("")
+	if got := recorded[MusicNext](r); len(got) != 1 || got[0].Item.ID != "a" {
+		t.Fatalf("ctrl+n sent %+v, want MusicNext for the song", r.acts)
+	}
+	if got := recorded[MusicFollow](r); len(got) != 0 || m.Following() {
+		t.Fatalf("ctrl+n touched the follow switch: %+v following=%v", got, m.Following())
+	}
+	m.Key("ctrl+k", "")
+	if txt := m.renderText(); !strings.Contains(txt, "agent continues: off") {
+		t.Fatalf("the menu does not offer the switch off:\n%s", txt)
+	}
+	m.Key("esc", "")
+	toggleFollowMenu(t, m)
+	m.Key("ctrl+k", "")
 	if txt := m.renderText(); !strings.Contains(txt, "agent continues: on") {
-		t.Fatalf("the bar does not show the switch on:\n%s", txt)
+		t.Fatalf("the menu does not show the switch on:\n%s", txt)
 	}
 }
 
@@ -56,11 +97,19 @@ func TestMusicFollowMenu(t *testing.T) {
 	if len(items) < 2 || items[len(items)-1].kind != mlMenuSettings {
 		t.Fatalf("menu = %+v, want the settings last", items)
 	}
-	follow := items[len(items)-2]
-	if follow.kind != mlMenuFollow || !strings.Contains(follow.label, "agent continues: off") {
-		t.Fatalf("menu = %+v, want the switch right before the settings", items)
+	fidx := -1
+	for i, it := range items {
+		if it.kind == mlMenuFollow {
+			fidx = i
+			if !strings.Contains(it.label, "agent continues: off") {
+				t.Fatalf("menu = %+v, want the switch off", items)
+			}
+		}
 	}
-	for range len(items) - 2 {
+	if fidx < 0 {
+		t.Fatalf("menu = %+v, want the switch carried", items)
+	}
+	for range fidx {
 		m.Key("down", "")
 	}
 	m.Key("enter", "")
@@ -74,7 +123,7 @@ func TestMusicFollowNoAgent(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, musicStylePalette)
 	m.o.NoAgent = true
 	refreshSongs(m, r, t, musicSong("a", "A", "Alpha", 100))
-	m.Key("ctrl+n", "")
+	toggleFollowMenu(t, m)
 	if m.Following() {
 		t.Fatal("the switch turned on without an agent")
 	}

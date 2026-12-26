@@ -600,3 +600,92 @@ func TestAutoMixOrdinaryBaseline(t *testing.T) {
 		t.Run(strconv.Itoa(rate), func(t *testing.T) { ordinaryPair(t, newRun(t), rate) })
 	}
 }
+
+func queueHandoffFile(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, fixtureWAV(44100, make([]byte, 2*44100*4)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return "file://" + path
+}
+
+func TestQueueHandoffWithdrawMixedOrdinary(t *testing.T) {
+	for _, exact := range []bool{false, true} {
+		t.Run(map[bool]string{false: "nonexact", true: "exact"}[exact], func(t *testing.T) {
+			t.Setenv("AUX_NULL_AUDIO", "1")
+			p, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Destroy()
+			a := queueHandoffFile(t, "a.wav")
+			b := queueHandoffFile(t, "b.wav")
+			started, errs := make(chan string, 4), make(chan error, 1)
+			eos := make(chan struct{}, 1)
+			p.OnStreamStart(func(u string) { started <- u })
+			p.OnError(func(e error) { errs <- e })
+			p.OnEOS(func() { eos <- struct{}{} })
+			p.mu.Lock()
+			p.openLockedPaused(a, 1, true)
+			p.mu.Unlock()
+			if !exact {
+				p.Stop()
+				p.mu.Lock()
+				p.openLockedPaused(a, 0, true)
+				p.mu.Unlock()
+			}
+			p.SetNextURI(b)
+			if !p.WithdrawNextURI(b) {
+				t.Fatal("WithdrawNextURI(staged ordinary B) = false, want true")
+			}
+			p.Play()
+			select {
+			case u := <-started:
+				t.Fatalf("withdrawn B started: %q", u)
+			case <-eos:
+			case e := <-errs:
+				t.Fatalf("error before EOS: %v", e)
+			case <-time.After(8 * time.Second):
+				t.Fatal("no EOS after withdrawn B")
+			}
+		})
+	}
+}
+
+func TestQueueHandoffTakenMixedOrdinary(t *testing.T) {
+	t.Setenv("AUX_NULL_AUDIO", "1")
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Destroy()
+	a := queueHandoffFile(t, "a.wav")
+	b := queueHandoffFile(t, "b.wav")
+	entered, release := make(chan string, 1), make(chan struct{})
+	errs := make(chan error, 1)
+	p.OnStreamStart(func(u string) {
+		entered <- u
+		<-release
+	})
+	p.OnError(func(e error) { errs <- e })
+	p.mu.Lock()
+	p.openLockedPaused(a, 1, true)
+	p.mu.Unlock()
+	p.SetNextURI(b)
+	p.Play()
+	select {
+	case u := <-entered:
+		if u != b {
+			t.Fatalf("stream-start = %q, want %q", u, b)
+		}
+	case e := <-errs:
+		t.Fatal(e)
+	case <-time.After(8 * time.Second):
+		t.Fatal("no B stream-start")
+	}
+	if p.WithdrawNextURI(b) {
+		t.Fatal("WithdrawNextURI(taken ordinary B) = true, want false")
+	}
+	close(release)
+}

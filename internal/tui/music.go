@@ -117,6 +117,23 @@ type musicAppendMsg struct {
 
 // musicAppendTracksMsg is the expanded track list behind an append of a collection.
 type musicAppendTracksMsg struct {
+	gen    int // musicPlayGen at load start; a queue replaced meanwhile drops the late album
+	item   stage.MusicItem
+	tracks []provider.Track
+	err    error
+}
+
+// musicNextMsg is the stage's play-next: one song, or a whole collection the
+// host expands before the answer lands as musicNextTracksMsg.
+type musicNextMsg struct {
+	item stage.MusicItem
+}
+
+// musicNextTracksMsg is the expanded track list behind a play-next of a
+// collection; gen is the musicPlayGen at load start, so a queue replaced
+// meanwhile drops the late album.
+type musicNextTracksMsg struct {
+	gen    int
 	item   stage.MusicItem
 	tracks []provider.Track
 	err    error
@@ -249,11 +266,12 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 	case musicFollowMsg:
 		if !msg.on {
 			if m.vibeAI.follow {
-				m.cancelVibeAI()
+				return m.cancelVibeAI()
 			}
 			return nil
 		}
-		if m.musicLast != nil && !m.vibeAI.busy {
+		if m.musicLast != nil && !m.vibeAI.busy && m.vibeAI.gather == nil {
+			m.userSerial++
 			return m.musicFollowCmd()
 		}
 		return nil
@@ -293,6 +311,53 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 			tracks = append(tracks, t)
 		}
 		return m.musicPlayTracks(tracks, &msg.item)
+	case musicNextMsg:
+		if msg.item.Unplayable != "" {
+			return nil
+		}
+		if msg.item.Kind != stage.MusicSong {
+			store := m.musicLibrary()
+			if store == nil {
+				st.MusicNotice(stage.Tr("Apple Music не подключён", "Apple Music is not connected"))
+				return nil
+			}
+			item := msg.item
+			tgt, ok := musicTargetFor(0, &item)
+			if !ok {
+				st.MusicNotice(item.Title + stage.Tr(" — не коллекция", " is not a collection"))
+				return nil
+			}
+			m.musicPlayGen++
+			gen := m.musicPlayGen
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), musicTimeout)
+				defer cancel()
+				r, err := store.Load(ctx, tgt.kind, tgt.id)
+				return musicNextTracksMsg{gen: gen, item: item, tracks: r.Songs, err: err}
+			}
+		}
+		return m.insertNextTracks([]provider.Track{m.musicTrackFor(msg.item)}, nil)
+	case musicNextTracksMsg:
+		if msg.gen != m.musicPlayGen {
+			return nil
+		}
+		if msg.err != nil {
+			st.MusicNotice("Apple Music: " + msg.err.Error())
+			return nil
+		}
+		tracks := make([]provider.Track, 0, len(msg.tracks))
+		for _, t := range msg.tracks {
+			if musicUploaded(t) {
+				continue
+			}
+			tracks = append(tracks, t)
+		}
+		if len(tracks) == 0 {
+			st.MusicNotice(stage.Tr("нечего добавить — нет доступных для воспроизведения треков", "nothing to queue — no playable tracks"))
+			return nil
+		}
+		item := msg.item
+		return m.insertNextTracks(tracks, &item)
 	case musicAppendMsg:
 		if msg.item.Unplayable != "" {
 			return nil
@@ -309,27 +374,33 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 				st.MusicNotice(item.Title + stage.Tr(" — не коллекция", " is not a collection"))
 				return nil
 			}
+			gen := m.musicPlayGen
 			return func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), musicTimeout)
 				defer cancel()
 				r, err := store.Load(ctx, tgt.kind, tgt.id)
-				return musicAppendTracksMsg{item: item, tracks: r.Songs, err: err}
+				return musicAppendTracksMsg{gen: gen, item: item, tracks: r.Songs, err: err}
 			}
 		}
 		t := m.musicTrackFor(msg.item)
 		var cmd tea.Cmd
 		if st.Phase() == stage.PhPlay {
-			cmd = m.appendQueue([]provider.Track{t})
-			if m.vibeAI.follow {
-				m.vibeAI.followSongs = append(m.vibeAI.followSongs, vibeai.Song{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album})
-			}
-			st.PortionDone([]stage.Track{musicStageTrack(t)}, "")
+			title := msg.item.Title
+			cmd = m.enqueueQueueOp(queueOp{kind: queueAppend, tracks: []provider.Track{t}, stageCards: []stage.Track{musicStageTrack(t)}, done: func() tea.Cmd {
+				if m.vibeAI.follow {
+					m.vibeAI.followSongs = append(m.vibeAI.followSongs, vibeai.Song{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album})
+				}
+				st.MusicNotice(stage.Tr("в очереди: ", "queued: ") + title)
+				return m.appendQueueDone(1)()
+			}})
 		} else {
 			cmd = m.musicPlayTracks([]provider.Track{t}, nil)
 		}
-		st.MusicNotice(stage.Tr("в очереди: ", "queued: ") + msg.item.Title)
 		return cmd
 	case musicAppendTracksMsg:
+		if msg.gen != m.musicPlayGen {
+			return nil
+		}
 		if msg.err != nil {
 			st.MusicNotice("Apple Music: " + msg.err.Error())
 			return nil
@@ -347,17 +418,19 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 		}
 		var cmd tea.Cmd
 		if st.Phase() == stage.PhPlay {
-			cmd = m.appendQueue(tracks)
-			if m.vibeAI.follow {
-				for _, t := range tracks {
-					m.vibeAI.followSongs = append(m.vibeAI.followSongs, vibeai.Song{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album})
+			title := msg.item.Title
+			cmd = m.enqueueQueueOp(queueOp{kind: queueAppend, tracks: tracks, stageCards: m.musicStageTracks(tracks, &msg.item), done: func() tea.Cmd {
+				if m.vibeAI.follow {
+					for _, t := range tracks {
+						m.vibeAI.followSongs = append(m.vibeAI.followSongs, vibeai.Song{ID: PlaybackID(t), Artist: t.Artist, Title: t.Title, Album: t.Album})
+					}
 				}
-			}
-			st.PortionDone(m.musicStageTracks(tracks, &msg.item), "")
+				st.MusicNotice(stage.Tr("в очереди: ", "queued: ") + title)
+				return m.appendQueueDone(len(tracks))()
+			}})
 		} else {
 			cmd = m.musicPlayTracks(tracks, &msg.item)
 		}
-		st.MusicNotice(stage.Tr("в очереди: ", "queued: ") + msg.item.Title)
 		return cmd
 	}
 	return nil
@@ -370,17 +443,29 @@ func (m *Model) musicPlayTracks(tracks []provider.Track, from *stage.MusicItem) 
 		m.vibeAIP.m.st.MusicNotice(stage.Tr("нет доступных для воспроизведения треков", "no playable tracks"))
 		return nil
 	}
-	m.cancelVibeAI()
-	cmd := m.setQueue(tracks)
-	m.musicLast = &musicSelection{tracks: tracks, from: from}
-	cards := m.musicStageTracks(tracks, from)
+	sel := &musicSelection{tracks: tracks, from: from}
 	st := m.vibeAIP.m.st
-	st.JumpPlay(cards, 0, 0)
-	st.MusicNotice(stage.Tr("играет: ", "playing: ") + tracks[0].Title)
-	if st.Following() {
-		return tea.Batch(cmd, m.musicFollowCmd())
-	}
-	return cmd
+	cards := m.musicStageTracks(tracks, from)
+	manualSerial := m.userSerial // agent requests only take serials; a manual set takes the current one
+	return m.enqueueQueueOp(queueOp{kind: queueSet, tracks: tracks, stageCards: cards, done: func() tea.Cmd {
+		// Only a user request made after this manual set was queued owns
+		// the agent now; internal turns, failures and adoptions do not.
+		current := m.userSerial == manualSerial
+		var cancelCmd tea.Cmd
+		if current {
+			cancelCmd = m.cancelVibeAI() // only a confirmed replacement cancels the agent (and any gathering); a refusal keeps its stream
+		}
+		m.vibeAIP.m.query = ""
+		m.musicLast = sel
+		if current && st.Phase() != stage.PhPlay {
+			st.JumpPlay(cards, 0, 0)
+		}
+		st.MusicNotice(stage.Tr("играет: ", "playing: ") + tracks[0].Title)
+		if current && st.Following() {
+			return tea.Batch(cancelCmd, m.musicFollowCmd())
+		}
+		return cancelCmd
+	}})
 }
 
 // musicFollowCmd starts an agent session over the manual selection: the selection
@@ -402,7 +487,7 @@ func (m *Model) musicFollowCmd() tea.Cmd {
 	r.followName = v.query
 	v.NextGathering("")
 	m.appendLog(fmt.Sprintf("[music] the agent continues after %q (%d tracks)", v.query, len(sel.tracks)))
-	return m.vibeAITurnCmd(musicFollowText(sel.tracks, sel.from), true, false)
+	return m.turnForRun(r, musicFollowText(sel.tracks, sel.from), true, false, nil)
 }
 
 // musicFollowList is how many selected tracks the request names; all of them count

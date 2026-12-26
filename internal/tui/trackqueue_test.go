@@ -39,7 +39,7 @@ func TestSetQueueKeepsLibraryTrackIdentity(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("setQueue returned no command with a player")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	if len(mp.setQueueTracks) != 1 {
 		t.Fatalf("track-aware calls = %d, want 1", len(mp.setQueueTracks))
 	}
@@ -73,7 +73,7 @@ func TestDelayedEngineFlushKeepsLibraryTrackIdentity(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("the flush returned no command once the player arrived")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	if len(mp.setQueueTracks) != 1 || mp.setQueueTracks[0][0].CatalogID != "1607993324" {
 		t.Fatalf("flushed tracks = %+v, want the catalog ID", mp.setQueueTracks)
 	}
@@ -90,7 +90,7 @@ func TestSetQueueGivesLegacyEngineLibraryID(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("setQueue returned no command")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	if !reflect.DeepEqual(mp.setQueueIDs, []string{"i.example"}) {
 		t.Fatalf("legacy IDs = %v, want i.example", mp.setQueueIDs)
 	}
@@ -106,15 +106,15 @@ func TestAppendKeepsLibraryTrackIdentity(t *testing.T) {
 		t.Fatalf("pendingTracks = %+v, want the catalog ID kept", m.vibeAI.pendingTracks)
 	}
 	m.player = mp
-	m.vibeAIFlushPending()()
+	_, _ = m.Update(m.vibeAIFlushPending()())
 	if len(mp.setQueueTracks) != 1 || mp.setQueueTracks[0][0].ID != "i.example" || mp.setQueueTracks[0][0].CatalogID != "1607993324" {
 		t.Fatalf("flushed tracks = %+v, want both IDs", mp.setQueueTracks)
 	}
 
 	mp2 := &trackQueueMockPlayer{mockPlayer: newMockPlayer()}
 	m2 := newModel(mp2)
-	m2.appendQueue([]provider.Track{lib})()
-	m2.appendQueue([]provider.Track{lib})()
+	_, _ = m2.Update(m2.appendQueue([]provider.Track{lib})())
+	_, _ = m2.Update(m2.appendQueue([]provider.Track{lib})())
 	if len(mp2.appendQueueTracks) != 2 {
 		t.Fatalf("append track-aware calls = %d, want 2", len(mp2.appendQueueTracks))
 	}
@@ -146,7 +146,7 @@ func TestRecentReplayKeepsKnownCatalogID(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("replaying the recent row produced no queue command")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	if len(mp.setQueueTracks) != 1 {
 		t.Fatalf("track-aware calls = %d, want 1", len(mp.setQueueTracks))
 	}
@@ -170,7 +170,7 @@ func TestRecentReplayKeepsRememberedCatalogID(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("replaying the recent row produced no queue command")
 	}
-	cmd()
+	_, _ = m.Update(cmd())
 	got := mp.setQueueTracks[0][0]
 	if got.ID != "i.example" || got.CatalogID != "1607993324" {
 		t.Fatalf("recent replay = ID %q, CatalogID %q; want the remembered catalog ID", got.ID, got.CatalogID)

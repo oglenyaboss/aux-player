@@ -368,6 +368,34 @@ func (h *musicHost) append(a stage.MusicAppend) {
 	h.scene.m.MusicNotice(stage.Tr("в очереди: ", "queued: ") + a.Item.Title)
 }
 
+// next puts one song, or a whole collection from the crate, right after the
+// playing track; with nothing playing it starts on them.
+func (h *musicHost) next(a stage.MusicNext) {
+	items := []stage.MusicItem{a.Item}
+	if a.Item.Kind != stage.MusicSong {
+		var songs []crateSong
+		if p := h.crate.playlist(strings.TrimPrefix(a.Item.ID, "pl-")); p != nil {
+			songs = p.tracks
+		} else if al := h.crate.album(strings.TrimPrefix(a.Item.ID, "alb-")); al != nil {
+			songs = al.songs
+		}
+		if len(songs) == 0 {
+			return
+		}
+		items = h.crate.items(songs)
+	}
+	tracks := make([]stage.Track, 0, len(items))
+	for _, it := range items {
+		if it.Unplayable == "" {
+			tracks = append(tracks, stage.Track{ID: it.ID, Artist: it.Artist, Title: it.Title, Album: it.Album, Dur: it.Dur})
+		}
+	}
+	if len(tracks) == 0 {
+		return
+	}
+	h.scene.m.InsertNext(tracks)
+}
+
 // save answers a library or Favorites save with the line the real host would show.
 func (h *musicHost) save(a stage.MusicSave) {
 	line := stage.Tr("в библиотеке: ", "in library: ")
