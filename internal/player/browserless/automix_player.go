@@ -348,6 +348,168 @@ func (p *Player) committedMixLocked() bool {
 	return false
 }
 
+func (p *Player) committedQueueIndexLocked() (int, bool) {
+	m := p.mix.active
+	if m == nil {
+		return -1, false
+	}
+	c, ok := m.gate.Committed()
+	if !ok {
+		return -1, false
+	}
+	for _, child := range []*mixInput{m.tail, m.whole} {
+		if child != nil && child.gate.generation == c.ChildGeneration && child.prep != nil {
+			return child.prep.idx, true
+		}
+	}
+	if m.tail != nil && m.tail.prep != nil {
+		return m.tail.prep.idx, true
+	}
+	idx, _, _ := p.candidateLocked(false)
+	return idx, true
+}
+
+func (p *Player) prepsAtLocked(idx int) []*preparedNext {
+	var preps []*preparedNext
+	for prep := range p.queuedOccurrencesLocked() {
+		if prep.idx == idx && !prep.removed && prep.streamURL != "" {
+			preps = append(preps, prep)
+		}
+	}
+	return preps
+}
+
+func (p *Player) retireStagedPrepLocked(prep *preparedNext) {
+	prep.removed = true
+	if p.stagedPreps[prep.streamURL] == prep {
+		delete(p.stagedPreps, prep.streamURL)
+	}
+}
+
+func (p *Player) retirePrepsAtLocked(idx int) {
+	for _, prep := range p.prepsAtLocked(idx) {
+		p.retireStagedPrepLocked(prep)
+	}
+}
+
+func (p *Player) withdrawStagedAtLocked(idx int) bool {
+	preps := p.prepsAtLocked(idx)
+	if len(preps) == 0 {
+		return false
+	}
+	withdrawer, ok := p.sink.(nextURIWithdrawer)
+	if !ok {
+		return true
+	}
+	claimed := false
+	for _, prep := range preps {
+		if !withdrawer.WithdrawNextURI(prep.streamURL) {
+			claimed = true
+		}
+	}
+	if !claimed {
+		for _, prep := range preps {
+			p.retireStagedPrepLocked(prep)
+		}
+	}
+	return claimed
+}
+
+func (p *Player) successorClaimedLocked(idx int) bool {
+	if committedIdx, committed := p.committedQueueIndexLocked(); committed && committedIdx == idx {
+		return true
+	}
+	if m := p.mix.active; m != nil {
+		for _, child := range []*mixInput{m.whole, m.tail} {
+			if child == nil || child.prep == nil || child.prep.removed || child.prep.idx != idx {
+				continue
+			}
+			if p.disarmPairLocked(false) {
+				return true
+			}
+			p.retireStagedPrepLocked(child.prep)
+			p.retirePrepsAtLocked(idx)
+			return false
+		}
+	}
+	return p.withdrawStagedAtLocked(idx)
+}
+
+func (p *Player) claimStagedSuccessorLocked() (int, bool) {
+	var preps []*preparedNext
+	for prep := range p.queuedOccurrencesLocked() {
+		if !prep.removed && prep.streamURL != "" && prep.idx != p.idx {
+			preps = append(preps, prep)
+		}
+	}
+	if len(preps) == 0 {
+		return -1, false
+	}
+	withdrawer, ok := p.sink.(nextURIWithdrawer)
+	if !ok {
+		idx := -1
+		for _, prep := range preps {
+			if prep == p.nextPrep {
+				idx = prep.idx
+				break
+			}
+		}
+		if idx < 0 {
+			if cand, _, cok := p.candidateLocked(false); cok {
+				for _, prep := range preps {
+					if prep.idx == cand {
+						idx = cand
+						break
+					}
+				}
+			}
+		}
+		if idx < 0 {
+			idx = preps[0].idx
+			for _, prep := range preps[1:] {
+				if prep.idx < idx {
+					idx = prep.idx
+				}
+			}
+		}
+		return idx, true
+	}
+	claimedIdx := -1
+	for _, prep := range preps {
+		if !withdrawer.WithdrawNextURI(prep.streamURL) {
+			claimedIdx = prep.idx
+		}
+	}
+	if claimedIdx >= 0 {
+		return claimedIdx, true
+	}
+	for _, prep := range preps {
+		p.retireStagedPrepLocked(prep)
+	}
+	return -1, false
+}
+
+func (p *Player) insertClaimLocked() (int, bool) {
+	if m := p.mix.active; m != nil {
+		for _, child := range []*mixInput{m.whole, m.tail} {
+			if child == nil || child.prep == nil || child.prep.removed {
+				continue
+			}
+			if p.disarmPairLocked(false) {
+				if committedIdx, committed := p.committedQueueIndexLocked(); committed {
+					return committedIdx, true
+				}
+				return child.prep.idx, true
+			}
+			idx := child.prep.idx
+			p.retireStagedPrepLocked(child.prep)
+			p.retirePrepsAtLocked(idx)
+			return -1, false
+		}
+	}
+	return p.claimStagedSuccessorLocked()
+}
+
 func (p *Player) canArmMixLocked() bool {
 	return !p.closed && p.mix.enabled && p.mix.sink != nil && p.mix.readiness != mixUnavailable && p.state.RepeatMode != player.RepeatModeOne
 }

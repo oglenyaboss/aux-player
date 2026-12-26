@@ -18,6 +18,10 @@ const (
 
 var ErrAudioBitrateSavedPreferenceOnly = errors.New("audio bitrate saved as preference; backend cannot change bitrate at runtime")
 
+var ErrQueueChanged = errors.New("queue changed: unexpected track at position")
+
+var ErrQueueCommitted = errors.New("queue track already committed")
+
 const ExplicitRestrictedError = "CONTENT_RESTRICTED: explicit restriction (failureType 3082)"
 
 // EQBand describes a single parametric equalizer band.
@@ -54,6 +58,7 @@ type State struct {
 	SeekLineOK  bool     // true when SeekLineID presented its first sample, false when it failed
 	Logs        []string // debug-only log entries since the last delivered state (not shown in status bar)
 	SkippedID   string   // catalog/library ID of a track JS silently skipped (unavailable/restricted)
+	QueuePos    int      // 1-based queue position of Track; 0 = unknown
 
 	AdvanceOnSkip func() error `json:"-"`
 }
@@ -115,6 +120,19 @@ type LineSeekerWithID interface {
 type NextQueuer interface {
 	// PlayNext inserts the given track IDs straight after the current track.
 	PlayNext(ids []string) error
+}
+
+// QueueEditor is implemented by players that own their queue and can edit
+// it live, checked by position and ID (either ID or CatalogID matches).
+// Edits return ErrQueueChanged when position and ID disagree. RemoveAt
+// returns ErrQueueCommitted for the playing track or one already being
+// mixed in; PlayAt on such a row restarts it instead. A refused edit
+// changes nothing. InsertNext lands straight after the playing track,
+// or after a committed successor pending in the sink, in one operation.
+type QueueEditor interface {
+	InsertNext(tracks []provider.Track) error
+	RemoveAt(idx int, id string) error
+	PlayAt(idx int, id string) error
 }
 
 // TrackQueuer is implemented by players that take full tracks, not just IDs. A

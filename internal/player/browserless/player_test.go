@@ -4,9 +4,11 @@ package browserless
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -358,7 +360,28 @@ type spySink struct {
 	pauses        atomic.Int32
 	mu            sync.Mutex
 	nextURI       string
+	takenURI      string
 	onStreamStart func(string)
+}
+
+func (s *spySink) WithdrawNextURI(uri string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if uri == s.takenURI {
+		return false
+	}
+	if s.nextURI == uri {
+		s.nextURI = ""
+	}
+	return true
+}
+
+func queueEditIDs(tracks []provider.Track) []string {
+	ids := make([]string, len(tracks))
+	for i, tr := range tracks {
+		ids[i] = tr.ID
+	}
+	return ids
 }
 
 func (s *spySink) Play()  { s.plays.Add(1) }
@@ -507,6 +530,131 @@ func TestGaplessStreamStartUsesCommittedURIAfterLateQueueRemoval(t *testing.T) {
 	p.mu.RUnlock()
 	if !ok || nextIdx != 1 || nextTrack.ID != "3" {
 		t.Errorf("nextCandidate after committed removed track = (%d, %q, %v), want (1, \"3\", true)", nextIdx, nextTrack.ID, ok)
+	}
+}
+
+func takenSuccessorPlayer(taken bool) (*Player, *spySink, string, provider.Track) {
+	sink := &spySink{}
+	a := provider.Track{ID: "A", Title: "A"}
+	b := provider.Track{ID: "B", Title: "B"}
+	url := "http://127.0.0.1:1234/stream/b-999/tok.aac"
+	prep := &preparedNext{idx: 1, track: b, streamURL: url}
+	p := &Player{
+		sink:        sink,
+		queue:       []provider.Track{a, b},
+		idx:         0,
+		nextPrep:    prep,
+		stagedPreps: map[string]*preparedNext{url: prep},
+	}
+	cur := a
+	p.state.Track = &cur
+	p.state.Playing = true
+	p.state.QueuePos = 1
+	sink.OnStreamStart(p.handleStreamStart)
+	p.mu.Lock()
+	p.stagePreparedLocked(prep)
+	p.mu.Unlock()
+	if taken {
+		sink.takenURI = url
+	}
+	return p, sink, url, b
+}
+
+func queueEditAdvanceTaken(t *testing.T, p *Player, sink *spySink, url string) {
+	t.Helper()
+	sink.onStreamStart(url)
+	st, _ := p.GetState()
+	if st.Track == nil || st.Track.ID != "B" {
+		t.Fatalf("playing = %+v, want the claimed successor B", st.Track)
+	}
+	if st.QueuePos != 2 {
+		t.Fatalf("B QueuePos = %d, want 2", st.QueuePos)
+	}
+}
+
+// F1: a successor the sink has already taken cannot be jumped over or
+// removed; the insertion lands after it and it still plays.
+func TestQueueEditTakenSuccessorInsertPlacesAfterIt(t *testing.T) {
+	p, sink, url, _ := takenSuccessorPlayer(true)
+	c := provider.Track{ID: "C", Title: "C"}
+	if err := p.InsertNext([]provider.Track{c}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "B", "C"}) {
+		t.Fatalf("queue = %v, want [A B C]", got)
+	}
+	queueEditAdvanceTaken(t, p, sink, url)
+	p.mu.RLock()
+	idx, next, ok := p.nextCandidateLocked()
+	p.mu.RUnlock()
+	if !ok || idx != 2 || next.ID != "C" {
+		t.Fatalf("next after claimed B = (%d, %q, %v), want (2, C, true)", idx, next.ID, ok)
+	}
+}
+
+func TestQueueEditTakenSuccessorRemoveRefused(t *testing.T) {
+	p, sink, url, _ := takenSuccessorPlayer(true)
+	if err := p.RemoveAt(1, "B"); !errors.Is(err, player.ErrQueueCommitted) {
+		t.Fatalf("RemoveAt(taken B) err = %v, want ErrQueueCommitted", err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "B"}) {
+		t.Fatalf("queue = %v, want [A B] unchanged", got)
+	}
+	queueEditAdvanceTaken(t, p, sink, url)
+}
+
+func TestQueueEditUntakenSuccessorEditsProceed(t *testing.T) {
+	p, sink, _, _ := takenSuccessorPlayer(false)
+	c := provider.Track{ID: "C", Title: "C"}
+	if err := p.InsertNext([]provider.Track{c}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "C", "B"}) {
+		t.Fatalf("queue = %v, want [A C B]", got)
+	}
+	sink.mu.Lock()
+	nextURI := sink.nextURI
+	sink.mu.Unlock()
+	if nextURI != "" {
+		t.Fatalf("sink nextURI = %q, want withdrawn before insertion", nextURI)
+	}
+
+	p2, sink2, _, _ := takenSuccessorPlayer(false)
+	if err := p2.RemoveAt(1, "B"); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p2.Queue()); !slices.Equal(got, []string{"A"}) {
+		t.Fatalf("queue = %v, want [A]", got)
+	}
+	sink2.mu.Lock()
+	nextURI2 := sink2.nextURI
+	sink2.mu.Unlock()
+	if nextURI2 != "" {
+		t.Fatalf("sink nextURI = %q, want withdrawn before removal", nextURI2)
+	}
+}
+
+func TestQueueEditWithdrawnSuccessorLaterEditsProceed(t *testing.T) {
+	p, _, _, _ := takenSuccessorPlayer(false)
+	c := provider.Track{ID: "C", Title: "C"}
+	d := provider.Track{ID: "D", Title: "D"}
+	if err := p.InsertNext([]provider.Track{c}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "C", "B"}) {
+		t.Fatalf("queue = %v, want [A C B]", got)
+	}
+	if err := p.RemoveAt(2, "B"); err != nil {
+		t.Fatalf("RemoveAt(withdrawn B) err = %v, want nil", err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "C"}) {
+		t.Fatalf("queue = %v, want [A C]", got)
+	}
+	if err := p.InsertNext([]provider.Track{d}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "D", "C"}) {
+		t.Fatalf("queue = %v, want [A D C]", got)
 	}
 }
 

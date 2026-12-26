@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,10 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/provider"
 	"github.com/oglenyaboss/aux-player/internal/provider/apple"
 )
+
+type nextURIWithdrawer interface {
+	WithdrawNextURI(string) bool
+}
 
 type audioSink interface {
 	PlayURI(uri string)
@@ -111,6 +116,8 @@ type Player struct {
 }
 
 var _ player.TrackQueuer = (*Player)(nil)
+
+var _ player.QueueEditor = (*Player)(nil)
 
 // ResetSessionExpired re-arms OnSessionExpired after a successful re-login.
 func (p *Player) ResetSessionExpired() {
@@ -604,6 +611,23 @@ func (p *Player) setStreamLocked(uri string, full *trackStream) {
 	}
 }
 
+func queueTrackMatchesID(t provider.Track, id string) bool {
+	return id != "" && (t.ID == id || t.CatalogID == id)
+}
+
+func (p *Player) syncQueuePosLocked() {
+	if p.state.Track == nil || p.idxRemoved || p.idx < 0 || p.idx >= len(p.queue) {
+		p.state.QueuePos = 0
+		return
+	}
+	row := p.queue[p.idx]
+	if queueTrackMatchesID(row, p.state.Track.ID) || queueTrackMatchesID(row, p.state.Track.CatalogID) {
+		p.state.QueuePos = p.idx + 1
+	} else {
+		p.state.QueuePos = 0
+	}
+}
+
 func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
 	p.clearSeekLineLocked()
 	p.idx, p.idxRemoved = prep.idx, prep.removed
@@ -623,6 +647,7 @@ func (p *Player) advancePreparedLocked(prep *preparedNext, full *trackStream) {
 	p.seekOffset = 0
 	p.ended = false
 	p.setStreamLocked(prep.streamURL, full)
+	p.syncQueuePosLocked()
 }
 
 // errNoCatalogMatch marks a library ID Apple has no catalog copy for.
@@ -873,6 +898,7 @@ func (p *Player) prepareSource(t provider.Track, allowMix bool) {
 	p.ended = false
 	p.idxRemoved = false
 	p.setStreamLocked("", nil)
+	p.syncQueuePosLocked()
 	s := p.state
 	bitrate := p.state.Bitrate
 	prefer256k := bitrate >= 256
@@ -1183,6 +1209,7 @@ func (p *Player) nextWithMix(allowMix bool) error {
 			p.state.Playing = false
 			p.state.Position = 0
 			p.setStreamLocked("", nil)
+			p.syncQueuePosLocked()
 			s := p.state
 			p.mu.Unlock()
 			p.sink.Stop()
@@ -1212,6 +1239,7 @@ func (p *Player) nextWithMix(allowMix bool) error {
 		p.seekOffset = 0
 		p.state.Playing = false
 		p.state.Position = 0
+		p.syncQueuePosLocked()
 		s := p.state
 		p.mu.Unlock()
 		p.clearNextURI()
@@ -1723,18 +1751,10 @@ func (p *Player) hasMixTransportLocked() bool {
 	return p.mix.enabled || p.mix.active != nil || p.streamer != nil && p.streamer.seekSource.Load() != nil
 }
 
-func (p *Player) RemoveFromQueue(idx int) error {
-	p.transport.Lock()
-	defer p.transport.Unlock()
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil
-	}
-	stop := false
+func (p *Player) removeFromQueueLocked(idx int) (stop, refresh bool, oldMix *mixPlayback) {
 	mixing := p.hasMixTransportLocked()
 	if idx >= 0 && idx < len(p.queue) {
-		p.queue = append(p.queue[:idx], p.queue[idx+1:]...)
+		p.queue = slices.Delete(p.queue, idx, idx+1)
 		for prep := range p.queuedOccurrencesLocked() {
 			if idx == prep.idx {
 				prep.removed = true
@@ -1748,7 +1768,7 @@ func (p *Player) RemoveFromQueue(idx int) error {
 			p.idx--
 			p.idxRemoved = true
 		case idx == p.idx:
-			defer p.detachMixLocked().release()
+			oldMix = p.detachMixLocked()
 			stop = true
 			p.state.Track = nil
 			p.state.Playing = false
@@ -1769,7 +1789,55 @@ func (p *Player) RemoveFromQueue(idx int) error {
 			p.idx = len(p.queue) - 1
 		}
 	}
-	refresh := p.refreshPairLocked()
+	refresh = p.refreshPairLocked()
+	p.syncQueuePosLocked()
+	return stop, refresh, oldMix
+}
+
+func (p *Player) RemoveFromQueue(idx int) error {
+	p.transport.Lock()
+	defer p.transport.Unlock()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	stop, refresh, oldMix := p.removeFromQueueLocked(idx)
+	defer oldMix.release()
+	s := p.state
+	p.mu.Unlock()
+	if stop && p.sink != nil {
+		p.sink.Stop()
+	}
+	p.bcast.Send(s)
+	if refresh {
+		p.prefetch()
+	}
+	return nil
+}
+
+func (p *Player) RemoveAt(idx int, id string) error {
+	p.transport.Lock()
+	defer p.transport.Unlock()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	if idx < 0 || idx >= len(p.queue) || !queueTrackMatchesID(p.queue[idx], id) {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
+	if p.state.Track != nil && !p.idxRemoved && idx == p.idx {
+		p.mu.Unlock()
+		return player.ErrQueueCommitted
+	}
+	if p.successorClaimedLocked(idx) {
+		p.mu.Unlock()
+		return player.ErrQueueCommitted
+	}
+	stop, refresh, oldMix := p.removeFromQueueLocked(idx)
+	defer oldMix.release()
 	s := p.state
 	p.mu.Unlock()
 	if stop && p.sink != nil {
@@ -1799,6 +1867,7 @@ func (p *Player) MoveInQueue(from, to int) error {
 			prep.idx = movedIndex(prep.idx, prep.removed, from, to)
 		}
 	}
+	p.syncQueuePosLocked()
 	refresh := p.refreshPairLocked()
 	s := p.state
 	p.mu.Unlock()
@@ -1821,6 +1890,93 @@ func (p *Player) QueueIndex() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.idx
+}
+
+func (p *Player) InsertNext(tracks []provider.Track) error {
+	if len(tracks) == 0 {
+		return nil
+	}
+	p.transport.Lock()
+	defer p.transport.Unlock()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	committedIdx, committed := p.committedQueueIndexLocked()
+	claimedIdx, claimed := -1, false
+	if !committed {
+		claimedIdx, claimed = p.insertClaimLocked()
+	}
+	pos := p.idx + 1
+	switch {
+	case committed:
+		pos = committedIdx + 1
+	case claimed:
+		pos = claimedIdx + 1
+	case len(p.queue) == 0:
+		pos = 0
+	case p.ended:
+		pos = p.idx + 1
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	if pos > len(p.queue) {
+		pos = len(p.queue)
+	}
+	startFirst := !committed && !claimed && (len(p.queue) == 0 || p.ended)
+	inserted := append([]provider.Track(nil), tracks...)
+	p.queue = slices.Insert(p.queue, pos, inserted...)
+	for prep := range p.queuedOccurrencesLocked() {
+		if prep.idx >= pos {
+			prep.idx += len(inserted)
+		}
+	}
+	var first provider.Track
+	refresh := false
+	if startFirst {
+		p.idx = pos
+		first = p.queue[pos]
+	} else {
+		if !p.idxRemoved && pos <= p.idx {
+			p.idx += len(inserted)
+		}
+		if !committed && !claimed {
+			refresh = p.refreshPairLocked()
+		}
+		p.syncQueuePosLocked()
+	}
+	s := p.state
+	p.mu.Unlock()
+	if startFirst {
+		p.startTrack(first)
+		return nil
+	}
+	p.bcast.Send(s)
+	if refresh {
+		p.prefetch()
+	}
+	return nil
+}
+
+func (p *Player) PlayAt(idx int, id string) error {
+	p.transport.Lock()
+	defer p.transport.Unlock()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	if idx < 0 || idx >= len(p.queue) || !queueTrackMatchesID(p.queue[idx], id) {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
+	p.idx = idx
+	t := p.queue[p.idx]
+	p.mu.Unlock()
+	p.startTrack(t)
+	return nil
 }
 
 func (p *Player) PlayQueueIndex(idx int) error {
@@ -1870,6 +2026,7 @@ func (p *Player) ClearQueue() error {
 			}
 		}
 	}
+	p.syncQueuePosLocked()
 	s := p.state
 	p.mu.Unlock()
 	p.clearNextURI()
