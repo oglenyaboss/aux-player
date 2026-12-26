@@ -867,6 +867,9 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		return tea.Batch(waitVibeAI(r.events), m.vibeAIDone(msg))
 
 	case VibeAIActionMsg:
+		if msg.Action == VibeAISave && r.playlist == nil {
+			return m.startSaveQueue(false)
+		}
 		if len(r.feed.tracks) == 0 {
 			return nil
 		}
@@ -901,6 +904,9 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 
 	case VibeAIRateMsg:
 		return m.vibeAIRateRun(r, msg.Index, msg.Rating)
+
+	case saveQueueDoneMsg:
+		return m.handleSaveQueueDone(msg)
 
 	case vibeAISavedMsg:
 		if msg.run != nil && msg.run != r {
@@ -1224,7 +1230,6 @@ func (m *Model) vibeAIHandoff(s player.State) tea.Cmd {
 	}
 	hadLast := m.musicLast != nil
 	v := m.vibeAIP.m
-	saveRefill := st.refill && r.playlistID != ""
 	r.stagedInflight = true // the marker stays until the append lands, holding off extra refills
 	discard := func() {
 		r.stagedInflight = false
@@ -1258,9 +1263,9 @@ func (m *Model) vibeAIHandoff(s player.State) tea.Cmd {
 			r.later = st.later
 			v.AskLater(*st.later)
 		}
-		if saveRefill {
+		if st.refill {
 			_ = m.appendQueueDone(len(tracks))()
-			return m.vibeAISaveCmd()
+			return m.startSaveQueue(true)
 		}
 		return m.appendQueueDone(len(tracks))()
 	}, fail: func() {
@@ -1588,7 +1593,7 @@ func (m *Model) vibeAIFlushPending() tea.Cmd {
 		if curIdx >= 0 && curIdx < len(m.queueTracks) {
 			curID = PlaybackID(m.queueTracks[curIdx])
 		}
-		op := queueOp{kind: queueSet, tracks: tracks}
+		op := queueOp{kind: queueSet, tracks: tracks, replay: true}
 		replay := func() tea.Cmd {
 			if sel != nil {
 				m.musicLast = sel
@@ -1622,7 +1627,7 @@ func (m *Model) vibeAIFlushPending() tea.Cmd {
 	} else if pick != nil {
 		m.vibeAI.pickSetHeld = false
 		pop := pick.op
-		cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSet, tracks: pop.tracks, stageCards: pop.stageCards, done: pop.done, failCmd: pop.failCmd}))
+		cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSet, tracks: pop.tracks, stageCards: pop.stageCards, done: pop.done, failCmd: pop.failCmd, replay: true}))
 	}
 	if gather != nil {
 		gop := gather.op

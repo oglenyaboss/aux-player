@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -434,16 +433,6 @@ func TestNewStreamRunsPlaylistSaveRefreshesList(t *testing.T) {
 	}
 }
 
-type runsNameFake struct {
-	nsFakeEngine
-	name string
-}
-
-func (n *runsNameFake) SavePlaylist(_ context.Context, name, _ string, _ []vibeai.Track) (string, error) {
-	n.name = name
-	return "pl", nil
-}
-
 // F22 + stale manual ownership: a confirmed swap adopts the new request as
 // the playlist name and drops the manual selection; a refused swap does not.
 func TestNewStreamRunsAdoptQueryAndMusicLast(t *testing.T) {
@@ -451,8 +440,9 @@ func TestNewStreamRunsAdoptQueryAndMusicLast(t *testing.T) {
 		m, _ := nsQueueModel(t, "A", "B", "C")
 		m.vibeAIP.m.query = "old"
 		m.musicLast = &musicSelection{}
-		e := &runsNameFake{}
-		nsSendNewStream(m, "new").engine = e
+		p := &sqFakeProvider{}
+		m.provider = p
+		nsSendNewStream(m, "new")
 		nsFeed(t, m, nsGatherHandle(m, vibeAIDoneMsg{tracks: nsTracks("x", "y", "z")}))
 		if got := m.vibeAIP.m.Query(); got != "new" {
 			t.Fatalf("query=%q, want new after the confirmed swap", got)
@@ -461,8 +451,14 @@ func TestNewStreamRunsAdoptQueryAndMusicLast(t *testing.T) {
 			t.Fatal("stale musicLast survived the confirmed swap")
 		}
 		nsFeed(t, m, press(m, "w"))
-		if e.name != "AUX \u00b7 new" {
-			t.Fatalf("save name=%q, want AUX \u00b7 new", e.name)
+		if len(p.creates) != 1 {
+			t.Fatalf("creates=%+v, want one playlist saved through the provider", p.creates)
+		}
+		if p.creates[0].name != "AUX \u00b7 new" {
+			t.Fatalf("save name=%q, want AUX \u00b7 new", p.creates[0].name)
+		}
+		if got := sqIDs(p.creates[0].ids); got != "x,y,z" {
+			t.Fatalf("save ids=%q, want x,y,z", got)
 		}
 	})
 	t.Run("failure keeps", func(t *testing.T) {

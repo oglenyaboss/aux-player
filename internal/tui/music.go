@@ -455,6 +455,7 @@ func (m *Model) musicPlayTracks(tracks []provider.Track, from *stage.MusicItem) 
 		if current {
 			cancelCmd = m.cancelVibeAI() // only a confirmed replacement cancels the agent (and any gathering); a refusal keeps its stream
 		}
+		m.vibeAIP.m.query = ""
 		m.musicLast = sel
 		if current && st.Phase() != stage.PhPlay {
 			st.JumpPlay(cards, 0, 0)

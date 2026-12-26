@@ -391,13 +391,28 @@ func TestStagePlayActions(t *testing.T) {
 	if !ok || later.Raw != "1" {
 		t.Fatalf("toast answer = %#v, want raw 1", later)
 	}
-	msgs = stageMsgs(t, press(m, "w"))
+	p := &sqFakeProvider{}
+	m.provider = p
+	cmd := press(m, "w")
+	if cmd == nil {
+		t.Fatal("w in the player produced no save command")
+	}
+	if len(p.creates) != 0 {
+		t.Fatalf("creates = %+v, want no provider IO inside Update", p.creates)
+	}
+	msgs = stageMsgs(t, cmd)
+	if len(p.creates) != 1 || sqIDs(p.creates[0].ids) != "1,2,3" {
+		t.Fatalf("creates = %+v, want the confirmed queue 1,2,3", p.creates)
+	}
 	if len(msgs) != 1 {
 		t.Fatalf("save msgs = %#v, want one", msgs)
 	}
-	if msgs[0] != (VibeAIActionMsg{Action: VibeAISave}) {
-		t.Fatalf("save = %#v", msgs[0])
+	done, ok := msgs[0].(saveQueueDoneMsg)
+	if !ok {
+		t.Fatalf("save result = %#v, want saveQueueDoneMsg", msgs[0])
 	}
+	_, next := m.Update(done)
+	musicFeed(t, m, next)
 	// r in the player opens the agent palette for a new stream; nothing is
 	// sent and the player stays on screen.
 	msgs = stageMsgs(t, press(m, "r"))

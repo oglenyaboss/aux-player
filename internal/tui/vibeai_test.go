@@ -286,18 +286,29 @@ func TestVibeAI_ProviderTracks(t *testing.T) {
 
 func TestVibeAI_SaveTwiceSamePortion(t *testing.T) {
 	m := openVibeWithPortion(t)
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
+	p := &sqFakeProvider{}
+	m.provider = p
+	cmd := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
 		t.Fatal("first save should run")
 	}
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) != nil {
-		t.Error("saving the same portion twice should be a no-op")
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 1 || sqIDs(p.creates[0].ids) != "1,2,3" {
+		t.Fatalf("creates = %+v, want the whole queue 1,2,3", p.creates)
 	}
-	m.handleVibeAIMsg(vibeAISavedMsg{gen: m.vibeAI.gen, id: "p.1", name: "AUX · x", n: 3, created: true})
+	if got := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}); got != nil {
+		t.Error("saving the same queue twice should be a no-op")
+	}
 	m.vibeAITurnCmd("", false, false)
-	m.handleVibeAIMsg(vibeAIDoneMsg{gen: m.vibeAI.gen, tracks: vibeTracks(), elapsed: time.Second})
-	m.Update(playerStateMsg{Track: &provider.Track{ID: "3"}})
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
-		t.Error("a new portion should append to the linked playlist")
+	m.queueTracks = append(m.queueTracks, provider.Track{ID: "4", CatalogID: "4", Title: "Four"})
+	m.queueIDs = append(m.queueIDs, "4")
+	cmd = m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
+		t.Fatal("a new tail should append to the linked playlist")
+	}
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 1 || len(p.adds) != 1 || p.adds[0] != (sqAdd{playlistID: "p.1", trackID: "4"}) {
+		t.Fatalf("creates = %+v adds = %+v, want 4 only appended", p.creates, p.adds)
 	}
 }
 
@@ -1521,12 +1532,21 @@ func TestVibeAIListenPlaysSide(t *testing.T) {
 
 func TestVibeAIStreamSaveErrorAllowsRetry(t *testing.T) {
 	m := openVibeWithPortion(t)
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
+	p := &sqFakeProvider{createErr: errors.New("status 403")}
+	m.provider = p
+	cmd := m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
 		t.Fatal("first save should run")
 	}
-	m.handleVibeAIMsg(vibeAISavedMsg{gen: m.vibeAI.gen, err: errors.New("boom")})
-	if m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave}) == nil {
-		t.Error("a failed stream save must be retryable")
+	musicFeed(t, m, cmd)
+	p.createErr = nil
+	cmd = m.handleVibeAIMsg(VibeAIActionMsg{Action: VibeAISave})
+	if cmd == nil {
+		t.Fatal("a failed stream save must be retryable")
+	}
+	musicFeed(t, m, cmd)
+	if len(p.creates) != 2 {
+		t.Fatalf("creates = %+v, want the retry to create again", p.creates)
 	}
 }
 

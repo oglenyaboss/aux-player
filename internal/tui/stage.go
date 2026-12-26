@@ -336,7 +336,13 @@ func (s *stageScreen) act(a stage.Action) {
 			s.out = append(s.out, msg)
 		}
 	case stage.Save:
-		s.out = append(s.out, VibeAIActionMsg{Action: VibeAISave})
+		if s.st.Phase() == stage.PhPlay {
+			if cmd := s.host.startSaveQueue(false); cmd != nil {
+				s.cmds = append(s.cmds, cmd)
+			}
+		} else {
+			s.out = append(s.out, VibeAIActionMsg{Action: VibeAISave})
+		}
 	case stage.Listen:
 		s.out = append(s.out, VibeAIActionMsg{Action: VibeAIListen})
 	case stage.LyricsRequest:

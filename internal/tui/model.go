@@ -53,6 +53,11 @@ type Model struct {
 	qActive       bool                      // a queue mutation is with the player
 	qKind         queueOpKind               // kind of the mutation with the player
 	qGen          int                       // structural queue version; index ops from an older version are stale
+	queueSetGen   int                       // confirmed queue replacements; a queue save belongs to one generation
+	queueSave     saveQueueState            // the playlist the confirmed queue was saved into, with its saved prefix
+	saveSerial    int                       // serial of the latest queue save; older completions are stale
+	saveFlight    bool                      // a queue save is with the provider
+	saveRefill    []string                  // queue snapshot of a refill that landed while a save was in flight
 	qFailedSetGen int                       // musicPlayGen of the last refused set; appends bound to it drop
 	pendingGather *pendingConfirm           // a gather set held apart from the pending queue for the delayed flush
 	pendingPick   *pendingConfirm           // a first-pick set held for the delayed flush to confirm or refuse
@@ -250,7 +255,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
-	case vibeAIProgressMsg, vibeAIAskMsg, vibeAIPickMsg, vibeAIPlaylistMsg, vibeAIDoneMsg, vibeAISavedMsg, stageTickMsg, stageCoverMsg, stageStepMsg, stageModelsMsg, stageMemoryMsg, stageRatedMsg, AppleLoginMsg,
+	case vibeAIProgressMsg, vibeAIAskMsg, vibeAIPickMsg, vibeAIPlaylistMsg, vibeAIDoneMsg, vibeAISavedMsg, saveQueueDoneMsg, stageTickMsg, stageCoverMsg, stageStepMsg, stageModelsMsg, stageMemoryMsg, stageRatedMsg, AppleLoginMsg,
 		VibeAIAnswersMsg, VibeAISubmitMsg, VibeAINewStreamMsg, VibeAIStopGatherMsg, VibeAICancelMsg, VibeAIActionMsg, VibeAILaterMsg, VibeAIRateMsg:
 		cmds = append(cmds, m.handleVibeAIMsg(msg))
 

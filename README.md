@@ -67,7 +67,7 @@ One set of keys works on every screen, on English and Russian keyboard layouts a
 | `t` | Lyrics |
 | `+` | More like this |
 | `-` | Less like this |
-| `w` | Save the queue as a playlist |
+| `w` | Save the whole queue as a playlist, in order. Pressing it again adds only tracks appended at the end; after a middle edit it saves a new playlist |
 | `↑` / `↓` (or `k` / `j`) | Move the queue cursor over the waiting tracks |
 | `enter` | Play the track under the queue cursor |
 | `d` | Remove the track under the queue cursor |

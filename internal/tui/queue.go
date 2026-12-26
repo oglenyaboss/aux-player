@@ -80,6 +80,7 @@ type pendingConfirm struct {
 	priorStreamForID   string
 	priorStreamForPos  int
 	priorQGen          int
+	priorQueueSetGen   int
 	priorStateGenFloor uint64
 }
 
@@ -112,6 +113,7 @@ type queueOp struct {
 	swapBound *swapToken // a transport aimed at pre-swap audio: dropped once the swap succeeds
 	ownerRun  *vibeAIRun // the run an agent append belongs to; a swap-out drops it
 	hold      bool       // with no player, the confirmation waits for the pending flush
+	replay    bool       // startup replay of an already published queue, not a new queue identity
 	sessGen   int        // agent session an append belongs to; steering within it keeps the append
 	setGen    int
 	playGen   int
@@ -170,6 +172,7 @@ func (m *Model) enqueueQueueOp(op queueOp) tea.Cmd {
 				priorStreamForID:   m.vibeAI.streamForID,
 				priorStreamForPos:  m.vibeAI.streamForPos,
 				priorQGen:          m.qGen,
+				priorQueueSetGen:   m.queueSetGen,
 				priorStateGenFloor: m.stateGenFloor,
 			}
 			m.applyQueueOp(op)
@@ -423,6 +426,7 @@ func (m *Model) clearPendingPick() {
 	m.musicLast = slot.priorMusicLast
 	m.vibeAI.streamForID, m.vibeAI.streamForPos = slot.priorStreamForID, slot.priorStreamForPos
 	m.qGen = slot.priorQGen
+	m.queueSetGen = slot.priorQueueSetGen
 	m.stateGenFloor = slot.priorStateGenFloor
 }
 
@@ -488,6 +492,9 @@ func (m *Model) applyQueueOp(op queueOp) {
 			m.stateGenFloor = m.playerState.Generation
 		}
 		m.qGen++
+		if !op.replay {
+			m.queueSetGen++
+		}
 		m.queueTracks = append([]provider.Track(nil), op.tracks...)
 		m.queueIDs = queueIDsOf(op.tracks)
 		if noPlayer {
