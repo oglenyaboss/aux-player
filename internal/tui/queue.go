@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -28,17 +29,72 @@ const (
 
 var errQueueSuperseded = errors.New("queue op superseded")
 
+// swapToken arbitrates a gathering swap set between Update and the command
+// goroutine that runs it: revocable until that goroutine CASes it to
+// started just before it calls the player, irreversible from then on.
+type swapToken struct{ state atomic.Int32 }
+
+const (
+	swapPending int32 = iota
+	swapRevoked
+	swapStarted
+	swapSucceeded
+	swapFailed
+)
+
+func (t *swapToken) revoke() bool { return t.state.CompareAndSwap(swapPending, swapRevoked) }
+
+func (t *swapToken) start() bool { return t.state.CompareAndSwap(swapPending, swapStarted) }
+
+// revokeOrStarted makes the one revocation attempt: winning it means the
+// swap never reached the player; losing it to a started token means the
+// player call is already irreversible. A decided token is neither.
+func (t *swapToken) revokeOrStarted() bool {
+	if t.revoke() {
+		return false
+	}
+	return t.state.Load() == swapStarted
+}
+
+func (t *swapToken) finish(ok bool) {
+	to := swapFailed
+	if ok {
+		to = swapSucceeded
+	}
+	t.state.CompareAndSwap(swapStarted, to)
+}
+
+// pendingConfirm is a set held separately from the pending queue until
+// the delayed player flush lands it. For a held pick, the prior snapshots
+// are the pending queue, host queue, playback state and ownership before
+// the pick applied, restored when the pick is dropped so no ghost music
+// flushes later. The set owns them while its playGen is still the latest.
+type pendingConfirm struct {
+	op                 queueOp
+	priorIDs           []string
+	priorTracks        []provider.Track
+	priorQueue         []provider.Track
+	priorQueueIDs      []string
+	priorState         player.State
+	priorMusicLast     *musicSelection
+	priorStreamForID   string
+	priorStreamForPos  int
+	priorQGen          int
+	priorStateGenFloor uint64
+}
+
 // queueOp is one queue mutation in the host FIFO. The player runs one op at
 // a time; the host copy changes only when its result lands in Update. done
 // runs on that same confirmation, fail on a refusal, when the prior queue
 // and selection stay as they were.
 type queueOp struct {
-	kind   queueOpKind
-	tracks []provider.Track
-	idx    int
-	id     string
-	done   func() tea.Cmd
-	fail   func()
+	kind    queueOpKind
+	tracks  []provider.Track
+	idx     int
+	id      string
+	done    func() tea.Cmd
+	fail    func()
+	failCmd func(error) tea.Cmd // refusal hook that may answer with a command
 	// stageCards are the screen cards for a set (the whole queue) or an
 	// append (the landed tracks), carrying shared album artwork.
 	stageCards []stage.Track
@@ -50,10 +106,15 @@ type queueOp struct {
 	qgen int
 	// vibeGen binds an agent append to its session; setGen binds the rest of
 	// a portion to the success of the set that started it (its playGen).
-	vibeGen int
-	sessGen int // agent session an append belongs to; steering within it keeps the append
-	setGen  int
-	playGen int
+	vibeGen   int
+	gatherRun *vibeAIRun // a new-stream swap: only while that run still gathers
+	swap      *swapToken // the swap set's revocable-before-start token
+	swapBound *swapToken // a transport aimed at pre-swap audio: dropped once the swap succeeds
+	ownerRun  *vibeAIRun // the run an agent append belongs to; a swap-out drops it
+	hold      bool       // with no player, the confirmation waits for the pending flush
+	sessGen   int        // agent session an append belongs to; steering within it keeps the append
+	setGen    int
+	playGen   int
 	// drop runs when the op is discarded before dispatch (superseded).
 	drop func()
 	// skip is the advance callback for a restricted-track auto-skip.
@@ -92,6 +153,29 @@ func (m *Model) enqueueQueueOp(op queueOp) tea.Cmd {
 		m.awaitingState = true
 	}
 	if m.player == nil {
+		if op.hold && op.gatherRun != nil {
+			cp := op
+			m.pendingGather = &pendingConfirm{op: cp}
+			return nil
+		}
+		if op.hold {
+			cp := op
+			slot := &pendingConfirm{op: cp,
+				priorIDs:           append([]string(nil), m.vibeAI.pendingIDs...),
+				priorTracks:        append([]provider.Track(nil), m.vibeAI.pendingTracks...),
+				priorQueue:         append([]provider.Track(nil), m.queueTracks...),
+				priorQueueIDs:      append([]string(nil), m.queueIDs...),
+				priorState:         m.playerState,
+				priorMusicLast:     m.musicLast,
+				priorStreamForID:   m.vibeAI.streamForID,
+				priorStreamForPos:  m.vibeAI.streamForPos,
+				priorQGen:          m.qGen,
+				priorStateGenFloor: m.stateGenFloor,
+			}
+			m.applyQueueOp(op)
+			m.pendingPick = slot
+			return nil
+		}
 		m.applyQueueOp(op)
 		if op.done != nil {
 			return op.done()
@@ -142,6 +226,18 @@ func (m *Model) queueOpRefusal(op queueOp) (queueDoneMsg, bool) {
 			return queueDoneMsg{op: op, err: player.ErrQueueChanged}, true
 		}
 	}
+	if op.gatherRun != nil && m.vibeAI.gather != op.gatherRun {
+		return queueDoneMsg{op: op, err: errQueueSuperseded}, true
+	}
+	if op.swap != nil && op.swap.state.Load() == swapRevoked {
+		return queueDoneMsg{op: op, err: errQueueSuperseded}, true
+	}
+	if op.swapBound != nil && op.swapBound.state.Load() == swapSucceeded {
+		return queueDoneMsg{op: op, err: errQueueSuperseded}, true
+	}
+	if op.ownerRun != nil && m.vibeAI != op.ownerRun {
+		return queueDoneMsg{op: op, err: errQueueSuperseded}, true
+	}
 	if op.vibeGen != 0 && op.vibeGen != m.vibeAI.gen {
 		return queueDoneMsg{op: op, err: errQueueSuperseded}, true
 	}
@@ -157,6 +253,9 @@ func (m *Model) queueOpRefusal(op queueOp) (queueDoneMsg, bool) {
 func runQueueOp(p player.Player, op queueOp) queueDoneMsg {
 	if p == nil {
 		return queueDoneMsg{op: op, err: errQueueNoEditor}
+	}
+	if op.swap != nil && !op.swap.start() {
+		return queueDoneMsg{op: op, err: errQueueSuperseded}
 	}
 	var err error
 	switch op.kind {
@@ -213,13 +312,20 @@ func (m *Model) handleQueueDone(msg queueDoneMsg) tea.Cmd {
 	var extra []tea.Cmd
 	switch {
 	case errors.Is(msg.err, errQueueSuperseded):
+		if msg.op.swap != nil {
+			msg.op.swap.revoke()
+		}
 		if msg.op.kind == queueNext || msg.op.kind == queuePrev || msg.op.kind == queueSkip {
 			m.awaitingState = false
+			extra = append(extra, m.vibeAIHandoff(m.playerState), m.vibeAIStreamTick(m.playerState))
 		}
 		if msg.op.drop != nil {
 			msg.op.drop()
 		}
 	case msg.err != nil:
+		if msg.op.swap != nil {
+			msg.op.swap.finish(false)
+		}
 		if msg.op.kind == queueSet && msg.op.playGen != 0 {
 			m.qFailedSetGen = msg.op.playGen
 		}
@@ -229,6 +335,11 @@ func (m *Model) handleQueueDone(msg queueDoneMsg) tea.Cmd {
 		}
 		if msg.op.fail != nil {
 			msg.op.fail()
+		}
+		if msg.op.failCmd != nil {
+			if cmd := msg.op.failCmd(msg.err); cmd != nil {
+				extra = append(extra, cmd)
+			}
 		}
 		m.queueError(msg.err)
 		if msg.op.kind != queueAppend {
@@ -243,6 +354,9 @@ func (m *Model) handleQueueDone(msg queueDoneMsg) tea.Cmd {
 			m.pendingStates = nil
 		}
 	default:
+		if msg.op.swap != nil {
+			msg.op.swap.finish(true)
+		}
 		oldStage := m.vibeAIP.m.st.QueueTracks()
 		if len(oldStage) == 0 {
 			oldStage = m.vibeAIP.m.st.PortionTracks()
@@ -276,6 +390,54 @@ func (m *Model) handleQueueDone(msg queueDoneMsg) tea.Cmd {
 		extra = append(extra, cmd)
 	}
 	return tea.Batch(extra...)
+}
+
+// clearPendingGather forgets the held gather confirmation for run; the
+// pending queue was never touched by the hold, so nothing restores.
+func (m *Model) clearPendingGather(run *vibeAIRun) {
+	if m.pendingGather != nil && m.pendingGather.op.gatherRun == run {
+		m.pendingGather = nil
+	}
+}
+
+// clearPendingPick forgets the held first-pick confirmation and rolls
+// the pending queue, host queue, playback state and ownership back to
+// what they held before the pick applied, so neither the pick nor a tail
+// appended behind it flushes as ghost music. The rollback runs only
+// while the pick's set is still the latest set: an intervening set owns
+// the queue even when it carries the same track IDs.
+func (m *Model) clearPendingPick() {
+	slot := m.pendingPick
+	if slot == nil {
+		return
+	}
+	m.pendingPick = nil
+	if slot.op.playGen == 0 || slot.op.playGen != m.musicPlayGen {
+		return
+	}
+	m.vibeAI.pendingIDs = append([]string(nil), slot.priorIDs...)
+	m.vibeAI.pendingTracks = append([]provider.Track(nil), slot.priorTracks...)
+	m.queueTracks = append([]provider.Track(nil), slot.priorQueue...)
+	m.queueIDs = append([]string(nil), slot.priorQueueIDs...)
+	m.playerState = slot.priorState
+	m.musicLast = slot.priorMusicLast
+	m.vibeAI.streamForID, m.vibeAI.streamForPos = slot.priorStreamForID, slot.priorStreamForPos
+	m.qGen = slot.priorQGen
+	m.stateGenFloor = slot.priorStateGenFloor
+}
+
+// pendingSwapToken is the token of a gather swap whose set has not landed
+// yet, or nil when no swap is in flight.
+func (m *Model) pendingSwapToken() *swapToken {
+	g := m.vibeAI.gather
+	if g == nil || g.swapToken == nil {
+		return nil
+	}
+	switch g.swapToken.state.Load() {
+	case swapPending, swapStarted:
+		return g.swapToken
+	}
+	return nil
 }
 
 func (m *Model) queueHasSet() bool {

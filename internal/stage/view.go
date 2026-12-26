@@ -796,6 +796,9 @@ func (m *Model) drawPlay(f *fb) {
 // nextLineText is what drawNextLine says: the standing portion or the owner's words
 // while it gathers, the ready line, and the failure while it still shows.
 func (m *Model) nextLineText() (string, bool) {
+	if m.freshOn {
+		return fmt.Sprintf(tr("собираю новый поток: «%s»", "gathering a new stream: \"%s\""), trunc(m.freshReply, 24)), true
+	}
 	switch m.next.state {
 	case nextGathering:
 		var s string
@@ -826,7 +829,7 @@ func (m *Model) nextLineText() (string, bool) {
 // drawNextLine is the play-phase line under the progress bar: what the agent is doing
 // with the next portion.
 func (m *Model) drawNextLine(f *fb, x, y, pw int) {
-	if m.next.state == nextOff || y-1 >= m.h-2 {
+	if !m.freshOn && m.next.state == nextOff || y-1 >= m.h-2 {
 		return
 	}
 	s, ok := m.nextLineText()
@@ -834,6 +837,10 @@ func (m *Model) drawNextLine(f *fb, x, y, pw int) {
 		return
 	}
 	sy := y - 1
+	if m.freshOn {
+		m.wave(f, x, sy, trunc(s, pw), m.th.a1)
+		return
+	}
 	switch m.next.state {
 	case nextGathering:
 		m.wave(f, x, sy, trunc(s, pw), m.th.a1)

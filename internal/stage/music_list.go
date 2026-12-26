@@ -115,7 +115,8 @@ const (
 	mlAgent                // the agent fallback under the query
 	mlStatus               // what the agent is doing, top of the agent mode
 	mlSteer                // a quick word for the agent
-	mlQuery                // the query sent whole to the agent
+	mlQuery                // the query sent whole to the agent (steer)
+	mlFresh                // the query as a new stream gathered beside the playing one
 	mlBusy                 // a placeholder while the rows load
 	mlEmpty                // the dim line of an empty list
 	mlErr                  // the failed load
@@ -137,7 +138,7 @@ func (l mlLine) height() int { return max(1, l.h) }
 
 func mlSelectable(k mlKind) bool {
 	switch k {
-	case mlEntry, mlSong, mlTile, mlMore, mlAgent, mlStatus, mlSteer, mlQuery:
+	case mlEntry, mlSong, mlTile, mlMore, mlAgent, mlStatus, mlSteer, mlQuery, mlFresh:
 		return true
 	}
 	return false
@@ -421,7 +422,11 @@ func (m *Model) mlAgentLines(c mlState) []mlLine {
 		if !m.mlCompact() {
 			h = 2
 		}
-		return []mlLine{{kind: mlQuery, h: h, text: c.query}}
+		out := []mlLine{{kind: mlQuery, h: h, text: c.query}}
+		if m.ph == PhPlay && !m.o.NoAgent {
+			out = append(out, mlLine{kind: mlFresh, h: h, text: c.query})
+		}
+		return out
 	}
 	out := []mlLine{{kind: mlStatus, h: 1, text: m.mlStatusText()}}
 	out = append(out, mlLine{kind: mlHead, h: 1, text: tr("быстро", "quick")})
@@ -558,6 +563,13 @@ func (m *Model) mlTypeQuery(q string) {
 	switch {
 	case l.query == "":
 		l.qSel = l.sel
+		if m.mu.mode == mlModeAgent && m.ph == PhPlay && !m.o.NoAgent {
+			if m.mu.fresh {
+				l.sel = 1
+			} else {
+				l.sel = 0
+			}
+		}
 	case q == "":
 		l.sel = l.qSel
 	}
@@ -574,6 +586,13 @@ func (m *Model) mlToggleMode() {
 		m.mu.mode = mlModeMusic
 	} else {
 		m.mu.mode = mlModeAgent
+		if m.mu.list.query != "" && m.ph == PhPlay && !m.o.NoAgent {
+			if m.mu.fresh {
+				m.mu.list.sel = 1
+			} else {
+				m.mu.list.sel = 0
+			}
+		}
 	}
 	m.mu.menu.open = false
 	m.mu.glideSnap, m.mu.cascT = true, m.t
@@ -830,6 +849,8 @@ func (m *Model) mlEnter() {
 		m.mlAgentSend(l.text)
 	case mlQuery:
 		m.mlAsk()
+	case mlFresh:
+		m.mlFreshSend(l.text)
 	case mlMore:
 		if m.mu.list.more == nil {
 			m.mu.list.more = map[MusicKind]bool{}
@@ -908,6 +929,26 @@ func (m *Model) mlNext() {
 // mlAsk hands the query to the agent: over the intro the palette closes and the
 // screen's own launch takes the line, in the player it is the confirmation and Say.
 func (m *Model) mlAsk() { m.mlAgentSend(m.mu.list.query) }
+
+// mlFreshSend hands the query to the agent as a new stream.
+func (m *Model) mlFreshSend(line string) {
+	q := strings.TrimSpace(line)
+	if q == "" {
+		return
+	}
+	intro := m.ph == phIntro
+	m.closeMusic()
+	if m.o.NoAgent {
+		m.OnboardAgent()
+		return
+	}
+	if intro {
+		m.input = []rune(q)
+		m.launch()
+		return
+	}
+	m.send(NewStream{Text: q})
+}
 
 // mlAgentSend sends one line to the agent and closes the palette.
 func (m *Model) mlAgentSend(line string) {
@@ -1393,14 +1434,21 @@ func (m *Model) mlDrawLine(f *fb, x, y, w int, l mlLine, sel bool) {
 		if w > 8 {
 			f.put(x+w-1, y, '↵', m.th.dim)
 		}
-	case mlQuery:
+	case mlQuery, mlFresh:
 		m.mlRowTint(f, x, y, w, l.height(), sel, false)
-		f.textS(x+2, y, trunc("✦ "+l.text, w-4), m.th.a1, true, false)
+		title, sub := "✦ "+l.text, tr("отправить агенту", "send to the agent")
+		if m.ph == PhPlay && !m.o.NoAgent {
+			title, sub = "✦ "+tr("повернуть этот поток", "steer this stream"), "«"+l.text+"»"
+			if l.kind == mlFresh {
+				title = "↻ " + tr("новый поток", "new stream")
+			}
+		}
+		f.textS(x+2, y, trunc(title, w-4), m.th.a1, true, false)
 		if w > 8 {
 			f.put(x+w-1, y, '↵', m.th.dim)
 		}
 		if l.height() > 1 {
-			f.text(x+4, y+1, trunc(tr("отправить агенту", "send to the agent"), w-6), m.th.dim)
+			f.text(x+4, y+1, trunc(sub, w-6), m.th.dim)
 		}
 	case mlBusy:
 		b := 0.18 + 0.14*(0.5+0.5*math.Sin(m.t*3-float64(y)*0.8))

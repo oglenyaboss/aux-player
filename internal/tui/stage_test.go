@@ -398,12 +398,21 @@ func TestStagePlayActions(t *testing.T) {
 	if msgs[0] != (VibeAIActionMsg{Action: VibeAISave}) {
 		t.Fatalf("save = %#v", msgs[0])
 	}
+	// r in the player opens the agent palette for a new stream; nothing is
+	// sent and the player stays on screen.
 	msgs = stageMsgs(t, press(m, "r"))
-	if len(msgs) != 1 || msgs[0] != (VibeAICancelMsg{}) {
-		t.Fatalf("restart = %#v", msgs)
+	if len(msgs) != 0 {
+		t.Fatalf("r msgs = %#v, want none until a request is sent", msgs)
 	}
-	if m.vibeAIP.m.st.Phase() != stage.PhIntro {
-		t.Errorf("phase = %d, want intro after restart", m.vibeAIP.m.st.Phase())
+	if !m.vibeAIP.m.st.MusicOpen() {
+		t.Fatal("r did not open the agent palette")
+	}
+	if m.vibeAIP.m.st.Phase() != stage.PhPlay {
+		t.Errorf("phase = %d, want play after r", m.vibeAIP.m.st.Phase())
+	}
+	_ = press(m, "esc")
+	if m.vibeAIP.m.st.MusicOpen() || m.vibeAIP.m.st.Phase() != stage.PhPlay {
+		t.Error("esc did not return to the same player")
 	}
 }
 

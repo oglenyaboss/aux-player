@@ -75,7 +75,7 @@ One set of keys works on every screen, on English and Russian keyboard layouts a
 | `l` | Add the playing track (or the one under the cursor) to the Apple Music library |
 | `f` | Add the playing track (or the one under the cursor) to Favorites |
 | `s`, `ctrl+s` | Settings |
-| `r` | Start over |
+| `r` | New stream: gather another stream beside this one; it replaces the queue when its first portion is ready |
 | `?`, `ctrl+k` | List of keys that work here |
 | `esc` | Step back / close one layer |
 | `tab` | Music on the intro; switch music/agent in the palette; skip the Last.fm step during onboarding |

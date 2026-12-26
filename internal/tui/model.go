@@ -54,6 +54,8 @@ type Model struct {
 	qKind         queueOpKind               // kind of the mutation with the player
 	qGen          int                       // structural queue version; index ops from an older version are stale
 	qFailedSetGen int                       // musicPlayGen of the last refused set; appends bound to it drop
+	pendingGather *pendingConfirm           // a gather set held apart from the pending queue for the delayed flush
+	pendingPick   *pendingConfirm           // a first-pick set held for the delayed flush to confirm or refuse
 	pendingStates []player.State            // snapshots held while a queue op is in flight, reconciled when it lands
 	stateGenFloor uint64                    // newest player generation of the queue a set replaced; older snapshots never apply
 	awaitingState bool                      // a transport op landed; the playing row is stale until the next state arrives
@@ -65,6 +67,9 @@ type Model struct {
 	musicChecks   int                       // background library refreshes in flight
 	musicFound    map[string]musicSearchHit // recent searches by query
 	musicPlayGen  int
+	userSerial    int             // host serial of user agent requests: new stream (held included), typed steer, fresh turn
+	retiringMu    sync.Mutex      // guards retiring runs detached from the live/gather slots until their close lands
+	retiring      []*vibeAIRun    // detached runs whose engines still close; quit visits them until the close removes them
 	musicLast     *musicSelection // the manual selection the queue holds; nil once replaced
 	saves         map[string]saveState
 
@@ -246,7 +251,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 
 	case vibeAIProgressMsg, vibeAIAskMsg, vibeAIPickMsg, vibeAIPlaylistMsg, vibeAIDoneMsg, vibeAISavedMsg, stageTickMsg, stageCoverMsg, stageStepMsg, stageModelsMsg, stageMemoryMsg, stageRatedMsg, AppleLoginMsg,
-		VibeAIAnswersMsg, VibeAISubmitMsg, VibeAICancelMsg, VibeAIActionMsg, VibeAILaterMsg, VibeAIRateMsg:
+		VibeAIAnswersMsg, VibeAISubmitMsg, VibeAINewStreamMsg, VibeAIStopGatherMsg, VibeAICancelMsg, VibeAIActionMsg, VibeAILaterMsg, VibeAIRateMsg:
 		cmds = append(cmds, m.handleVibeAIMsg(msg))
 
 	case queueDoneMsg:
@@ -488,7 +493,7 @@ func (m *Model) applyPlayerState(s player.State) []tea.Cmd {
 				if advance == nil {
 					advance = m.player.Next
 				}
-				cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSkip, skip: advance}))
+				cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSkip, skip: advance, swapBound: m.pendingSwapToken()}))
 			}
 		} else {
 			m.appendLog("[error] " + s.Error)
@@ -540,7 +545,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	// ctrl+c always quits
 	if k == "ctrl+c" {
 		m.vibeAINoteLeave()
-		m.vibeAI.close()
+		m.closeVibeAIRuns()
 		if m.player != nil {
 			_ = m.player.Close()
 		}
@@ -568,12 +573,12 @@ func (m *Model) transportCmd(k string) tea.Cmd {
 		m.appendLog("[player] next")
 		m.seek.reset()
 		m.playerState.Loading = true
-		return m.enqueueQueueOp(queueOp{kind: queueNext})
+		return m.enqueueQueueOp(queueOp{kind: queueNext, swapBound: m.pendingSwapToken()})
 	case "p":
 		m.appendLog("[player] previous")
 		m.seek.reset()
 		m.playerState.Loading = true
-		return m.enqueueQueueOp(queueOp{kind: queuePrev})
+		return m.enqueueQueueOp(queueOp{kind: queuePrev, swapBound: m.pendingSwapToken()})
 	case "left":
 		return m.vibeAIP.m.seekCmd(false)
 	case "right":
@@ -642,7 +647,7 @@ func (m *Model) syncStageNow() bool {
 	key := PlaybackID(*s.Track)
 	if idx := m.currentQueueIndex(s); idx >= 0 && len(m.queueTracks) > 0 {
 		changed := false
-		if !st.QueueKeysMatch(m.queueIDs) {
+		if !st.QueueKeysMatch(m.queueIDs) && !m.portionPlayedOpen() {
 			cards := m.musicStageTracks(m.queueTracks, nil)
 			prev := st.QueueTracks()
 			if len(prev) == 0 {

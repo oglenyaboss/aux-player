@@ -175,11 +175,13 @@ func TestLiveQueueStaleHandoffAfterManualSelect(t *testing.T) {
 }
 
 // F3: a late handoff result must not land old tracks in a fresh session's feed.
+// A fresh submit over playing music gathers a new stream now, so this guard
+// drives the intro fresh entry (vibeAITurnCmd) directly, as before.
 func TestLiveQueueLateHandoffResultKeepsNewFeed(t *testing.T) {
 	m, _ := liveQueueModel(t, nil, "A")
 	m.vibeAI.staged = &vibeAIStaged{tracks: vibeTracks(), refill: true}
 	cmd := m.vibeAIHandoff(m.playerState)
-	m.handleVibeAIMsg(VibeAISubmitMsg{Fresh: true, Text: "new request"})
+	m.vibeAITurnCmd("new request", true, false)
 	m.Update(cmd())
 	for _, tr := range m.vibeAI.feed.tracks {
 		if tr.Title == "One" {
@@ -189,10 +191,12 @@ func TestLiveQueueLateHandoffResultKeepsNewFeed(t *testing.T) {
 }
 
 // F4: when the autoplay set is refused, the rest of the portion must not append to the old queue.
+// Driven through the intro fresh entry: a fresh submit over playing music
+// gathers a new stream instead of autoplaying a pick into the live queue.
 func TestLiveQueueFailedSetDropsRest(t *testing.T) {
 	m, fake := liveQueueModel(t, nil, "A", "B")
 	m.vibeAI.stream = false
-	m.handleVibeAIMsg(VibeAISubmitMsg{Fresh: true, Text: "new request"})
+	m.vibeAITurnCmd("new request", true, false)
 	r := m.vibeAI
 	fake.setErr = errors.New("set failed")
 	pick := m.handleVibeAIMsg(vibeAIPickMsg{gen: r.gen, pick: vibeai.Pick{Track: vibeTracks()[0], Accepted: true}})
@@ -220,7 +224,7 @@ func TestLiveQueueFailedSetDropsRest(t *testing.T) {
 func TestLiveQueueFailedSetThenDoneDropsRest(t *testing.T) {
 	m, fake := liveQueueModel(t, nil, "A", "B")
 	m.vibeAI.stream = false
-	m.handleVibeAIMsg(VibeAISubmitMsg{Fresh: true, Text: "new request"})
+	m.vibeAITurnCmd("new request", true, false)
 	r := m.vibeAI
 	fake.setErr = errors.New("set failed")
 	pick := m.handleVibeAIMsg(vibeAIPickMsg{gen: r.gen, pick: vibeai.Pick{Track: vibeTracks()[0], Accepted: true}})
@@ -721,8 +725,9 @@ func TestLiveQueueCommittedDuplicateFallbackInference(t *testing.T) {
 func TestLiveQueueLaterTurnSurvivesOldSet(t *testing.T) {
 	m, _ := liveQueueModel(t, nil, "A", "B", "C")
 	set := m.musicPlayTracks(liveTracks("X"), nil)
-	m.Update(press(m, "r")())
-	vibeAITypeText(m, "new")
+	// r over the player opens the new-stream palette now; drive the fresh
+	// turn entry directly, which is what the typed request used to start.
+	m.vibeAITurnCmd("new", true, false)
 	if !m.vibeAI.busy {
 		t.Fatal("precondition: the new request is not busy")
 	}

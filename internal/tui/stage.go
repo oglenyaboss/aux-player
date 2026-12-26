@@ -42,6 +42,8 @@ type stageScreen struct {
 	needsArt   map[string]bool   // drawn keys waiting for their artwork URL
 	artTries   map[string]int    // failed fetches per key, bounding the automatic retry
 
+	minus    *minusGesture    // an outstanding minus gesture, captured at keypress against its run and track
+	askRun   *vibeAIRun       // the run whose warm-up question is on screen, if not the live one
 	initErr  string           // launch error the scene shows on the next tick
 	lastErr  string           // host error already shown in the player, so a new one toasts once
 	notice   *UpdateNoticeMsg // update word waiting for the player page to land on
@@ -163,7 +165,26 @@ func (s *stageScreen) PortionDone(tracks []vibeai.Track, note string) {
 	s.st.PortionDone(cards, note)
 }
 
-func (s *stageScreen) NextGathering(reply string) { s.st.NextGathering(reply) }
+func (s *stageScreen) NextGathering(reply string)      { s.st.NextGathering(reply) }
+func (s *stageScreen) NextGatheringFresh(reply string) { s.st.NextGatheringFresh(reply) }
+func (s *stageScreen) NextGatheringClear()             { s.st.NextGatheringClear() }
+
+// minusGesture is a minus keypress whose delayed rating has not landed:
+// the run and track it was pressed on, settled at a takeover.
+type minusGesture struct {
+	run     *vibeAIRun
+	index   int // feed position rateTarget named at capture; -1 when the playing track had no feed row
+	id      string
+	settled bool
+}
+
+func (s *stageScreen) SetPortionCards(cards []stage.Track) { s.st.SetPortion(cards) }
+func (s *stageScreen) SetPortionPlayed()                   { s.st.SetPortionPlayed() }
+func (s *stageScreen) ClearPortionPlayed()                 { s.st.ClearPortionPlayed() }
+func (s *stageScreen) OpenPortionCards(cards []stage.Track) {
+	s.st.OpenPortionCards(cards)
+}
+func (s *stageScreen) AppendQueueCards(cards []stage.Track) { s.st.AppendQueueCards(cards) }
 
 func (s *stageScreen) NextPick(t vibeai.Track) {
 	s.st.NextPick(stageTrack(t, ""))
@@ -182,6 +203,8 @@ func (s *stageScreen) NextReady(tracks []vibeai.Track) {
 func (s *stageScreen) NextFailed() { s.st.NextFailed() }
 
 func (s *stageScreen) NextClear() { s.st.NextClear() }
+
+func (s *stageScreen) NextFreshClear() { s.st.NextFreshClear() }
 
 // SetError reports a failed turn; the bridge trims the open portion in the feed.
 func (s *stageScreen) SetError(err error) {
@@ -213,7 +236,18 @@ func keyName(msg tea.KeyPressMsg) string {
 // AUX globals (pause, next, seek). Actions collected meanwhile ship as a cmd.
 func (s *stageScreen) HandleKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
 	s.cache.redraw()
+	_, armBefore := s.st.MinusArmed()
 	handled := s.st.Key(keyName(msg), msg.Text)
+	if handled && s.host.vibeAI != nil {
+		if armed, arm := s.st.MinusArmed(); armed && arm != armBefore {
+			gest := &minusGesture{run: s.host.vibeAI, index: -1}
+			if i, ok := s.rateTarget(); ok {
+				gest.index = i
+				gest.id = s.host.vibeAI.feed.tracks[i].ID
+			}
+			s.minus = gest
+		}
+	}
 	return s.flush(), handled
 }
 
@@ -247,19 +281,59 @@ func (s *stageScreen) act(a stage.Action) {
 	case stage.Query:
 		s.query = a.Text
 		s.out = append(s.out, VibeAISubmitMsg{Text: a.Text, Fresh: true})
+	case stage.NewStream:
+		s.out = append(s.out, VibeAINewStreamMsg{Text: a.Text})
+	case stage.StopGathering:
+		s.out = append(s.out, VibeAIStopGatherMsg{})
 	case stage.Answers:
+		if s.askRun != nil {
+			run := s.askRun
+			s.askRun = nil
+			select {
+			case run.answers <- a.Raw:
+			default:
+				s.out = append(s.out, VibeAIAnswersMsg{Answers: a.Raw})
+			}
+			break
+		}
 		s.out = append(s.out, VibeAIAnswersMsg{Answers: a.Raw})
 	case stage.Say:
+		if s.host.vibeAI != nil && s.host.vibeAI.gather != nil {
+			if cmd := s.host.vibeAISubmit(VibeAISubmitMsg{Text: a.Text}); cmd != nil {
+				s.cmds = append(s.cmds, cmd)
+			}
+			break
+		}
 		s.out = append(s.out, VibeAISubmitMsg{Text: a.Text})
 	case stage.LaterPick:
 		s.out = append(s.out, VibeAILaterMsg{Raw: strconv.Itoa(a.N)})
 	case stage.Rate:
+		if !a.Up && s.minus != nil {
+			gest := s.minus
+			s.minus = nil
+			if gest.settled {
+				break // settled against its own track at the takeover; never the new one
+			}
+			if s.host.vibeAI == gest.run && gest.index >= 0 && gest.index < len(gest.run.feed.tracks) && gest.run.feed.tracks[gest.index].ID == gest.id {
+				if cmd := s.host.vibeAIRateRun(gest.run, gest.index, -1); cmd != nil {
+					s.cmds = append(s.cmds, cmd)
+				}
+			}
+			break
+		}
 		if i, ok := s.rateTarget(); ok {
 			rating := -1
 			if a.Up {
 				rating = 1
 			}
-			s.out = append(s.out, VibeAIRateMsg{Index: i, Rating: rating})
+			msg := VibeAIRateMsg{Index: i, Rating: rating}
+			if s.host.vibeAI != nil && s.host.vibeAI.gather != nil {
+				if cmd := s.host.handleVibeAIMsg(msg); cmd != nil {
+					s.cmds = append(s.cmds, cmd)
+				}
+				break
+			}
+			s.out = append(s.out, msg)
 		}
 	case stage.Save:
 		s.out = append(s.out, VibeAIActionMsg{Action: VibeAISave})
@@ -518,7 +592,7 @@ func (s *stageScreen) quitProgram() {
 	s.quit = true
 	s.ticking = false
 	s.host.vibeAINoteLeave()
-	s.host.vibeAI.close()
+	s.host.closeVibeAIRuns()
 	if s.host.player != nil {
 		_ = s.host.player.Close()
 	}

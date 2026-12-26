@@ -80,6 +80,13 @@ type Answers struct{ Raw []string }
 // Say is a line typed after "/" in the player.
 type Say struct{ Text string }
 
+// NewStream is a line typed after "r" in the player: a fresh stream gathered
+// beside the one playing, swapped in when its first portion is ready.
+type NewStream struct{ Text string }
+
+// StopGathering drops the new stream being gathered, from the action list.
+type StopGathering struct{}
+
 // LaterPick is the 1-based option picked in the mid-stream question.
 type LaterPick struct{ N int }
 
@@ -354,6 +361,7 @@ type Model struct {
 	nowKey   string
 	nowPos   float64
 	skipT    float64
+	skipArm  int // how many times the minus timer was armed; a host tells an arming key from a passing one
 	eggDone  bool
 	likeT    float64
 	queueT   float64
@@ -382,9 +390,12 @@ type Model struct {
 
 	eggMemo map[string]*egg // eggOf runs the egg rules once per track key
 
-	titleBox image.Rectangle // where the title sits on the player, in pixels; set by every play frame
-	barBox   image.Rectangle // where the progress bar sits, in cells; set by every play frame
-	next     nextPortion     // the portion the agent is picking after the current one
+	titleBox   image.Rectangle // where the title sits on the player, in pixels; set by every play frame
+	barBox     image.Rectangle // where the progress bar sits, in cells; set by every play frame
+	next       nextPortion     // the portion the agent is picking after the current one
+	freshOn    bool            // a new stream is gathering beside the playing one
+	freshReply string
+	playedOK   bool // the host confirmed a pick of the open portion is playing
 
 	dstep int
 }
@@ -634,7 +645,16 @@ func (m *Model) Progress(line string) {
 
 // NextGathering opens the next portion: the agent is picking it now, reply is the owner's
 // words it rebuilds for, empty for the standing flow.
-func (m *Model) NextGathering(reply string) {
+func (m *Model) NextGathering(reply string) { m.nextGathering(reply, false) }
+
+func (m *Model) NextGatheringFresh(reply string) { m.nextGathering(reply, true) }
+
+func (m *Model) nextGathering(reply string, fresh bool) {
+	if fresh {
+		m.freshOn, m.freshReply = true, strings.TrimSpace(reply)
+		m.status = ""
+		return
+	}
 	if len(m.next.tracks) > 0 {
 		m.next.gone, m.next.goneAt = m.next.tracks, m.t
 	}
@@ -694,6 +714,21 @@ func (m *Model) NextFailed() {
 // NextClear drops the next portion: it has gone to the queue or the flow has stopped.
 func (m *Model) NextClear() { m.next = nextPortion{} }
 
+// NextGatheringClear drops a still-gathering marker (its turn was
+// cancelled); a ready portion keeps its line.
+func (m *Model) NextGatheringClear() {
+	if m.next.state == nextGathering {
+		m.next = nextPortion{}
+	}
+}
+
+// NextFreshClear drops the fresh gathering status; the old next portion is untouched.
+func (m *Model) NextFreshClear() { m.freshOn, m.freshReply = false, "" }
+
+// MinusArmed reports whether the minus gesture timer is running and how
+// many times it was armed.
+func (m *Model) MinusArmed() (bool, int) { return m.skipT > 0, m.skipArm }
+
 // PortionDone ends the portion: note is spoken when it lands, tracks becomes the player
 // queue. In the player it only tops the queue up with the tracks it doesn't have yet.
 func (m *Model) PortionDone(tracks []Track, note string) {
@@ -711,6 +746,38 @@ func (m *Model) PortionDone(tracks []Track, note string) {
 	m.note = note
 	m.portion = append([]Track(nil), tracks...)
 	m.pDone = true
+}
+
+// SetPortionPlayed records that the host confirmed a pick of the portion
+// being gathered from the intro is playing: esc then opens the player on
+// the picks so far instead of cancelling back to the intro.
+func (m *Model) SetPortionPlayed() { m.playedOK = true }
+
+func (m *Model) ClearPortionPlayed() { m.playedOK = false }
+
+// SetPortion records the accepted picks of the open portion, so opening the
+// player on them needs no scan state.
+func (m *Model) SetPortion(cards []Track) { m.portion = append([]Track(nil), cards...) }
+
+// AppendQueueCards adds cards to the player queue while it is on screen.
+func (m *Model) AppendQueueCards(cards []Track) {
+	if m.ph != PhPlay {
+		return
+	}
+	m.queue = append(m.queue, cards...)
+	m.queueT = m.t
+}
+
+// OpenPortionCards opens the player on cards without the scan in between.
+func (m *Model) OpenPortionCards(cards []Track) {
+	if len(cards) == 0 {
+		return
+	}
+	m.portion = append([]Track(nil), cards...)
+	m.playedOK = false
+	if m.ph != PhPlay {
+		m.toPlay()
+	}
 }
 
 // PlaylistMode grows side A to the playlist size; the filled rows keep their tracks.
@@ -956,6 +1023,9 @@ func (m *Model) Animating() bool {
 		return true
 	}
 	if m.settings != nil || m.mu.open || m.mu.shut || m.help || m.ly.open {
+		return true
+	}
+	if m.freshOn {
 		return true
 	}
 	switch m.next.state {
@@ -1261,6 +1331,7 @@ func (m *Model) toPlay() bool {
 		}
 	}
 	m.setPhase(PhPlay)
+	m.playedOK = false
 	for _, s := range m.held {
 		m.say(s)
 	}
@@ -1365,6 +1436,7 @@ func (m *Model) like(up bool) {
 		return
 	}
 	m.skipT = m.t
+	m.skipArm++
 	m.say(tr("ухожу от этого звучания", "moving away from this sound"))
 }
 
@@ -1573,8 +1645,11 @@ func (m *Model) dispatchKey(k, text string) bool {
 			return true
 		}
 		if m.ph == phPlay && k == "/" && m.musicStyle() == musicStylePalette {
-			m.closeLyrics()
-			m.openMusic(mlModeAgent)
+			m.openAgentPalette(false)
+			return true
+		}
+		if m.ph == phPlay && k == "r" && m.musicStyle() == musicStylePalette {
+			m.openAgentPalette(true)
 			return true
 		}
 	}
@@ -1689,6 +1764,10 @@ func (m *Model) dispatchKey(k, text string) bool {
 		}
 		switch k {
 		case "esc":
+			if m.playedOK && !m.playlist {
+				m.toPlay()
+				return true
+			}
 			q := m.query
 			m.reset()
 			m.input = []rune(q)
@@ -1696,8 +1775,10 @@ func (m *Model) dispatchKey(k, text string) bool {
 		case "q":
 			m.send(Quit{})
 		case "r":
-			m.reset()
-			m.send(Restart{})
+			if m.ph == PhDone && m.playlist {
+				m.reset()
+				m.send(Restart{})
+			}
 		case "+", "=", "up", "-", "down", "/", "?", "w":
 			return true
 		default:
@@ -1774,8 +1855,7 @@ func (m *Model) playKey(k, text string) bool {
 		}
 		return true
 	case "r":
-		m.reset()
-		m.send(Restart{})
+		m.openAgentPalette(true)
 	case "n", "right":
 		if m.o.SelfPlay {
 			m.startTrack(m.cur + 1)

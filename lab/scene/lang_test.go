@@ -91,7 +91,7 @@ func TestLangEnHelpFrame(t *testing.T) {
 	s.m.JumpPlay(demoTracks(), 0, 0)
 	s.m.Key("?", "")
 	frame := stripANSI(s.m.View())
-	for _, k := range []string{"talk to the agent", "more like this", "less like this", "next", "save queue", "start over", "quit"} {
+	for _, k := range []string{"talk to the agent", "more like this", "less like this", "next", "save queue", "new stream", "quit"} {
 		if !strings.Contains(frame, k) {
 			t.Errorf("the help is without %q:\n%s", k, frame)
 		}

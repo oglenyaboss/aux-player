@@ -165,6 +165,9 @@ func (m *Model) runEntry(e keyEntry) bool {
 		case "follow":
 			m.mlToggleFollow()
 			return true
+		case "stopGather":
+			m.send(StopGathering{})
+			return true
 		}
 		return false
 	}
@@ -365,6 +368,7 @@ func (m *Model) frameEntries() []keyEntry {
 			{"right", "→", tr("перемотка вперёд", "seek forward"), ""},
 			{"left", "←", tr("перемотка назад", "seek back"), ""},
 			{"/", "/", tr("сказать агенту", "talk to the agent"), ""},
+			{"r", "r", tr("новый поток", "new stream"), ""},
 			{"m", "m", tr("музыка", "music"), ""},
 			{"+", "+", tr("больше такого", "more like this"), ""},
 			{"-", "-", tr("меньше такого", "less like this"), ""},
@@ -373,8 +377,10 @@ func (m *Model) frameEntries() []keyEntry {
 			{"t", "t", tr("слова", "lyrics"), ""},
 			{"w", "w", tr("сохранить очередь", "save queue"), ""},
 			{"s", "s", tr("настройки", "settings"), ""},
-			{"r", "r", tr("заново", "start over"), ""},
 			{"q", "q", tr("выход (дважды)", "quit (twice)"), ""},
+		}
+		if m.freshOn {
+			es = append(es, keyEntry{"", "ctrl+k", tr("остановить сбор нового потока", "stop gathering the new stream"), "stopGather"})
 		}
 		if m.cur+1 < len(m.queue) {
 			es = append(es,
@@ -391,11 +397,17 @@ func (m *Model) frameEntries() []keyEntry {
 		}
 		return es
 	default:
-		es := []keyEntry{
-			{"esc", "esc", tr("назад к запросу", "back to the request"), ""},
-			{"r", "r", tr("заново", "start over"), ""},
-			{"q", "q", tr("выход", "quit"), ""},
+		escLabel := tr("назад к запросу", "back to the request")
+		if m.playedOK && !m.playlist {
+			escLabel = tr("вернуться к плееру", "return to player")
 		}
+		es := []keyEntry{
+			{"esc", "esc", escLabel, ""},
+		}
+		if m.ph == PhDone && m.playlist {
+			es = append(es, keyEntry{"r", "r", tr("заново", "start over"), ""})
+		}
+		es = append(es, keyEntry{"q", "q", tr("выход", "quit"), ""})
 		if m.ph == phDone && m.playlist {
 			es = append([]keyEntry{
 				{"enter", "enter", tr("слушать", "listen"), ""},
@@ -422,10 +434,22 @@ func (m *Model) muEntries() []keyEntry {
 			}
 		}
 		if n > 1 {
-			es = append(es,
-				keyEntry{"up", "↑", tr("выше", "up"), ""},
-				keyEntry{"down", "↓", tr("ниже", "down"), ""},
-			)
+			sel := -1
+			seen := 0
+			for i, l := range m.mlLines() {
+				if mlSelectable(l.kind) {
+					if i == m.mu.list.sel {
+						sel = seen
+					}
+					seen++
+				}
+			}
+			if sel > 0 {
+				es = append(es, keyEntry{"up", "↑", tr("выше", "up"), ""})
+			}
+			if sel >= 0 && sel < n-1 {
+				es = append(es, keyEntry{"down", "↓", tr("ниже", "down"), ""})
+			}
 		}
 		return append(es,
 			keyEntry{"ctrl+s", "ctrl+s", tr("настройки", "settings"), ""},

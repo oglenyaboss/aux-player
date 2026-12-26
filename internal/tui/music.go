@@ -266,11 +266,12 @@ func (m *Model) handleMusicMsg(msg tea.Msg) tea.Cmd {
 	case musicFollowMsg:
 		if !msg.on {
 			if m.vibeAI.follow {
-				m.cancelVibeAI()
+				return m.cancelVibeAI()
 			}
 			return nil
 		}
-		if m.musicLast != nil && !m.vibeAI.busy {
+		if m.musicLast != nil && !m.vibeAI.busy && m.vibeAI.gather == nil {
+			m.userSerial++
 			return m.musicFollowCmd()
 		}
 		return nil
@@ -445,11 +446,14 @@ func (m *Model) musicPlayTracks(tracks []provider.Track, from *stage.MusicItem) 
 	sel := &musicSelection{tracks: tracks, from: from}
 	st := m.vibeAIP.m.st
 	cards := m.musicStageTracks(tracks, from)
-	agentGen := m.vibeAI.gen
+	manualSerial := m.userSerial // agent requests only take serials; a manual set takes the current one
 	return m.enqueueQueueOp(queueOp{kind: queueSet, tracks: tracks, stageCards: cards, done: func() tea.Cmd {
-		current := m.vibeAI.gen == agentGen // a turn started after this set was queued owns the agent now
+		// Only a user request made after this manual set was queued owns
+		// the agent now; internal turns, failures and adoptions do not.
+		current := m.userSerial == manualSerial
+		var cancelCmd tea.Cmd
 		if current {
-			m.cancelVibeAI() // only a confirmed replacement cancels the agent; a refusal keeps its stream
+			cancelCmd = m.cancelVibeAI() // only a confirmed replacement cancels the agent (and any gathering); a refusal keeps its stream
 		}
 		m.musicLast = sel
 		if current && st.Phase() != stage.PhPlay {
@@ -457,9 +461,9 @@ func (m *Model) musicPlayTracks(tracks []provider.Track, from *stage.MusicItem) 
 		}
 		st.MusicNotice(stage.Tr("играет: ", "playing: ") + tracks[0].Title)
 		if current && st.Following() {
-			return m.musicFollowCmd()
+			return tea.Batch(cancelCmd, m.musicFollowCmd())
 		}
-		return nil
+		return cancelCmd
 	}})
 }
 
@@ -482,7 +486,7 @@ func (m *Model) musicFollowCmd() tea.Cmd {
 	r.followName = v.query
 	v.NextGathering("")
 	m.appendLog(fmt.Sprintf("[music] the agent continues after %q (%d tracks)", v.query, len(sel.tracks)))
-	return m.vibeAITurnCmd(musicFollowText(sel.tracks, sel.from), true, false)
+	return m.turnForRun(r, musicFollowText(sel.tracks, sel.from), true, false, nil)
 }
 
 // musicFollowList is how many selected tracks the request names; all of them count

@@ -139,12 +139,13 @@ func TestToastHeldUntilPlay(t *testing.T) {
 	}
 }
 
-// F3/R1: a line said after r is not lost with the reset.
+// F3/R1: a line said after a reset is not lost with it. (r in the player
+// opens the agent palette now, so the reset itself is driven directly.)
 func TestToastHeldAcrossReset(t *testing.T) {
 	m := New(Options{})
 	m.SetSize(110, 32)
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("r", "r")
+	m.reset()
 	m.Toast("after reset")
 	if n := toastCount(m, "after reset"); n != 0 {
 		t.Fatalf("toasts outside the player = %d, want none", n)

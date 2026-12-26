@@ -210,6 +210,7 @@ type music struct {
 	selT    float64 // the highlight changed here: the preview title reveals
 
 	mode      mlMode // the palette talks to the agent or browses the music
+	fresh     bool   // the agent palette opened for a new stream (r), preselecting its row
 	menu      mlMenu // the actions menu of the highlighted row
 	detKey    string // the item the detail pane shows, and the one it fades from
 	detPrev   string
@@ -272,6 +273,9 @@ func (m *Model) openMusic(mode mlMode) {
 		return
 	}
 	m.mu.mode = mode
+	if mode == mlModeMusic {
+		m.mu.fresh = false
+	}
 	m.mu.menu = mlMenu{}
 	m.mu.open, m.mu.focus, m.mu.coll = true, false, nil
 	m.mu.notice = ""
@@ -388,8 +392,16 @@ func musicClamp(sel, n int) int {
 	return sel
 }
 
+// openAgentPalette opens the agent side of the palette over the player:
+// fresh preselects the new-stream row, otherwise the steer row.
+func (m *Model) openAgentPalette(fresh bool) {
+	m.closeLyrics()
+	m.openMusic(mlModeAgent)
+	m.mu.fresh = fresh
+}
+
 func (m *Model) closeMusic() {
-	m.mu.open, m.mu.focus, m.mu.notice = false, false, ""
+	m.mu.open, m.mu.focus, m.mu.notice, m.mu.fresh = false, false, "", false
 	m.mu.menu = mlMenu{}
 	if style := m.musicStyle(); style != musicStyleFull {
 		m.mu.list.shutT = m.t
