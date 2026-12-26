@@ -573,7 +573,7 @@ func TestMusicVibeAIPlayUntouched(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("vibeAIPlay must start the queue")
 	}
-	_ = cmd()
+	_, _ = m.Update(cmd())
 	if got := m.queueIDs; len(got) != 3 || got[0] != "1" {
 		t.Fatalf("queueIDs = %v, want the three vibe tracks", got)
 	}
@@ -581,7 +581,7 @@ func TestMusicVibeAIPlayUntouched(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("vibeAIAppend must grow the queue")
 	}
-	_ = cmd()
+	_, _ = m.Update(cmd())
 	if len(m.queueIDs) != 6 {
 		t.Fatalf("queueIDs = %v, want six after the append", m.queueIDs)
 	}
@@ -640,7 +640,7 @@ func TestMusicCtrlRRefreshes(t *testing.T) {
 	p.libOnly = []provider.Track{{ID: "i.9", CatalogID: "109", Title: "Fresh one", Artist: "X"}}
 	before := p.callCount("GetLibraryTracks")
 	musicFeed(t, m, press(m, "ctrl+k"))
-	for range 6 {
+	for range 7 {
 		musicFeed(t, m, press(m, "down"))
 	}
 	musicFeed(t, m, press(m, "enter"))

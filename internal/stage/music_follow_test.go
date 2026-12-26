@@ -64,8 +64,15 @@ func TestMusicFollowToggle(t *testing.T) {
 func TestMusicFollowInBar(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, musicStylePalette)
 	refreshSongs(m, r, t, musicSong("a", "A", "Alpha", 100))
-	if txt := m.renderText(); strings.Contains(txt, "ctrl+n") {
-		t.Fatalf("the bar still names ctrl+n for the switch:\n%s", txt)
+	if txt := m.renderText(); !strings.Contains(txt, "ctrl+n") {
+		t.Fatalf("the bar does not name ctrl+n for play next:\n%s", txt)
+	}
+	m.Key("ctrl+n", "")
+	if got := recorded[MusicNext](r); len(got) != 1 || got[0].Item.ID != "a" {
+		t.Fatalf("ctrl+n sent %+v, want MusicNext for the song", r.acts)
+	}
+	if got := recorded[MusicFollow](r); len(got) != 0 || m.Following() {
+		t.Fatalf("ctrl+n touched the follow switch: %+v following=%v", got, m.Following())
 	}
 	m.Key("ctrl+k", "")
 	if txt := m.renderText(); !strings.Contains(txt, "agent continues: off") {

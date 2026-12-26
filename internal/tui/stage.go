@@ -149,11 +149,16 @@ func (s *stageScreen) AddPick(t vibeai.Track, name string, accepted bool, reason
 }
 
 // PortionDone shows the landed portion; the feed itself is landed by the bridge.
+// In the player the host sync owns the queue, so the stage only registers the
+// covers here; outside it the portion still drives the play transition.
 func (s *stageScreen) PortionDone(tracks []vibeai.Track, note string) {
 	cards := make([]stage.Track, len(tracks))
 	for i, t := range tracks {
 		cards[i] = stageTrack(t, "")
 		s.wantCover(t)
+	}
+	if s.st.Phase() == stage.PhPlay {
+		return
 	}
 	s.st.PortionDone(cards, note)
 }
@@ -272,6 +277,10 @@ func (s *stageScreen) act(a stage.Action) {
 		}
 	case stage.Transport:
 		s.cmds = append(s.cmds, s.host.transportCmd(a.Key))
+	case stage.QueuePlay:
+		s.cmds = append(s.cmds, s.host.queuePlayAt(a.Index, a.ID))
+	case stage.QueueRemove:
+		s.cmds = append(s.cmds, s.host.queueRemoveAt(a.Index, a.ID))
 	case stage.SaveTrack:
 		if a.ID == "" {
 			if s.host.playerState.Track == nil {
@@ -282,6 +291,16 @@ func (s *stageScreen) act(a stage.Action) {
 			break
 		}
 		found := false
+		for _, t := range s.host.queueTracks {
+			if PlaybackID(t) == a.ID {
+				s.out = append(s.out, SaveTrackMsg{Track: t, Favorite: a.Favorites})
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
 		for _, t := range s.host.recentTracks {
 			if PlaybackID(t) == a.ID {
 				s.out = append(s.out, SaveTrackMsg{Track: t, Favorite: a.Favorites})
@@ -304,6 +323,8 @@ func (s *stageScreen) act(a stage.Action) {
 		s.out = append(s.out, musicPlayAllMsg{item: a.Item})
 	case stage.MusicAppend:
 		s.out = append(s.out, musicAppendMsg{item: a.Item})
+	case stage.MusicNext:
+		s.out = append(s.out, musicNextMsg{item: a.Item})
 	case stage.MusicSave:
 		s.out = append(s.out, SaveTrackMsg{Track: s.host.musicTrackFor(a.Item), Favorite: a.Favorites})
 	case stage.Restart:

@@ -86,7 +86,7 @@ func (m *Model) backdrop(f *fb) {
 		if m.ph == phPlay && m.queue != nil {
 			cur := m.queue[m.cur]
 			curGrid = m.cover(cur.coverKey(), 6, 6)
-			if m.prev != m.cur && m.queue[m.prev].coverKey() != cur.coverKey() {
+			if m.prev != m.cur && m.prev >= 0 && m.prev < len(m.queue) && m.queue[m.prev].coverKey() != cur.coverKey() {
 				prevGrid = m.cover(m.queue[m.prev].coverKey(), 6, 6)
 			}
 			e = m.eggOf(cur)
@@ -722,6 +722,7 @@ func (m *Model) drawPlay(f *fb) {
 
 	m.drawNextLine(f, x, y, pw)
 
+	queueDrawn := false
 	if !g.mini && !g.noQueue {
 		bottom := m.h - 3
 		if !g.side {
@@ -737,8 +738,18 @@ func (m *Model) drawPlay(f *fb) {
 		if strip {
 			limit = bottom - 2
 		}
-		for k := 1; y+1 < limit && m.cur+k < len(m.queue); k++ {
-			next := m.queue[m.cur+k]
+		rowsFit := 0
+		for yy := y; yy+1 < limit; yy += 2 {
+			rowsFit++
+		}
+		start := m.cur + 1
+		if m.qsel >= start && m.qsel-start >= rowsFit && rowsFit > 0 {
+			start = m.qsel - rowsFit + 1
+		}
+		for idx := start; y+1 < limit && idx < len(m.queue); idx++ {
+			queueDrawn = true
+			k := idx - m.cur
+			next := m.queue[idx]
 			rp := 1.0
 			if m.queueT > 0 {
 				rp = prog(m.t-m.queueT, 0.08*float64(k), 0.4)
@@ -752,7 +763,12 @@ func (m *Model) drawPlay(f *fb) {
 				}
 			}
 			fade := max(0.4, 1-0.12*float64(k))
-			f.fade(x+6, y, trunc(next.Title, pw-6), m.th.dim.lerp(m.th.text, 0.6*fade), easeOut(rp), false)
+			if idx == m.qsel {
+				f.put(x+5, y, '▸', m.th.a1)
+				f.textS(x+6, y, trunc(next.Title, pw-6), m.th.text, true, false)
+			} else {
+				f.fade(x+6, y, trunc(next.Title, pw-6), m.th.dim.lerp(m.th.text, 0.6*fade), easeOut(rp), false)
+			}
 			f.fade(x+6, y+1, trunc(next.Artist, pw-6), m.th.dim, rp*0.7*fade, false)
 			y += 2
 		}
@@ -767,6 +783,13 @@ func (m *Model) drawPlay(f *fb) {
 		f.fade(m.w-3-len([]rune(help)), m.h-2, help, m.th.dim, 0.7, false)
 	}
 	m.eggOverlay(f, g)
+	if (g.mini || g.noQueue || !queueDrawn) && m.qsel > m.cur && m.qsel < len(m.queue) {
+		if y := m.h - 3; y > 0 {
+			nx := m.queue[m.qsel]
+			f.style(x, y, '▸', m.th.a1, true, false)
+			f.textS(x+2, y, trunc(nx.Title+" — "+nx.Artist, max(1, pw-2)), m.th.text, true, false)
+		}
+	}
 	m.drawToasts(f)
 }
 
@@ -910,7 +933,7 @@ func (m *Model) coverHalo(f *fb, key string, cx, cy, cw, ch int, k float64, clip
 
 // drawCover lays the cover into its box over a glow of its own colours.
 func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) {
-	sameArt := m.prev != m.cur && m.queue[m.prev].coverKey() == tk.coverKey()
+	sameArt := m.prev != m.cur && m.prev >= 0 && m.prev < len(m.queue) && m.queue[m.prev].coverKey() == tk.coverKey()
 	if sameArt {
 		reveal = 1
 	}
@@ -918,7 +941,7 @@ func (m *Model) drawCover(f *fb, g playGeom, tk *Track, e *egg, reveal float64) 
 
 	cov := m.cover(tk.coverKey(), g.cw, g.ch*2)
 	var prev *pixgrid
-	if m.prev != m.cur && !sameArt {
+	if m.prev != m.cur && !sameArt && m.prev >= 0 && m.prev < len(m.queue) {
 		prev = m.cover(m.queue[m.prev].coverKey(), g.cw, g.ch*2)
 	}
 	skip := 0.0

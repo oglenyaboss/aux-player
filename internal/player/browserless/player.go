@@ -1893,15 +1893,21 @@ func (p *Player) QueueIndex() int {
 }
 
 func (p *Player) InsertNext(tracks []provider.Track) error {
+	_, err := p.InsertNextAt(tracks)
+	return err
+}
+
+// InsertNextAt is InsertNext reporting the index the tracks landed at.
+func (p *Player) InsertNextAt(tracks []provider.Track) (int, error) {
 	if len(tracks) == 0 {
-		return nil
+		return -1, nil
 	}
 	p.transport.Lock()
 	defer p.transport.Unlock()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil
+		return -1, nil
 	}
 	committedIdx, committed := p.committedQueueIndexLocked()
 	claimedIdx, claimed := -1, false
@@ -1951,13 +1957,13 @@ func (p *Player) InsertNext(tracks []provider.Track) error {
 	p.mu.Unlock()
 	if startFirst {
 		p.startTrack(first)
-		return nil
+		return pos, nil
 	}
 	p.bcast.Send(s)
 	if refresh {
 		p.prefetch()
 	}
-	return nil
+	return pos, nil
 }
 
 func (p *Player) PlayAt(idx int, id string) error {

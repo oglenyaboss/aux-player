@@ -358,7 +358,7 @@ func (m *Model) frameEntries() []keyEntry {
 		}
 		return es
 	case phPlay:
-		return []keyEntry{
+		es := []keyEntry{
 			{"space", "space", tr("пауза / играть", "pause / play"), ""},
 			{"n", "n", tr("следующий", "next"), ""},
 			{"p", "p", tr("предыдущий", "previous"), ""},
@@ -376,6 +376,20 @@ func (m *Model) frameEntries() []keyEntry {
 			{"r", "r", tr("заново", "start over"), ""},
 			{"q", "q", tr("выход (дважды)", "quit (twice)"), ""},
 		}
+		if m.cur+1 < len(m.queue) {
+			es = append(es,
+				keyEntry{"up", "↑", tr("выше", "up"), ""},
+				keyEntry{"down", "↓", tr("ниже", "down"), ""},
+			)
+			if m.qsel > m.cur && m.qsel < len(m.queue) {
+				es = append(es,
+					keyEntry{"enter", "enter", tr("играть строку", "play the row"), ""},
+					keyEntry{"d", "d", tr("убрать строку", "remove the row"), ""},
+					keyEntry{"esc", "esc", tr("снять курсор", "drop the cursor"), ""},
+				)
+			}
+		}
+		return es
 	default:
 		es := []keyEntry{
 			{"esc", "esc", tr("назад к запросу", "back to the request"), ""},
@@ -422,6 +436,7 @@ func (m *Model) muEntries() []keyEntry {
 		return nil
 	}
 	es := []keyEntry{
+		{"ctrl+n", "ctrl+n", tr("играть следующим", "play next"), ""},
 		{"enter", "enter", tr("играть / открыть", "play / open"), ""},
 		{"up", "↑", tr("выше", "up"), ""},
 		{"down", "↓", tr("ниже", "down"), ""},

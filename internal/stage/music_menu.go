@@ -7,6 +7,7 @@ type mlMenuKind int
 const (
 	mlMenuPlay mlMenuKind = iota
 	mlMenuOpen
+	mlMenuNext
 	mlMenuQueue
 	mlMenuLibrary
 	mlMenuFavorite
@@ -54,6 +55,7 @@ func (m *Model) mlMenuItems() []mlMenuEntry {
 			{mlMenuQueue, tr("в очередь", "add to queue")},
 			{mlMenuLibrary, tr("в библиотеку", "add to library")},
 			{mlMenuFavorite, tr("в избранное", "add to favorites")},
+			{mlMenuNext, tr("играть следующим", "play next")},
 		}
 		return append(items, tail...)
 	}
@@ -61,6 +63,7 @@ func (m *Model) mlMenuItems() []mlMenuEntry {
 		{mlMenuOpen, tr("открыть", "open")},
 		{mlMenuPlayAll, tr("играть всё", "play all")},
 		{mlMenuQueue, tr("в очередь", "add to queue")},
+		{mlMenuNext, tr("играть следующим", "play next")},
 	}
 	return append(items, tail...)
 }
@@ -70,6 +73,8 @@ func mlMenuHint(k mlMenuKind) string {
 	switch k {
 	case mlMenuPlay, mlMenuOpen:
 		return "↵"
+	case mlMenuNext:
+		return "ctrl+n"
 	case mlMenuQueue:
 		return "ctrl+e"
 	case mlMenuLibrary:
@@ -161,6 +166,8 @@ func (m *Model) mlMenuChoose() {
 			return
 		}
 		m.mlPushColl(l.it)
+	case mlMenuNext:
+		m.mlNext()
 	case mlMenuQueue:
 		m.mlAppend()
 	case mlMenuLibrary:

@@ -88,36 +88,42 @@ type vibeAIRun struct {
 	answers chan []string
 	cancel  context.CancelFunc
 	gen     int
+	session int // bumped by fresh turns and cancels only; steering keeps it
 	busy    bool
 	refill  bool
 	fresh   bool
 
-	tracks        []vibeai.Track
-	feed          *vibeFeed
-	staged        *vibeAIStaged
-	dropStaged    bool
-	served        map[string]vibeai.Track
-	pending       []vibeai.Outcome
-	pendingIDs    []string
-	pendingTracks []provider.Track
-	savedSongs    []vibeAISavedSong
-	heardID       string
-	heardPos      time.Duration
-	heardTrack    provider.Track
-	portion       int
-	playlist      *vibeai.PlaylistPlan
-	playlistID    string
-	playlistName  string
-	savedPortion  int
-	autoplay      bool
-	autoplayID    string
-	later         *vibeai.Question
-	laterAnswers  []vibeaiLaterAnswer
-	stream        bool
-	streamForID   string
-	follow        bool          // the session continues a manual selection: its first portion waits behind it
-	followSongs   []vibeai.Song // the selection, handed to the next fresh session as served
-	followName    string        // the selection's title, naming the next fresh session
+	tracks         []vibeai.Track
+	feed           *vibeFeed
+	staged         *vibeAIStaged
+	dropStaged     bool
+	served         map[string]vibeai.Track
+	pending        []vibeai.Outcome
+	pendingIDs     []string
+	pendingTracks  []provider.Track
+	savedSongs     []vibeAISavedSong
+	heardID        string
+	heardPos       time.Duration
+	heardTrack     provider.Track
+	heardQueuePos  int    // QueuePos of the heard occurrence; repeats of one ID stay distinct
+	heardGen       uint64 // player generation of the heard occurrence
+	portion        int
+	playlist       *vibeai.PlaylistPlan
+	playlistID     string
+	playlistName   string
+	savedPortion   int
+	autoplay       bool
+	autoplayID     string
+	autoplaySetGen int // musicPlayGen of the autoplay pick's set; the portion rest is bound to it
+	later          *vibeai.Question
+	laterAnswers   []vibeaiLaterAnswer
+	stream         bool
+	streamForID    string
+	streamForPos   int           // QueuePos the refill last fired for; repeats of one ID stay distinct rows
+	stagedInflight bool          // a handoff append for staged is with the FIFO; the marker stays until it lands
+	follow         bool          // the session continues a manual selection: its first portion waits behind it
+	followSongs    []vibeai.Song // the selection, handed to the next fresh session as served
+	followName     string        // the selection's title, naming the next fresh session
 }
 
 type vibeaiLaterAnswer struct {
@@ -298,12 +304,14 @@ func (m *Model) vibeAITurnForTrack(text string, fresh, refill bool, track *provi
 	cfg.AutoMixDebug = m.logW
 	autoMix := m.vibeAIAutoMixContextFor(track)
 	if fresh {
+		r.session++
 		r.tracks, r.portion = nil, 0
 		r.feed.reset()
 		r.playlist = nil
 		r.playlistID, r.playlistName, r.savedPortion = "", "", 0
-		r.autoplay, r.autoplayID, r.later, r.laterAnswers = true, "", nil, nil
+		r.autoplay, r.autoplayID, r.autoplaySetGen, r.later, r.laterAnswers = true, "", 0, nil, nil
 		r.staged, r.dropStaged = nil, false
+		r.stagedInflight = false
 	} else {
 		r.autoplay = false
 	}
@@ -421,9 +429,11 @@ func (m *Model) cancelVibeAI() {
 		r.cancel()
 	}
 	r.gen++
+	r.session++
 	r.busy = false
 	r.feed.trim()
 	r.staged = nil
+	r.stagedInflight = false
 	r.autoplay = false
 	m.vibeAIP.m.NextClear()
 	m.appendLog("[vibe] cancelled")
@@ -549,7 +559,9 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 			r.served[msg.pick.Track.ID] = msg.pick.Track
 			if r.autoplay && !r.refill && r.autoplayID == "" {
 				r.autoplayID = msg.pick.Track.ID
-				return tea.Batch(waitVibeAI(r.events), m.vibeAIPlay([]vibeai.Track{msg.pick.Track}))
+				play := m.vibeAIPlay([]vibeai.Track{msg.pick.Track})
+				r.autoplaySetGen = m.musicPlayGen // the set this enqueue just stamped
+				return tea.Batch(waitVibeAI(r.events), play)
 			}
 		}
 		return waitVibeAI(r.events)
@@ -592,7 +604,9 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		if msg.Fresh {
 			r.follow = false
 		}
-		if !msg.Fresh && r.staged != nil {
+		if !msg.Fresh && r.staged != nil && !r.stagedInflight {
+			// An inflight handoff is already with the player: steering must
+			// not drop it from the agent's history or the feed.
 			r.staged = nil
 			r.dropStaged = true
 			m.appendLog("[vibe] staged portion dropped: owner reply")
@@ -631,6 +645,7 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		case VibeAIStream:
 			r.stream = !r.stream
 			r.streamForID = ""
+			r.streamForPos = 0
 			if r.stream {
 				v.SetNotice(stage.Tr("поток включён: новые порции сами встают в очередь", "stream on: new batches join the queue"))
 			} else {
@@ -658,10 +673,11 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		m.appendLog(fmt.Sprintf("[vibe] %s — %s: %s", t.Artist, t.Title, kind))
 		if msg.Rating == -1 && t.ID == r.heardID {
 			r.heardID, r.heardPos, r.heardTrack = "", 0, provider.Track{}
+			r.heardQueuePos, r.heardGen = 0, 0
 			m.appendLog("[player] next")
 			m.seek.reset()
 			m.playerState.Loading = true
-			return m.playerCmd(func(p player.Player) error { return p.Next() })
+			return m.enqueueQueueOp(queueOp{kind: queueNext})
 		}
 		return nil
 
@@ -771,7 +787,7 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 				rest = append(rest, t)
 			}
 		}
-		return m.vibeAIAppend(rest)
+		return m.vibeAIAppendBound(rest, r.autoplaySetGen)
 	}
 	return nil
 }
@@ -781,38 +797,73 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 // the queue, otherwise once the player moved onto the queue's last track.
 func (m *Model) vibeAIHandoff(s player.State) tea.Cmd {
 	r := m.vibeAI
-	if r.staged == nil {
+	if m.awaitingState {
+		return nil // a transport op landed; its state has not, so the row is stale
+	}
+	if r.staged == nil || r.stagedInflight {
 		return nil
 	}
 	if ahead, ok := m.vibeAIAhead(s); ok && ahead > 0 {
 		return nil
 	}
+	if m.qActive || len(m.qOps) > 0 {
+		return nil // queue edits settle first; the landing result calls back here
+	}
 	st := r.staged
-	r.staged = nil
+	playGen := m.musicPlayGen
+	sess := r.session
 	m.vibeAIP.m.cache.invalidate()
+	tracks := st.tracks
 	if m.musicLast != nil {
-		st.tracks = m.vibeAINotQueued(st.tracks)
-		m.musicLast = nil
+		tracks = m.vibeAINotQueued(tracks)
 	}
-	r.tracks = st.tracks
-	r.portion++
-	for _, t := range st.tracks {
-		r.served[t.ID] = t
-	}
-	r.feed.land(st.tracks)
-	m.appendLog(fmt.Sprintf("[vibe] portion %d: %d tracks handed off", r.portion, len(st.tracks)))
+	hadLast := m.musicLast != nil
 	v := m.vibeAIP.m
-	v.PortionDone(st.tracks, st.note)
-	v.NextClear()
-	if st.later != nil {
-		r.later = st.later
-		v.AskLater(*st.later)
+	saveRefill := st.refill && r.playlistID != ""
+	r.stagedInflight = true // the marker stays until the append lands, holding off extra refills
+	discard := func() {
+		r.stagedInflight = false
+		if r.staged == st {
+			r.staged = nil
+		}
 	}
-	cmds := []tea.Cmd{m.vibeAIAppend(st.tracks)}
-	if st.refill && r.playlistID != "" {
-		cmds = append(cmds, m.vibeAISaveCmd())
-	}
-	return tea.Batch(cmds...)
+	cmd := m.enqueueQueueOp(queueOp{kind: queueAppend, tracks: vibeAIProviderTracks(tracks), stageCards: vibeAIStageCards(tracks), sessGen: sess, done: func() tea.Cmd {
+		r.stagedInflight = false
+		if r.session != sess {
+			return nil // the session moved on; the landed rows stay out of its feed
+		}
+		if r.staged == st {
+			r.staged = nil
+		}
+		if hadLast {
+			m.musicLast = nil
+		}
+		r.tracks = tracks
+		r.portion++
+		for _, t := range tracks {
+			r.served[t.ID] = t
+		}
+		r.feed.land(tracks)
+		m.appendLog(fmt.Sprintf("[vibe] portion %d: %d tracks handed off", r.portion, len(tracks)))
+		v.NextClear()
+		if st.later != nil {
+			r.later = st.later
+			v.AskLater(*st.later)
+		}
+		if saveRefill {
+			_ = m.appendQueueDone(len(tracks))()
+			return m.vibeAISaveCmd()
+		}
+		return m.appendQueueDone(len(tracks))()
+	}, fail: func() {
+		r.stagedInflight = false
+		if r.session != sess || m.musicPlayGen != playGen {
+			if r.staged == st {
+				r.staged = nil // a manual set or a new session owns the queue now
+			}
+		}
+	}, drop: discard})
+	return cmd
 }
 
 // vibeAINotQueued drops the tracks the player queue already holds, such as a song
@@ -837,14 +888,7 @@ func (m *Model) vibeAIAhead(s player.State) (int, bool) {
 	if s.Track == nil {
 		return 0, false
 	}
-	pid := PlaybackID(*s.Track)
-	idx := -1
-	for i := len(m.queueTracks) - 1; i >= 0; i-- {
-		if PlaybackID(m.queueTracks[i]) == pid {
-			idx = i
-			break
-		}
-	}
+	idx := m.currentQueueIndex(s)
 	if idx < 0 {
 		return 0, false
 	}
@@ -856,13 +900,31 @@ func (m *Model) vibeAIAhead(s player.State) (int, bool) {
 // vibeAIStreamAhead or fewer tracks left behind it in the queue.
 func (m *Model) vibeAIStreamTick(s player.State) tea.Cmd {
 	r := m.vibeAI
-	if !r.stream || r.playlist != nil || r.busy || s.Track == nil || r.streamForID == s.Track.ID || r.staged != nil {
+	if m.awaitingState {
+		return nil // a transport op landed; its state has not, so the row is stale
+	}
+	if m.qActive || len(m.qOps) > 0 {
+		return nil
+	}
+	if !r.stream || r.playlist != nil || r.busy || s.Track == nil || r.staged != nil {
 		return nil
 	}
 	if m.musicLast != nil || (r.follow && !m.vibeAIP.m.st.Following()) {
 		return nil
 	}
-	if _, ok := r.served[PlaybackID(*s.Track)]; !ok {
+	if r.streamForID == s.Track.ID && r.streamForPos == s.QueuePos {
+		return nil
+	}
+	// The stream is engaged once the agent served anything still in the
+	// queue; a track the listener put next by hand keeps it engaged.
+	engaged := false
+	for _, t := range m.queueTracks {
+		if _, ok := r.served[PlaybackID(t)]; ok {
+			engaged = true
+			break
+		}
+	}
+	if !engaged {
 		return nil
 	}
 	ahead, ok := m.vibeAIAhead(s)
@@ -870,6 +932,7 @@ func (m *Model) vibeAIStreamTick(s player.State) tea.Cmd {
 		return nil
 	}
 	r.streamForID = s.Track.ID
+	r.streamForPos = s.QueuePos
 	trigger := *s.Track
 	m.vibeAIP.m.cache.invalidate()
 	m.vibeAIP.m.NextGathering("")
@@ -896,7 +959,9 @@ func vibeAIOutcome(t vibeai.Track, pos time.Duration) vibeai.Outcome {
 }
 
 // vibeAIOnState marks the playing track in the feed when it came from the
-// vibe agent.
+// vibe agent. Occurrences are told apart by queue position and player
+// generation, so jumping to a repeat of the same track records the
+// departure while an ordinary seek inside one occurrence does not.
 func (m *Model) vibeAIOnState(s player.State) {
 	if s.Track == nil {
 		return
@@ -904,9 +969,26 @@ func (m *Model) vibeAIOnState(s player.State) {
 	r := m.vibeAI
 	id := PlaybackID(*s.Track)
 	changed := id != r.heardID
-	if changed {
+	if !changed && r.heardID != "" {
+		if s.Generation > 0 && r.heardGen > 0 {
+			changed = s.Generation != r.heardGen // a known generation: a structural shift is not a departure
+		} else if s.QueuePos > 0 && r.heardQueuePos > 0 && s.QueuePos != r.heardQueuePos {
+			changed = true
+		}
+		if !changed {
+			if s.QueuePos > 0 {
+				r.heardQueuePos = s.QueuePos
+			}
+			if s.Generation > 0 {
+				r.heardGen = s.Generation
+			}
+		}
+	}
+	if changed || r.heardID == "" {
 		m.vibeAINoteLeave()
 		r.heardID, r.heardPos = id, 0
+		r.heardQueuePos = s.QueuePos
+		r.heardGen = s.Generation
 		r.heardTrack = *s.Track
 	}
 	if s.Position > 0 {
@@ -921,6 +1003,7 @@ func (m *Model) vibeAINoteLeave() {
 	r := m.vibeAI
 	id, pos, heard := r.heardID, r.heardPos, r.heardTrack
 	r.heardID, r.heardPos, r.heardTrack = "", 0, provider.Track{}
+	r.heardQueuePos, r.heardGen = 0, 0
 	if id == "" || pos < time.Second {
 		return
 	}
@@ -941,6 +1024,16 @@ func (m *Model) vibeAINoteLeave() {
 	m.appendLog(fmt.Sprintf("[vibe] manual play: %s — %s", out.Artist, out.Title))
 }
 
+// vibeAIStageCards are the screen cards for agent tracks, keeping the
+// agent's Why and shared artwork the provider rows do not carry.
+func vibeAIStageCards(ts []vibeai.Track) []stage.Track {
+	cards := make([]stage.Track, len(ts))
+	for i, t := range ts {
+		cards[i] = stageTrack(t, "")
+	}
+	return cards
+}
+
 // vibeAIPlay replaces the player queue with ts and starts the first track.
 func (m *Model) vibeAIPlay(ts []vibeai.Track) tea.Cmd {
 	if len(ts) == 0 {
@@ -948,56 +1041,53 @@ func (m *Model) vibeAIPlay(ts []vibeai.Track) tea.Cmd {
 	}
 	tracks := vibeAIProviderTracks(ts)
 	m.appendLog(fmt.Sprintf("[vibe] play %d tracks from %s — %s", len(tracks), tracks[0].Artist, tracks[0].Title))
-	return m.setQueue(tracks)
+	return m.enqueueQueueOp(queueOp{kind: queueSet, tracks: tracks, stageCards: vibeAIStageCards(ts)})
 }
 
-// vibeAIAppend puts ts at the end of the player queue.
+// vibeAIAppend puts ts at the end of the player queue. Enqueued behind a
+// set that started the portion, the append is bound to that set: a refused
+// set drops the rest instead of appending it to the old queue.
 func (m *Model) vibeAIAppend(ts []vibeai.Track) tea.Cmd {
 	if len(ts) == 0 {
 		return nil
 	}
-	return m.appendQueue(vibeAIProviderTracks(ts))
+	op := queueOp{kind: queueAppend, tracks: vibeAIProviderTracks(ts), stageCards: vibeAIStageCards(ts), vibeGen: m.vibeAI.gen}
+	if m.queueHasSet() {
+		op.setGen = m.musicPlayGen
+	}
+	return m.enqueueQueueOp(op)
+}
+
+// vibeAIAppendBound is vibeAIAppend with the governing set named explicitly:
+// the rest of an autoplay portion binds to the pick's set itself, so it is
+// dropped on that set's failure even when the failure landed before the
+// portion arrived.
+func (m *Model) vibeAIAppendBound(ts []vibeai.Track, setGen int) tea.Cmd {
+	if len(ts) == 0 {
+		return nil
+	}
+	return m.enqueueQueueOp(queueOp{kind: queueAppend, tracks: vibeAIProviderTracks(ts), stageCards: vibeAIStageCards(ts), vibeGen: m.vibeAI.gen, setGen: setGen})
 }
 
 // setQueue replaces the player queue with tracks and starts the first one.
 func (m *Model) setQueue(tracks []provider.Track) tea.Cmd {
-	m.musicPlayGen++
-	ids := make([]string, len(tracks))
-	for i, t := range tracks {
-		ids[i] = PlaybackID(t)
-	}
-	m.queueTracks = tracks
-	m.queueIDs = ids
-	first := tracks[0]
-	m.playerState.Track = &first
-	m.seek.reset()
-	m.playerState.Loading = true
-	m.playerState.Playing = false
-	m.playerState.Position = 0
-	m.vibeAI.streamForID = ""
-	m.musicLast = nil
-	if m.player == nil {
-		m.vibeAI.pendingIDs = ids
-		m.vibeAI.pendingTracks = tracks
-		return nil
-	}
-	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
+	return m.enqueueQueueOp(queueOp{kind: queueSet, tracks: tracks})
 }
 
 // appendQueue puts tracks at the end of the player queue.
 func (m *Model) appendQueue(tracks []provider.Track) tea.Cmd {
-	ids := make([]string, len(tracks))
-	for i, t := range tracks {
-		ids[i] = PlaybackID(t)
-	}
-	m.queueTracks = append(m.queueTracks, tracks...)
-	m.queueIDs = append(m.queueIDs, ids...)
-	if m.player == nil {
-		m.vibeAI.pendingIDs = append(m.vibeAI.pendingIDs, ids...)
-		m.vibeAI.pendingTracks = append(m.vibeAI.pendingTracks, tracks...)
+	return m.enqueueQueueOp(queueOp{kind: queueAppend, tracks: tracks})
+}
+
+// appendQueueDone is the landed-append toast the stage used to speak from
+// PortionDone; the host sync owns the queue now, the toast stays.
+func (m *Model) appendQueueDone(n int) func() tea.Cmd {
+	return func() tea.Cmd {
+		if m.vibeAIP.m.st.Phase() == stage.PhPlay && n > 0 {
+			m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("+%d в очереди", "+%d queued"), n))
+		}
 		return nil
 	}
-	return m.playerCmd(func(p player.Player) error { return appendPlayerQueue(p, tracks, ids) })
 }
 
 // setPlayerQueue hands a whole track list to players that keep both IDs, and
@@ -1016,14 +1106,31 @@ func appendPlayerQueue(p player.Player, tracks []provider.Track, ids []string) e
 	return p.AppendQueue(ids)
 }
 
-// vibeAIFlushPending hands the player the queue that arrived before it was ready.
+// vibeAIFlushPending hands the player the queue that arrived before it was
+// ready, then replays the selection and manual ownership the pending queue
+// already recorded, so a jump chosen before the engine landed still plays
+// and a manual first pick stays manual.
 func (m *Model) vibeAIFlushPending() tea.Cmd {
 	ids, tracks := m.vibeAI.pendingIDs, m.vibeAI.pendingTracks
 	if len(ids) == 0 || m.player == nil {
 		return nil
 	}
 	m.vibeAI.pendingIDs, m.vibeAI.pendingTracks = nil, nil
-	return m.playerCmd(func(p player.Player) error { return setPlayerQueue(p, tracks, ids) })
+	sel := m.musicLast
+	curIdx := m.currentQueueIndex(m.playerState)
+	var curID string
+	if curIdx >= 0 && curIdx < len(m.queueTracks) {
+		curID = PlaybackID(m.queueTracks[curIdx])
+	}
+	return m.enqueueQueueOp(queueOp{kind: queueSet, tracks: tracks, done: func() tea.Cmd {
+		if sel != nil {
+			m.musicLast = sel
+		}
+		if curIdx > 0 && curID != "" && curIdx > m.currentQueueIndex(m.playerState) {
+			return m.enqueueQueueOpFront(queueOp{kind: queuePlayAt, idx: curIdx, id: curID})
+		}
+		return nil
+	}})
 }
 
 func (m *Model) vibeAISaveCmd() tea.Cmd {

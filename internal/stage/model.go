@@ -98,6 +98,20 @@ type SaveTrack struct {
 	Favorites bool
 }
 
+// QueuePlay is enter on the queue cursor row: the host plays Index, whose
+// playback ID is ID.
+type QueuePlay struct {
+	Index int
+	ID    string
+}
+
+// QueueRemove is d on the queue cursor row: the host removes Index, whose
+// playback ID is ID.
+type QueueRemove struct {
+	Index int
+	ID    string
+}
+
 // ConnectApple is enter on the Apple Music step: the host signs the user in in the browser.
 type ConnectApple struct{}
 
@@ -328,6 +342,7 @@ type Model struct {
 
 	queue    []Track
 	cur      int
+	qsel     int // queue cursor row, -1 for none; absolute, so it stays on its track as playback moves
 	prev     int
 	trackT   float64
 	pos      float64
@@ -416,7 +431,7 @@ func (m *Model) reset() {
 	*m = Model{w: m.w, h: m.h, th: night, to: night, o: m.o, covers: m.covers,
 		recent: m.recent, mu: m.mu, held: m.held, pix: m.pix, themes: m.themes, eggMemo: m.eggMemo,
 		coverOrder: m.coverOrder, coverAsked: m.coverAsked, ly: lyricsView{gen: m.ly.gen, precise: m.ly.precise},
-		dim: spring{x: 1, to: 1}, portionNo: 1}
+		dim: spring{x: 1, to: 1}, portionNo: 1, qsel: -1}
 	m.mu.shut = false
 	m.slots = make([]*slot, m.portionSize())
 	for i := range m.slots {
@@ -686,9 +701,10 @@ func (m *Model) PortionDone(tracks []Track, note string) {
 		return
 	}
 	if m.ph == PhPlay {
-		if n := m.queueAdditions(tracks); n > 0 {
+		if len(tracks) > 0 {
+			m.queue = append(m.queue, tracks...)
 			m.queueT = m.t
-			m.say(fmt.Sprintf(tr("+%d в очереди", "+%d queued"), n))
+			m.say(fmt.Sprintf(tr("+%d в очереди", "+%d queued"), len(tracks)))
 		}
 		return
 	}
@@ -711,26 +727,6 @@ func (m *Model) PlaylistSaved(line string) {
 	if m.ph == PhPlay {
 		m.say(line)
 	}
-}
-
-// queueAdditions appends the tracks the queue doesn't have yet, by key, and reports
-// how many landed.
-func (m *Model) queueAdditions(tracks []Track) int {
-	n := 0
-	for _, tr := range tracks {
-		seen := false
-		for _, q := range m.queue {
-			if q.Key() == tr.Key() {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			m.queue = append(m.queue, tr)
-			n++
-		}
-	}
-	return n
 }
 
 // AskLater pops a toast question; a newer question replaces an unanswered one;
@@ -775,6 +771,126 @@ func (m *Model) SetAhead(keys []string) {
 		}
 	}
 	copy(m.queue[m.cur+1:], out)
+	m.queueT = m.t
+}
+
+// QueueTracks is a copy of the screen's queue.
+func (m *Model) QueueTracks() []Track { return append([]Track(nil), m.queue...) }
+
+// PortionTracks is a copy of the queue the screen is scanning toward play;
+// before the player opens it holds the cards SetQueue recorded.
+func (m *Model) PortionTracks() []Track { return append([]Track(nil), m.portion...) }
+
+// QueueKeysMatch reports whether the screen's queue (or the portion
+// scanning toward play) already holds exactly these track keys, in order.
+// It compares in place, so a per-tick sync allocates nothing when the
+// queue is unchanged.
+func (m *Model) QueueKeysMatch(keys []string) bool {
+	q := m.queue
+	if len(q) == 0 {
+		q = m.portion
+	}
+	if len(q) != len(keys) {
+		return false
+	}
+	for i := range q {
+		if q[i].Key() != keys[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// QueueCursor is the queue cursor row, -1 for none.
+func (m *Model) QueueCursor() int { return m.qsel }
+
+// SetQueueCursor puts the queue cursor on idx, or drops it when idx is not
+// a waiting row. The host uses it to move the cursor through a landed edit
+// by occurrence, which SetQueue's ID scan cannot tell apart for duplicates.
+func (m *Model) SetQueueCursor(idx int) {
+	if idx < 0 || idx <= m.cur || idx >= len(m.queue) {
+		m.qsel = -1
+		return
+	}
+	m.qsel = idx
+}
+
+// SetQueue replaces the screen's queue with the host's full list and puts cur
+// on the playing row. The queue cursor follows its track occurrence, or
+// drops when that occurrence is gone or is not ahead of the playing row.
+// Outside the player the list is only recorded for the transition to play;
+// the scan is not fast-forwarded.
+func (m *Model) SetQueue(tracks []Track, cur int) {
+	var cursorKey string
+	hasCursor, occ := false, 0
+	if m.qsel >= 0 && m.qsel < len(m.queue) {
+		hasCursor = true
+		cursorKey = m.queue[m.qsel].Key()
+		for i := 0; i <= m.qsel; i++ {
+			if m.queue[i].Key() == cursorKey {
+				occ++
+			}
+		}
+	}
+	if len(tracks) == 0 {
+		m.queue, m.cur, m.qsel = nil, 0, -1
+		return
+	}
+	cur = max(0, min(cur, len(tracks)-1))
+	if m.ph != PhPlay {
+		m.qsel = -1
+		m.portion = append([]Track(nil), tracks...)
+		return
+	}
+	prevKey := ""
+	if m.cur >= 0 && m.cur < len(m.queue) {
+		prevKey = m.queue[m.cur].Key()
+	}
+	m.queue = append([]Track(nil), tracks...)
+	if m.prev < 0 || m.prev >= len(m.queue) {
+		m.prev = cur
+	}
+	if m.cur < 0 || m.cur >= len(m.queue) {
+		m.cur = cur
+	}
+	m.qsel = -1
+	if hasCursor {
+		seen := 0
+		for i, tr := range m.queue {
+			if tr.Key() == cursorKey {
+				seen++
+				if seen == occ && i > cur {
+					m.qsel = i
+					break
+				}
+			}
+		}
+	}
+	if cur != m.cur || m.queue[cur].Key() != prevKey {
+		m.startTrack(cur)
+	} else {
+		m.cur = cur
+	}
+	m.queueT = m.t
+}
+
+// InsertNext puts tracks right behind the playing one; with no player on
+// screen it opens the player on them. It is the self-play host's queue edit.
+func (m *Model) InsertNext(tracks []Track) {
+	if len(tracks) == 0 {
+		return
+	}
+	if m.ph != PhPlay || len(m.queue) == 0 {
+		m.JumpPlay(tracks, 0, 0)
+		return
+	}
+	out := make([]Track, 0, len(m.queue)+len(tracks))
+	out = append(out, m.queue[:m.cur+1]...)
+	out = append(out, tracks...)
+	m.queue = append(out, m.queue[m.cur+1:]...)
+	if m.qsel > m.cur {
+		m.qsel += len(tracks)
+	}
 	m.queueT = m.t
 }
 
@@ -1174,8 +1290,18 @@ func (m *Model) themeFor(t Track) theme {
 }
 
 func (m *Model) startTrack(i int) {
-	m.prev = m.cur
+	if m.cur >= 0 && m.cur < len(m.queue) {
+		m.prev = m.cur
+	} else {
+		m.prev = 0
+	}
 	m.cur = i % len(m.queue)
+	if m.prev >= len(m.queue) {
+		m.prev = m.cur
+	}
+	if m.qsel >= 0 && m.qsel <= m.cur {
+		m.qsel = -1
+	}
 	m.trackT, m.pos, m.eggDone = 0, 0, false
 	m.mixing = false
 	m.to = m.themeFor(*m.curTrack())
@@ -1274,6 +1400,58 @@ func (m *Model) Now(key string, pos float64, playing bool) bool {
 		}
 	}
 	return changed
+}
+
+// NowAt is Now by row: idx is the playing row the host reports, so a repeated
+// track lands on its own occurrence, not the first with its key.
+func (m *Model) NowAt(idx int, pos float64, playing bool) bool {
+	if idx < 0 || idx >= len(m.queue) {
+		return false
+	}
+	changed := m.playing != playing
+	m.playing = playing
+	key := m.queue[idx].Key()
+	lyChanged := m.lyricsNow(key, pos, playing)
+	if m.ph != PhPlay {
+		if m.nowKey != key || m.nowPos != pos {
+			changed = true
+		}
+		m.nowKey, m.nowPos = key, pos
+		return changed || lyChanged
+	}
+	if idx == m.cur {
+		if math.Abs(pos-m.pos) > 1.5 {
+			m.pos = pos
+			changed = true
+		}
+		return changed || lyChanged
+	}
+	m.startTrack(idx)
+	m.pos = pos
+	return true
+}
+
+// queueCursorMove walks the cursor over the waiting rows; down from no cursor
+// lands on the first waiting row, up from the first waiting row drops it.
+func (m *Model) queueCursorMove(d int) bool {
+	if m.cur+1 >= len(m.queue) && m.qsel < 0 {
+		return false
+	}
+	switch {
+	case d > 0 && m.qsel < 0:
+		m.qsel = m.cur + 1
+	case d > 0:
+		m.qsel = min(m.qsel+1, len(m.queue)-1)
+	case d < 0 && m.qsel < 0:
+		m.qsel = len(m.queue) - 1
+	case d < 0 && m.qsel > m.cur+1:
+		m.qsel--
+	case d < 0:
+		m.qsel = -1
+	default:
+		return false
+	}
+	return true
 }
 
 func (m *Model) SetAutoMixing(on bool) bool {
@@ -1563,6 +1741,38 @@ func (m *Model) playKey(k, text string) bool {
 		}
 	case "esc":
 		m.help = false
+		m.qsel = -1
+	case "up", "k":
+		return m.queueCursorMove(-1)
+	case "down", "j":
+		return m.queueCursorMove(1)
+	case "enter":
+		if m.ly.open || m.qsel <= m.cur || m.qsel >= len(m.queue) {
+			return false
+		}
+		if m.o.SelfPlay {
+			m.startTrack(m.qsel)
+		} else {
+			m.send(QueuePlay{Index: m.qsel, ID: m.queue[m.qsel].Key()})
+		}
+		return true
+	case "d":
+		if m.ly.open || m.qsel <= m.cur || m.qsel >= len(m.queue) {
+			return false
+		}
+		if m.o.SelfPlay {
+			gone := m.queue[m.qsel].Title
+			m.queue = append(m.queue[:m.qsel], m.queue[m.qsel+1:]...)
+			m.qsel = min(m.qsel, len(m.queue)-1)
+			if m.qsel <= m.cur {
+				m.qsel = -1
+			}
+			m.queueT = m.t
+			m.say(tr("убрал: ", "removed: ") + gone)
+		} else {
+			m.send(QueueRemove{Index: m.qsel, ID: m.queue[m.qsel].Key()})
+		}
+		return true
 	case "r":
 		m.reset()
 		m.send(Restart{})
@@ -1602,9 +1812,17 @@ func (m *Model) playKey(k, text string) bool {
 	case "s", "ctrl+s":
 		m.send(Settings{})
 	case "l":
-		m.send(SaveTrack{})
+		if !m.ly.open && m.qsel > m.cur && m.qsel < len(m.queue) {
+			m.send(SaveTrack{ID: m.queue[m.qsel].Key()})
+		} else {
+			m.send(SaveTrack{})
+		}
 	case "f":
-		m.send(SaveTrack{Favorites: true})
+		if !m.ly.open && m.qsel > m.cur && m.qsel < len(m.queue) {
+			m.send(SaveTrack{ID: m.queue[m.qsel].Key(), Favorites: true})
+		} else {
+			m.send(SaveTrack{Favorites: true})
+		}
 	default:
 		return false
 	}

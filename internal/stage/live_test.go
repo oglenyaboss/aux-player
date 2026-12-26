@@ -121,7 +121,8 @@ func TestCandidatePacing(t *testing.T) {
 	}
 }
 
-// R4: the next portion in the player tops the queue up without duplicates.
+// R4: the next portion in the player appends to the queue as it stands,
+// duplicates included: the host owns the queue, the stage only mirrors it.
 func TestPortionInPlay(t *testing.T) {
 	m := New(Options{})
 	m.SetSize(110, 32)
@@ -131,8 +132,8 @@ func TestPortionInPlay(t *testing.T) {
 	d := Track{Artist: "Dd", Title: "D"}
 	m.JumpPlay([]Track{a, b}, 0, 0)
 	m.PortionDone([]Track{b, c, d}, "")
-	if got := m.Ahead(); !eqStrings(got, []string{b.Key(), c.Key(), d.Key()}) {
-		t.Fatalf("Ahead()=%v, want %v", got, []string{b.Key(), c.Key(), d.Key()})
+	if got := m.Ahead(); !eqStrings(got, []string{b.Key(), b.Key(), c.Key(), d.Key()}) {
+		t.Fatalf("Ahead()=%v, want %v", got, []string{b.Key(), b.Key(), c.Key(), d.Key()})
 	}
 }
 

@@ -68,8 +68,12 @@ One set of keys works on every screen, on English and Russian keyboard layouts a
 | `+` | More like this |
 | `-` | Less like this |
 | `w` | Save the queue as a playlist |
-| `l` | Add the playing track to the Apple Music library |
-| `f` | Add the playing track to Favorites |
+| `↑` / `↓` (or `k` / `j`) | Move the queue cursor over the waiting tracks |
+| `enter` | Play the track under the queue cursor |
+| `d` | Remove the track under the queue cursor |
+| `esc` | Drop the queue cursor |
+| `l` | Add the playing track (or the one under the cursor) to the Apple Music library |
+| `f` | Add the playing track (or the one under the cursor) to Favorites |
 | `s`, `ctrl+s` | Settings |
 | `r` | Start over |
 | `?`, `ctrl+k` | List of keys that work here |
@@ -84,6 +88,7 @@ In the music palette:
 | `ctrl+l` | Add the selected track to the library |
 | `ctrl+f` | Add the selected track to Favorites |
 | `ctrl+e` | Queue the selected track last |
+| `ctrl+n` | Play the selected track (or a whole album/playlist) next |
 | `ctrl+k` | Actions for the selected row (play, queue, save, agent continues, sort, refresh, settings) |
 
 When the agent asks a question with track cards:

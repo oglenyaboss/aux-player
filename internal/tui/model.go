@@ -47,17 +47,26 @@ type Model struct {
 	seek        seekState
 	lyrics      lyricsState
 
-	queueIDs     []string                  // current playback queue IDs
-	queueTracks  []provider.Track          // full track objects for the agent's stream top-up
-	recentTracks []provider.Track          // tracks played this launch, newest first
-	musicTracks  map[string]provider.Track // the music screen's song rows, keyed by their item ID
-	library      *library.Store            // the library on disk; nil until musicLibrary opens it
-	libraryOf    string                    // the provider type and token the store was opened for
-	musicChecks  int                       // background library refreshes in flight
-	musicFound   map[string]musicSearchHit // recent searches by query
-	musicPlayGen int
-	musicLast    *musicSelection // the manual selection the queue holds; nil once replaced
-	saves        map[string]saveState
+	queueIDs      []string                  // current playback queue IDs
+	queueTracks   []provider.Track          // full track objects for the agent's stream top-up
+	qOps          []queueOp                 // queue mutations waiting for the FIFO worker
+	qActive       bool                      // a queue mutation is with the player
+	qKind         queueOpKind               // kind of the mutation with the player
+	qGen          int                       // structural queue version; index ops from an older version are stale
+	qFailedSetGen int                       // musicPlayGen of the last refused set; appends bound to it drop
+	pendingStates []player.State            // snapshots held while a queue op is in flight, reconciled when it lands
+	stateGenFloor uint64                    // newest player generation of the queue a set replaced; older snapshots never apply
+	awaitingState bool                      // a transport op landed; the playing row is stale until the next state arrives
+	lastInsertAt  int                       // index the last confirmed insert landed at; -1 when none is current
+	recentTracks  []provider.Track          // tracks played this launch, newest first
+	musicTracks   map[string]provider.Track // the music screen's song rows, keyed by their item ID
+	library       *library.Store            // the library on disk; nil until musicLibrary opens it
+	libraryOf     string                    // the provider type and token the store was opened for
+	musicChecks   int                       // background library refreshes in flight
+	musicFound    map[string]musicSearchHit // recent searches by query
+	musicPlayGen  int
+	musicLast     *musicSelection // the manual selection the queue holds; nil once replaced
+	saves         map[string]saveState
 
 	artHTTP          *http.Client
 	supportsArtColor func() bool
@@ -102,6 +111,7 @@ func New(cfg *config.Config, prov provider.Provider, plyr player.Player, opts Op
 		lastfm:           opts.Lastfm,
 		discord:          opts.Discord,
 		saves:            map[string]saveState{},
+		lastInsertAt:     -1,
 	}
 	if plyr != nil {
 		m.stateCh = plyr.Subscribe()
@@ -239,10 +249,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		VibeAIAnswersMsg, VibeAISubmitMsg, VibeAICancelMsg, VibeAIActionMsg, VibeAILaterMsg, VibeAIRateMsg:
 		cmds = append(cmds, m.handleVibeAIMsg(msg))
 
+	case queueDoneMsg:
+		cmds = append(cmds, m.handleQueueDone(msg))
+
 	case SaveTrackMsg, saveTrackDoneMsg:
 		cmds = append(cmds, m.handleSaveMsg(msg))
 
-	case musicLoadMsg, musicRowsMsg, musicPlayMsg, musicPlayAllMsg, musicCollectionMsg, musicAppendMsg, musicAppendTracksMsg, musicFollowMsg,
+	case musicLoadMsg, musicRowsMsg, musicPlayMsg, musicPlayAllMsg, musicCollectionMsg, musicAppendMsg, musicAppendTracksMsg, musicNextMsg, musicNextTracksMsg, musicFollowMsg,
 		musicRefreshMsg, musicCheckedMsg:
 		cmds = append(cmds, m.handleMusicMsg(msg))
 
@@ -261,7 +274,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wasPlaying := m.playerState.Playing
 		prevTrack := m.playerState.Track
 		prevLoading := m.playerState.Loading
-		prevGen := m.playerState.Generation
 		prevErr := m.errMsg
 		s := player.State(msg)
 		stateErr := s.Error != ""
@@ -288,71 +300,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s.Error = ""
 			stateErr = false
 		}
-		if s.Error != "" {
-			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
-				// Track is region-locked or unavailable in this storefront.
-				// Skip to the next track and say which one was skipped.
-				title := "track"
-				if s.Track != nil {
-					if s.Track.Artist != "" && s.Track.Title != "" {
-						title = s.Track.Artist + " — " + s.Track.Title
-					} else if s.Track.Title != "" {
-						title = s.Track.Title
-					}
-				}
-				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
-				if s.Error == player.ExplicitRestrictedError {
-					m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
-					m.errExpiry = time.Now().Add(4 * time.Second)
-					if m.vibeAIP != nil && m.vibeAIP.m != nil && m.vibeAIP.m.st != nil && m.vibeAIP.m.lastErr != m.errMsg {
-						m.vibeAIP.m.st.Toast(m.errMsg)
-						if m.vibeAIP.m.st.MusicOpen() {
-							m.vibeAIP.m.st.MusicNotice(m.errMsg)
-						}
-						m.vibeAIP.m.lastErr = m.errMsg
-					}
-				} else if m.player != nil {
-					m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
-					advance := s.AdvanceOnSkip
-					s.AdvanceOnSkip = nil
-					if advance == nil {
-						advance = m.player.Next
-					}
-					cmds = append(cmds, m.playerCmd(func(player.Player) error { return advance() }))
-				}
-			} else {
-				m.appendLog("[error] " + s.Error)
-				m.errMsg = s.Error
-				m.errExpiry = time.Now().Add(4 * time.Second)
-			}
-			s.Error = ""
+		staleState := m.stateStaleForQueue(s)
+		if staleState || m.earlySetSnapshot(s) {
+			m.holdState(s)
+		} else {
+			cmds = append(cmds, m.applyPlayerState(s)...)
 		}
-		s.SkippedID = ""
-		if s.Track != nil && (m.playerState.Track == nil || m.playerState.Track.Title != s.Track.Title) {
-			m.appendLog("[playing] " + s.Track.Artist + " — " + s.Track.Title)
-			// Log playParams so we can confirm which ID path MusicKit will use.
-			trackType := "catalog"
-			if strings.HasPrefix(s.Track.ID, "i.") {
-				trackType = "library"
-			}
-			pp := fmt.Sprintf("[playParams] id=%s type=%s", s.Track.ID, trackType)
-			if s.Track.CatalogID != "" {
-				pp += " catalogId=" + s.Track.CatalogID
-			}
-			m.appendLog(pp)
-		}
-		m.noteRecent(s)
-		m.vibeAIOnState(s)
-		cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
-		m.playerState = s
-		if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading || (s.Generation != 0 && s.Generation != prevGen) {
-			m.seek.reset()
-		}
-		m.syncStageNow()
 		if cmd := m.vibeAIP.m.flush(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if cmd := m.lyricsOnState(s); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if !wasPlaying && m.playerState.Playing {
@@ -433,6 +387,144 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// stateStaleForQueue reports whether a snapshot cannot belong to the
+// confirmed host queue: it names a different track at its position, runs
+// past the queue end, or carries a generation from before the last set.
+func (m *Model) stateStaleForQueue(s player.State) bool {
+	if s.Generation > 0 && m.stateGenFloor > 0 && s.Generation <= m.stateGenFloor {
+		return true
+	}
+	return !m.stateMatchesQueue(s)
+}
+
+// holdState keeps a snapshot that arrived while a queue mutation is in
+// flight: the mutation may make it belong to the queue being confirmed, in
+// which case replayPendingStates applies it then instead of losing it.
+// earlySetSnapshot reports a snapshot from a playback generation the host
+// has not confirmed a queue for yet, while a set is pending: the player
+// broadcasts the new queue's first track before the set result lands, and
+// accepting it would raise the generation floor to the new generation and
+// reject every later snapshot of it. Held until the set confirms, even
+// when the new queue shares its first track (or the old queue was empty).
+func (m *Model) earlySetSnapshot(s player.State) bool {
+	return s.Generation > 0 && s.Generation > m.playerState.Generation && m.queueHasSet()
+}
+
+func (m *Model) holdState(s player.State) {
+	if !m.qActive && len(m.qOps) == 0 {
+		return
+	}
+	if s.Generation > 0 && m.stateGenFloor > 0 && s.Generation <= m.stateGenFloor {
+		return
+	}
+	m.pendingStates = append(m.pendingStates, s)
+	if len(m.pendingStates) > 16 {
+		m.pendingStates = m.pendingStates[len(m.pendingStates)-16:]
+	}
+}
+
+// replayPendingStates applies held snapshots that belong to the queue just
+// confirmed, in arrival order. Ones still unmatched stay held only while
+// further mutations are queued behind the one that just landed.
+func (m *Model) replayPendingStates() []tea.Cmd {
+	if len(m.pendingStates) == 0 {
+		return nil
+	}
+	held := m.pendingStates
+	m.pendingStates = nil
+	var cmds []tea.Cmd
+	var keep []player.State
+	for _, s := range held {
+		if m.stateStaleForQueue(s) || m.earlySetSnapshot(s) {
+			if len(m.qOps) > 0 && !m.stateGenStale(s) {
+				keep = append(keep, s)
+			}
+			continue
+		}
+		cmds = append(cmds, m.applyPlayerState(s)...)
+	}
+	m.pendingStates = append(keep, m.pendingStates...)
+	return cmds
+}
+
+func (m *Model) stateGenStale(s player.State) bool {
+	return s.Generation > 0 && m.stateGenFloor > 0 && s.Generation <= m.stateGenFloor
+}
+
+// applyPlayerState lands one accepted snapshot: a restricted track is
+// skipped through the FIFO, outcomes and refills hear it, and the stage
+// follows. Held snapshots replay through here without resubscribing stateCh.
+func (m *Model) applyPlayerState(s player.State) []tea.Cmd {
+	var cmds []tea.Cmd
+	prevTrack := m.playerState.Track
+	prevLoading := m.playerState.Loading
+	prevGen := m.playerState.Generation
+	stateErr := s.Error != ""
+	if s.Error != "" {
+		if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
+			title := "track"
+			if s.Track != nil {
+				if s.Track.Artist != "" && s.Track.Title != "" {
+					title = s.Track.Artist + " — " + s.Track.Title
+				} else if s.Track.Title != "" {
+					title = s.Track.Title
+				}
+			}
+			m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
+			if s.Error == player.ExplicitRestrictedError {
+				m.errMsg = stage.Tr("Разреши Explicit на music.apple.com", "Allow Explicit on music.apple.com")
+				m.errExpiry = time.Now().Add(4 * time.Second)
+				if m.vibeAIP != nil && m.vibeAIP.m != nil && m.vibeAIP.m.st != nil && m.vibeAIP.m.lastErr != m.errMsg {
+					m.vibeAIP.m.st.Toast(m.errMsg)
+					if m.vibeAIP.m.st.MusicOpen() {
+						m.vibeAIP.m.st.MusicNotice(m.errMsg)
+					}
+					m.vibeAIP.m.lastErr = m.errMsg
+				}
+			} else if m.player != nil {
+				m.vibeAIP.m.st.Toast(fmt.Sprintf(stage.Tr("недоступно — пропущено: %s", "unavailable — skipped: %s"), title))
+				advance := s.AdvanceOnSkip
+				s.AdvanceOnSkip = nil
+				if advance == nil {
+					advance = m.player.Next
+				}
+				cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSkip, skip: advance}))
+			}
+		} else {
+			m.appendLog("[error] " + s.Error)
+			m.errMsg = s.Error
+			m.errExpiry = time.Now().Add(4 * time.Second)
+		}
+		s.Error = ""
+	}
+	s.SkippedID = ""
+	if s.Track != nil && (m.playerState.Track == nil || m.playerState.Track.Title != s.Track.Title) {
+		m.appendLog("[playing] " + s.Track.Artist + " — " + s.Track.Title)
+		trackType := "catalog"
+		if strings.HasPrefix(s.Track.ID, "i.") {
+			trackType = "library"
+		}
+		pp := fmt.Sprintf("[playParams] id=%s type=%s", s.Track.ID, trackType)
+		if s.Track.CatalogID != "" {
+			pp += " catalogId=" + s.Track.CatalogID
+		}
+		m.appendLog(pp)
+	}
+	m.awaitingState = false
+	m.noteRecent(s)
+	m.vibeAIOnState(s)
+	cmds = append(cmds, m.vibeAIHandoff(s), m.vibeAIStreamTick(s))
+	m.playerState = s
+	if stateErr || s.Track == nil || !samePlaybackTrack(prevTrack, s.Track) || s.Loading || prevLoading || (s.Generation != 0 && s.Generation != prevGen) {
+		m.seek.reset()
+	}
+	m.syncStageNow()
+	if cmd := m.lyricsOnState(s); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return cmds
+}
+
 // stageQuiet reports messages whose scene changes the cache tracks itself.
 func stageQuiet(msg tea.Msg) bool {
 	switch msg.(type) {
@@ -476,12 +568,12 @@ func (m *Model) transportCmd(k string) tea.Cmd {
 		m.appendLog("[player] next")
 		m.seek.reset()
 		m.playerState.Loading = true
-		return m.playerCmd(func(p player.Player) error { return p.Next() })
+		return m.enqueueQueueOp(queueOp{kind: queueNext})
 	case "p":
 		m.appendLog("[player] previous")
 		m.seek.reset()
 		m.playerState.Loading = true
-		return m.playerCmd(func(p player.Player) error { return p.Previous() })
+		return m.enqueueQueueOp(queueOp{kind: queuePrev})
 	case "left":
 		return m.vibeAIP.m.seekCmd(false)
 	case "right":
@@ -548,6 +640,22 @@ func (m *Model) syncStageNow() bool {
 		return st.SetAutoMixing(false)
 	}
 	key := PlaybackID(*s.Track)
+	if idx := m.currentQueueIndex(s); idx >= 0 && len(m.queueTracks) > 0 {
+		changed := false
+		if !st.QueueKeysMatch(m.queueIDs) {
+			cards := m.musicStageTracks(m.queueTracks, nil)
+			prev := st.QueueTracks()
+			if len(prev) == 0 {
+				prev = st.PortionTracks()
+			}
+			overlayCards(cards, prev)
+			st.SetQueue(cards, idx)
+			changed = true
+		}
+		changed = st.NowAt(idx, s.Position.Seconds(), s.Playing) || changed
+		mixChanged := st.SetAutoMixing(s.AutoMixing && s.Playing && !s.Loading && st.OnTrack(key))
+		return changed || mixChanged
+	}
 	changed := st.Now(key, s.Position.Seconds(), s.Playing)
 	mixChanged := st.SetAutoMixing(s.AutoMixing && s.Playing && !s.Loading && st.OnTrack(key))
 	return changed || mixChanged

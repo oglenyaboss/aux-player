@@ -92,6 +92,12 @@ type MusicAppend struct {
 	Item MusicItem
 }
 
+// MusicNext asks the host to put one song, or a whole collection it expands,
+// right after the playing track.
+type MusicNext struct {
+	Item MusicItem
+}
+
 // MusicSave asks the host to put one song into the library or into Favorites.
 type MusicSave struct {
 	Item      MusicItem
@@ -590,6 +596,22 @@ func musicSongs(items []MusicItem, sel int) (out []MusicItem, start int) {
 	return out, at
 }
 
+func (m *Model) musicNextRow() {
+	v := m.musicViewState()
+	if v.sel < 0 || v.sel >= len(v.items) {
+		return
+	}
+	it := v.items[v.sel]
+	if it.Kind == MusicArtist {
+		return
+	}
+	if it.Unplayable != "" {
+		m.MusicNotice(it.Unplayable)
+		return
+	}
+	m.send(MusicNext{Item: it})
+}
+
 func (m *Model) musicAppend() {
 	v := m.musicViewState()
 	if v.sel < 0 || v.sel >= len(v.items) {
@@ -686,6 +708,8 @@ func (m *Model) musicKey(k, text string) bool {
 		} else {
 			m.musicEnter()
 		}
+	case "ctrl+n":
+		m.musicNextRow()
 	case "a":
 		m.musicAppend()
 	case "/":

@@ -252,10 +252,11 @@ func TestPaletteGridMenuAnchor(t *testing.T) {
 	if c := f.at(x0-2, row-2); c == nil || c.ch != '╭' {
 		t.Errorf("the menu of the last tile does not start at its x: cell %d,%d is %q", x0-2, row-2, string(c.ch))
 	}
-	if row-2 != tileY+mlTileH+2 {
-		t.Errorf("the menu top %d does not hang under the tile %d", row-2, tileY)
+	h := len(m.mlMenuItems()) + 2
+	if row-2 != tileY-h {
+		t.Errorf("the menu top %d does not flip above the tile %d (full menu height %d)", row-2, tileY, h)
 	}
-	if row+1 > py+mlPanelRows(t, m)-1 || x0-2 < px || x0+len("play all") > px+m.mlPaletteW()-1 {
+	if row-2 < py || row-2+h > py+mlPanelRows(t, m) || x0-2 < px || x0+len("play all") > px+m.mlPaletteW()-1 {
 		t.Errorf("the menu of the last tile is not inside the panel")
 	}
 }

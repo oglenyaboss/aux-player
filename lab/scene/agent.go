@@ -85,6 +85,8 @@ func (s *scene) onAction(a stage.Action) {
 		s.mus.play(a)
 	case stage.MusicAppend:
 		s.mus.append(a)
+	case stage.MusicNext:
+		s.mus.next(a)
 	case stage.MusicSave:
 		s.mus.save(a)
 	case stage.MusicPlayAll:

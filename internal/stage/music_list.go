@@ -888,6 +888,23 @@ func (m *Model) mlAppend() {
 	m.send(MusicAppend{Item: l.it})
 }
 
+// mlNext puts the row under the highlight right after the playing track: one
+// song, or the whole collection, which the host expands. The palette stays open.
+func (m *Model) mlNext() {
+	l, ok := m.mlSelected()
+	if !ok || (l.kind != mlSong && l.kind != mlTile) {
+		return
+	}
+	if l.it.Kind == MusicArtist {
+		return
+	}
+	if l.it.Unplayable != "" {
+		m.MusicNotice(l.it.Unplayable)
+		return
+	}
+	m.send(MusicNext{Item: l.it})
+}
+
 // mlAsk hands the query to the agent: over the intro the palette closes and the
 // screen's own launch takes the line, in the player it is the confirmation and Say.
 func (m *Model) mlAsk() { m.mlAgentSend(m.mu.list.query) }
@@ -1011,6 +1028,8 @@ func (m *Model) musicListKey(k, text string) bool {
 		} else {
 			m.openActList()
 		}
+	case "ctrl+n":
+		m.mlNext()
 	case "ctrl+e":
 		m.mlAppend()
 	case "ctrl+l", "ctrl+f":
@@ -1669,7 +1688,7 @@ func (m *Model) mlDrawBar(f *fb, x, y, w int) {
 	if n := len([]rune(m.mlBarText())) + 2; n > barText {
 		barText = n
 	}
-	for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+e", "ctrl+k", "esc"} {
+	for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+n", "ctrl+e", "ctrl+k", "esc"} {
 		if mlCapsWidth(caps) <= w-barText {
 			break
 		}
@@ -1785,7 +1804,10 @@ func (m *Model) mlBarCaps() [][2]string {
 	}
 	if m.musicStyle() == musicStylePalette {
 		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
-			caps = append(caps, [2]string{"ctrl+e", tr("в очередь", "queue")})
+			caps = append(caps,
+				[2]string{"ctrl+n", tr("следующим", "next")},
+				[2]string{"ctrl+e", tr("в очередь", "queue")},
+			)
 		}
 		if !ok || l.kind != mlMore {
 			caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})

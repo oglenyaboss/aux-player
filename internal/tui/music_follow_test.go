@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/oglenyaboss/aux-player/internal/player"
 	"github.com/oglenyaboss/aux-player/internal/provider"
 	"github.com/oglenyaboss/aux-player/internal/stage"
@@ -54,11 +56,37 @@ func playing(t *testing.T, m *Model, id string) {
 	t.Helper()
 	for _, tr := range m.queueTracks {
 		if PlaybackID(tr) == id {
-			_, _ = m.Update(playerStateMsg(player.State{Playing: true, Track: &tr, Position: time.Second}))
+			_, cmd := m.Update(playerStateMsg(player.State{Playing: true, Track: &tr, Position: time.Second}))
+			feedModelCmds(m, cmd)
 			return
 		}
 	}
 	t.Fatalf("%s is not in the queue", id)
+}
+
+// feedModelCmds delivers a command tree's messages back through Update a
+// few levels deep, so a handoff append lands before the next assertion.
+// Blocking waits are abandoned by vibeAICmdMsgs.
+func feedModelCmds(m *Model, cmd tea.Cmd) {
+	cmds := []tea.Cmd{cmd}
+	for range 4 {
+		var next []tea.Cmd
+		for _, c := range cmds {
+			for _, msg := range vibeAICmdMsgs(c) {
+				if msg == nil {
+					continue
+				}
+				_, nc := m.Update(msg)
+				if nc != nil {
+					next = append(next, nc)
+				}
+			}
+		}
+		if len(next) == 0 {
+			return
+		}
+		cmds = next
+	}
 }
 
 // With the switch off a manual play stays finite: no agent turn starts.

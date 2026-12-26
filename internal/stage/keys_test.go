@@ -379,7 +379,7 @@ func TestFrameKeysPasteIsText(t *testing.T) {
 
 func frameKeysFingerprint(m *Model, r *recorder) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "ph=%d in=%q q=%q sel=%d knob=%d cur=%d ahead=%v pos=%.0f open=%v mode=%d help=%v set=%v ly=%v ans=%v free=%v ctype=%v raw=%v posts=%d acts=%v toasts=", m.Phase(), m.Input(), m.mu.list.query, m.selIdx, m.knobI, m.cur, m.Ahead(), m.pos, m.MusicOpen(), m.mu.mode, m.help, m.SettingsOpen(), m.LyricsOpen(), m.answered, m.ansFree, m.cardTyping, m.raw, len(m.toasts), r.acts)
+	fmt.Fprintf(&b, "ph=%d in=%q q=%q sel=%d knob=%d cur=%d qsel=%d ahead=%v pos=%.0f open=%v mode=%d help=%v set=%v ly=%v ans=%v free=%v ctype=%v raw=%v posts=%d acts=%v toasts=", m.Phase(), m.Input(), m.mu.list.query, m.selIdx, m.knobI, m.cur, m.qsel, m.Ahead(), m.pos, m.MusicOpen(), m.mu.mode, m.help, m.SettingsOpen(), m.LyricsOpen(), m.answered, m.ansFree, m.cardTyping, m.raw, len(m.toasts), r.acts)
 	for _, t := range m.toasts {
 		b.WriteString(t.text)
 		b.WriteByte(';')
@@ -402,6 +402,7 @@ func TestFrameKeysEntriesRun(t *testing.T) {
 		return func(t *testing.T) (*Model, *recorder) {
 			m, r := frameKeysPlayer(t, selfPlay)
 			m.pos = 30
+			m.Key("down", "") // a cursor row exists, so the row entries are offered and runnable
 			return m, r
 		}
 	}
@@ -493,7 +494,7 @@ func TestFrameKeysREADME(t *testing.T) {
 			t.Errorf("README still contains %q", banned)
 		}
 	}
-	for _, want := range []string{"`m`", "`t`", "`s`", "`ctrl+s`", "`ctrl+k`", "`ctrl+l`", "`ctrl+f`", "`ctrl+e`"} {
+	for _, want := range []string{"`m`", "`t`", "`s`", "`ctrl+s`", "`ctrl+k`", "`ctrl+l`", "`ctrl+f`", "`ctrl+e`", "`ctrl+n`"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("README lacks a row for %s", want)
 		}

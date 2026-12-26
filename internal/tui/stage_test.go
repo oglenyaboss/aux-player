@@ -39,20 +39,28 @@ func stageKeyMsg(k string) tea.KeyPressMsg {
 }
 
 // stageMsgs flattens the cmd the stage produced: single messages and BatchMsg
-// alike; tick commands execute into a timeout msg and are skipped.
+// alike; tick commands execute into a timeout msg and are skipped. Every
+// command executes exactly once.
 func stageMsgs(t *testing.T, cmd tea.Cmd) []tea.Msg {
 	t.Helper()
 	if cmd == nil {
 		return nil
 	}
-	msg := cmd()
+	return flattenStageMsg(t, cmd())
+}
+
+func flattenStageMsg(t *testing.T, msg tea.Msg) []tea.Msg {
+	t.Helper()
+	if _, isTick := msg.(stageTickMsg); isTick {
+		return nil
+	}
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		var out []tea.Msg
 		for _, c := range batch {
-			if _, isTick := c().(stageTickMsg); isTick {
+			if c == nil {
 				continue
 			}
-			out = append(out, stageMsgs(t, c)...)
+			out = append(out, flattenStageMsg(t, c())...)
 		}
 		return out
 	}

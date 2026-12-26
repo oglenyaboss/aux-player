@@ -174,7 +174,7 @@ func TestRapidSeekReplay(t *testing.T) {
 	m := seekModel(t, mp, "1", time.Minute, 3*time.Minute)
 	pressSeek(t, m, "right")
 	tr := *m.playerState.Track
-	runAll(m.musicPlayTracks([]provider.Track{tr}, nil))
+	_, _ = m.Update(m.musicPlayTracks([]provider.Track{tr}, nil)())
 	if !m.playerState.Loading {
 		t.Fatal("not loading")
 	}

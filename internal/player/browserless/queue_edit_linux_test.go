@@ -266,6 +266,49 @@ func TestQueueEditInsertAfterWrapCommitShiftsCurrent(t *testing.T) {
 	}
 }
 
+// InsertNextAt reports the exact landing index after a wraparound
+// commitment, where the insert shifts the playing row one place back.
+func TestQueueEditInsertNextAtWrapReportsLanding(t *testing.T) {
+	p, g, _ := queueEditGatePlayer(2, true)
+	queueEditCommitGate(t, g)
+	idx, err := p.InsertNextAt([]provider.Track{{ID: "C"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx != 1 {
+		t.Fatalf("InsertNextAt index = %d, want 1", idx)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"B", "C", "A"}) {
+		t.Fatalf("queue = %v, want [B C A]", got)
+	}
+	if st, _ := p.GetState(); st.QueuePos != 3 {
+		t.Fatalf("A QueuePos = %d, want 3", st.QueuePos)
+	}
+}
+
+// InsertNextAt reports the exact landing index after a committed
+// successor, and InsertNext keeps delegating to it.
+func TestQueueEditInsertNextAtCommittedReportsLanding(t *testing.T) {
+	p, g, _ := queueEditGatePlayer(2, false)
+	queueEditCommitGate(t, g)
+	idx, err := p.InsertNextAt([]provider.Track{{ID: "C"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx != 2 {
+		t.Fatalf("InsertNextAt index = %d, want 2", idx)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "B", "C"}) {
+		t.Fatalf("queue = %v, want [A B C]", got)
+	}
+	if err := p.InsertNext([]provider.Track{{ID: "D"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queueEditIDs(p.Queue()); !slices.Equal(got, []string{"A", "B", "D", "C"}) {
+		t.Fatalf("queue after InsertNext = %v, want [A B D C]", got)
+	}
+}
+
 func queueEditRaceEdit(t *testing.T, p *Player, g *AutomixGate, edit func() error) error {
 	t.Helper()
 	g.mu.Lock()
