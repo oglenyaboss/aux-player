@@ -887,7 +887,7 @@ func TestArtistNestedArtistKeepsScene(t *testing.T) {
 	}
 }
 
-// R5: a failed artist load keeps the error line, ctrl+r re-sends the same artist
+// R5: a failed artist load keeps the error line, enter re-sends the same artist
 // and a successful empty answer shows the normal empty affordance.
 func TestArtistErrorRetryAndEmpty(t *testing.T) {
 	m, r := mlArtistSearch(t)
@@ -901,11 +901,11 @@ func TestArtistErrorRetryAndEmpty(t *testing.T) {
 		t.Fatal("opening the artist did not send a fresh load")
 	}
 	m.MusicRows(load.Gen, nil, "Apple Music: unavailable")
-	if frame := stripANSI(m.View()); !strings.Contains(frame, "Apple Music: unavailable") || !strings.Contains(frame, "ctrl+r") {
+	if frame := stripANSI(m.View()); !strings.Contains(frame, "Apple Music: unavailable") || !strings.Contains(frame, "enter") {
 		t.Fatalf("the artist error is not shown:\n%s", frame)
 	}
 
-	m.Key("ctrl+r", "")
+	m.Key("enter", "")
 	retry := mlLastLoad(t, r)
 	if retry.Parent == nil || retry.Parent.Kind != MusicArtist || retry.Parent.ID != "549236696" {
 		t.Fatalf("retry = %+v, want another MusicLoad of the artist", retry)
@@ -1077,14 +1077,14 @@ func TestArtistRefreshErrorKeepsShelves(t *testing.T) {
 	if before.it.ID != "1699712635" || before.it.Shelf != ArtistAlbums {
 		t.Fatalf("line = %+v, want the Albums UTOPIA row", before)
 	}
-	m.Key("ctrl+r", "")
+	runMenuKind(t, m, mlMenuRefresh)
 	retry := mlLastLoad(t, r)
 	if retry.Parent == nil || retry.Parent.Kind != MusicArtist || retry.Parent.ID != "549236696" {
 		t.Fatalf("retry = %+v, want the artist reload", retry)
 	}
 	m.MusicRows(retry.Gen, nil, "Apple Music: unavailable")
 	frame := stripANSI(m.View())
-	for _, want := range []string{"Apple Music: unavailable", "ctrl+r", "альбомы", "UTOPIA"} {
+	for _, want := range []string{"Apple Music: unavailable", "enter", "альбомы", "UTOPIA"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("the failed refresh view loses %q:\n%s", want, frame)
 		}

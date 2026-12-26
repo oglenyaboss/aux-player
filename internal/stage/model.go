@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -345,13 +346,14 @@ type Model struct {
 	typing   bool
 	lastShot *fb
 	help     bool
+	helpSel  int
+	quitArm  bool
+	quitAt   float64
+	quitWall time.Time
 	ly       lyricsView
 	settings *settingsUI
 
-	recent     []Track
-	recentOpen bool
-	recentRows []Track
-	recentSel  int
+	recent []Track
 
 	mu   music
 	held []string
@@ -415,6 +417,7 @@ func (m *Model) reset() {
 		recent: m.recent, mu: m.mu, held: m.held, pix: m.pix, themes: m.themes, eggMemo: m.eggMemo,
 		coverOrder: m.coverOrder, coverAsked: m.coverAsked, ly: lyricsView{gen: m.ly.gen, precise: m.ly.precise},
 		dim: spring{x: 1, to: 1}, portionNo: 1}
+	m.mu.shut = false
 	m.slots = make([]*slot, m.portionSize())
 	for i := range m.slots {
 		m.slots[i] = &slot{fillAt: -1}
@@ -836,7 +839,7 @@ func (m *Model) Animating() bool {
 	if m.sel.moving() || m.knob.moving() || m.dim.moving() {
 		return true
 	}
-	if m.settings != nil || m.mu.open || m.mu.shut || m.recentOpen || m.help || m.ly.open {
+	if m.settings != nil || m.mu.open || m.mu.shut || m.help || m.ly.open {
 		return true
 	}
 	switch m.next.state {
@@ -1303,9 +1306,26 @@ func (m *Model) Toast(s string) {
 	m.held = append(m.held, s)
 }
 
-// SetRecent replaces the tracks offered by the recent list; an open list keeps the rows it opened with.
+// SetRecent replaces the recent tracks; a selected recent row follows its track, and losing it closes the row menu.
 func (m *Model) SetRecent(tracks []Track) {
+	key := ""
+	if m.mu.open && m.mlState().root {
+		if l, ok := m.mlSelected(); ok && l.kind == mlSong {
+			key = l.it.Key()
+		}
+	}
 	m.recent = slices.Clone(tracks)
+	if key == "" || !m.mu.open {
+		return
+	}
+	for i, l := range m.mlLines() {
+		if mlSelectable(l.kind) && l.it.Key() == key {
+			m.mu.list.sel = i
+			return
+		}
+	}
+	m.mu.menu.open = false
+	m.mu.list.sel = mlFirstSel(m.mlLines(), 1)
 }
 
 // ---------- input ----------
@@ -1329,9 +1349,39 @@ func (m *Model) Paste(text string) {
 
 // Key handles one key press and reports whether the screen took it: a host with its
 // own player passes the untaken keys through. Quitting became OnAction(Quit{}); esc
-// never quits, it steps back or clears.
+// never quits, it steps back or clears. A paste arrives with an empty key name and
+// is typed as text, never mapped to a command.
 func (m *Model) Key(k, text string) bool {
+	if k != "" {
+		k, text = m.mapKey(k, text)
+	}
+	if k == "ctrl+c" {
+		m.send(Quit{})
+		return true
+	}
+	if k != "" && m.help {
+		if handled, result := m.actListKey(k); handled {
+			return result
+		}
+	}
+	if k == "ctrl+k" && m.ph != phOnboard && (m.settings != nil || !m.mu.open) {
+		if m.openActList() {
+			return true
+		}
+	}
+	if k == "?" && m.ph == phPlay && m.settings == nil && !m.mu.open {
+		if m.openActList() {
+			return true
+		}
+	}
+	return m.dispatchKey(k, text)
+}
+
+func (m *Model) dispatchKey(k, text string) bool {
 	if m.settings != nil {
+		if k == "space" && !m.settingsTyping() {
+			return false
+		}
 		m.settingsKey(k, text)
 		return true
 	}
@@ -1339,11 +1389,7 @@ func (m *Model) Key(k, text string) bool {
 		if m.mu.open {
 			return m.musicKey(k, text)
 		}
-		if k == "ctrl+o" && m.ph == phIntro {
-			m.OpenMusic()
-			return true
-		}
-		if m.ph == phPlay && (k == "ctrl+o" || k == "m") {
+		if m.ph == phPlay && k == "m" {
 			m.closeLyrics()
 			m.OpenMusic()
 			return true
@@ -1366,6 +1412,8 @@ func (m *Model) Key(k, text string) bool {
 		case "enter":
 			m.launch()
 		case "tab":
+			m.OpenMusic()
+		case "ctrl+s":
 			m.send(Settings{})
 		case "backspace":
 			if len(m.input) > 0 {
@@ -1397,6 +1445,9 @@ func (m *Model) Key(k, text string) bool {
 			}
 			return true
 		}
+		if k == "space" {
+			return false
+		}
 		if q.trackCard() && !m.answered && m.qT >= 0.7 {
 			switch k {
 			case "/":
@@ -1416,21 +1467,21 @@ func (m *Model) Key(k, text string) bool {
 			if !q.Scale && m.selIdx < len(q.Options)-1 {
 				m.selIdx++
 			}
-		case "left", "h":
+		case "left":
 			switch {
 			case q.Scale && m.knobI > 0:
 				m.knobI--
 			case q.trackCard() && m.selIdx > 0:
 				m.selIdx--
 			}
-		case "right", "l":
+		case "right":
 			switch {
 			case q.Scale && m.knobI < q.scaleSteps()-1:
 				m.knobI++
 			case q.trackCard() && m.selIdx < len(q.Options)-1:
 				m.selIdx++
 			}
-		case "enter", "space":
+		case "enter":
 			m.answer()
 		case "a":
 			m.answerAll()
@@ -1459,6 +1510,11 @@ func (m *Model) Key(k, text string) bool {
 			return true
 		}
 		switch k {
+		case "esc":
+			q := m.query
+			m.reset()
+			m.input = []rune(q)
+			m.send(Restart{})
 		case "q":
 			m.send(Quit{})
 		case "r":
@@ -1485,32 +1541,8 @@ func (m *Model) playKey(k, text string) bool {
 			return false
 		}
 	}
-	if m.recentOpen {
-		switch k {
-		case "up", "k":
-			if m.recentSel > 0 {
-				m.recentSel--
-			}
-			return true
-		case "down", "j":
-			if m.recentSel+1 < len(m.recentRows) {
-				m.recentSel++
-			}
-			return true
-		case "l":
-			m.saveRecent(false)
-			return true
-		case "f":
-			m.saveRecent(true)
-			return true
-		case "esc", "h":
-			m.recentOpen = false
-			return true
-		case "?":
-			m.recentOpen = false
-			m.help = true
-			return true
-		}
+	if k != "q" {
+		m.quitArm = false
 	}
 	if t := m.laterToast(); t != nil {
 		if n, err := strconv.Atoi(k); err == nil && n >= 1 && n <= len(t.q.Options) && t.picked < 0 {
@@ -1522,7 +1554,13 @@ func (m *Model) playKey(k, text string) bool {
 	}
 	switch k {
 	case "q":
-		m.send(Quit{})
+		now := time.Now()
+		if m.quitArm && m.t-m.quitAt < 2 && now.Sub(m.quitWall) < 2*time.Second {
+			m.send(Quit{})
+		} else {
+			m.quitArm, m.quitAt, m.quitWall = true, m.t, now
+			m.say(tr("q ещё раз — выход", "q again to quit"))
+		}
 	case "esc":
 		m.help = false
 	case "r":
@@ -1531,6 +1569,12 @@ func (m *Model) playKey(k, text string) bool {
 	case "n", "right":
 		if m.o.SelfPlay {
 			m.startTrack(m.cur + 1)
+			return true
+		}
+		return false
+	case "p":
+		if m.o.SelfPlay {
+			m.startTrack(max(0, m.cur-1))
 			return true
 		}
 		return false
@@ -1551,34 +1595,20 @@ func (m *Model) playKey(k, text string) bool {
 		m.send(Rate{Up: true})
 	case "-":
 		m.like(false)
-	case "?":
-		m.help = !m.help
 	case "t":
 		m.toggleLyrics()
 	case "w":
 		m.send(Save{})
-	case "s":
+	case "s", "ctrl+s":
 		m.send(Settings{})
 	case "l":
 		m.send(SaveTrack{})
 	case "f":
 		m.send(SaveTrack{Favorites: true})
-	case "h":
-		m.recentRows = slices.Clone(m.recent)
-		m.recentSel = 0
-		m.recentOpen = true
-		m.help = false
 	default:
 		return false
 	}
 	return true
-}
-
-func (m *Model) saveRecent(favorite bool) {
-	if m.recentSel < 0 || m.recentSel >= len(m.recentRows) {
-		return
-	}
-	m.send(SaveTrack{ID: m.recentRows[m.recentSel].ID, Favorites: favorite})
 }
 
 func (m *Model) laterToast() *toast {

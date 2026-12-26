@@ -21,15 +21,12 @@ func (m *Model) render() *fb {
 		}
 		m.drawMusic(f)
 	}
-	if m.recentOpen {
-		m.drawRecent(f)
-	}
-	if m.help {
-		m.drawHelp(f)
-	}
 	if m.settings != nil {
 		m.mlVeil(f, 0.55)
 		m.drawSettings(f)
+	}
+	if m.help {
+		m.drawHelp(f)
 	}
 	m.lastShot = f
 	return f
@@ -219,12 +216,9 @@ func (m *Model) drawIntro(f *fb) {
 	if hint = trunc(hint, m.w-6); hint != "" {
 		f.fade(cx-len([]rune(hint))/2, by+4, hint, m.th.dim, a*0.6, false)
 	}
-	hint = tr("tab настройки", "tab settings")
+	hint = "tab " + tr("музыка", "music") + " · ctrl+s " + tr("настройки", "settings")
 	hx := m.w - 3 - len([]rune(hint))
 	f.fade(hx, m.h-2, hint, m.th.dim, a*0.7, false)
-	if mh := "ctrl+o " + tr("музыка", "music"); hx-2-len([]rune(mh)) > 0 {
-		f.fade(hx-2-len([]rune(mh)), m.h-2, mh, m.th.dim, a*0.55, false)
-	}
 }
 
 func (m *Model) drawLaunch(f *fb) {
@@ -1033,25 +1027,16 @@ func (m *Model) drawToasts(f *fb) {
 }
 
 func (m *Model) drawHelp(f *fb) {
-	keys := [][2]string{
-		{"/", tr("сказать агенту", "talk to the agent")},
-		{"t", tr("слова", "lyrics")},
-		{"+", tr("больше такого", "more like this")},
-		{"-", tr("меньше такого", "less like this")},
-		{"n", tr("следующий", "next")},
-		{"w", tr("в плейлист", "save to playlist")},
-		{"l", tr("в библиотеку", "add to library")},
-		{"f", tr("в Favorites", "add to Favorites")},
-		{"h", tr("недавние треки", "recently played")},
-		{"m", tr("музыка", "music")},
-		{"ctrl+o", tr("музыка", "music")},
-		{"r", tr("заново", "start over")},
-		{"q", tr("выход", "quit")},
+	entries := m.frameEntries()
+	w := 30
+	for _, e := range entries {
+		w = max(w, len([]rune(e.caption))+len([]rune(e.label))+13)
 	}
-	w, h := 30, len(keys)+4
-	x, y := (m.w-w)/2, (m.h-h)/2
+	w = min(w, max(10, m.w-2))
+	h := len(entries) + 4
+	x, y := (m.w-w)/2, max(0, (m.h-h)/2)
 	bg := m.th.bg.lerp(m.th.text, 0.06)
-	for yy := y; yy < y+h; yy++ {
+	for yy := y; yy < y+h && yy < f.h; yy++ {
 		for xx := x; xx < x+w; xx++ {
 			if p := f.at(xx, yy); p != nil {
 				p.bg, p.ch, p.pix = bg, ' ', false
@@ -1059,48 +1044,17 @@ func (m *Model) drawHelp(f *fb) {
 		}
 	}
 	m.glowBox(f, x, y, w, h, 1)
-	for i, k := range keys {
-		f.textS(x+3, y+2+i, k[0], m.th.a1, true, false)
-		f.text(x+6, y+2+i, k[1], m.th.text)
-	}
-}
-
-func (m *Model) drawRecent(f *fb) {
-	visible := min(10, max(0, m.h-8))
-	shown := min(len(m.recentRows), visible)
-	w := min(m.w-4, 56)
-	h := shown + 7
-	x, y := (m.w-w)/2, (m.h-h)/2
-	bg := m.th.bg.lerp(m.th.text, 0.06)
-	for yy := y; yy < y+h; yy++ {
-		for xx := x; xx < x+w; xx++ {
-			if p := f.at(xx, yy); p != nil {
-				p.bg, p.ch, p.pix = bg, ' ', false
+	for i, e := range entries {
+		if i == m.helpSel {
+			for xx := x + 1; xx < x+w-1; xx++ {
+				if p := f.at(xx, y+2+i); p != nil && !p.pix {
+					p.bg = p.bg.lerp(m.th.a1, 0.18)
+				}
 			}
 		}
+		f.textS(x+3, y+2+i, e.caption, m.th.a1, true, false)
+		f.text(x+12, y+2+i, trunc(e.label, max(1, w-14)), m.th.text)
 	}
-	m.glowBox(f, x, y, w, h, 1)
-	f.textS(x+3, y+2, trunc(tr("недавние треки", "recently played"), w-6), m.th.a1, true, false)
-	if len(m.recentRows) == 0 {
-		f.text(x+3, y+4, trunc(tr("пока ничего", "nothing yet"), w-6), m.th.text)
-	} else {
-		sel := max(0, min(m.recentSel, len(m.recentRows)-1))
-		top := 0
-		if shown > 0 && len(m.recentRows) > shown {
-			top = max(0, min(sel-shown/2, len(m.recentRows)-shown))
-		}
-		for i := range shown {
-			row := m.recentRows[top+i]
-			yy := y + 4 + i
-			marker, fg := " ", m.th.text
-			if top+i == sel {
-				marker, fg = "›", m.th.a1
-			}
-			f.text(x+2, yy, marker, fg)
-			f.textS(x+4, yy, trunc(row.Title+" — "+row.Artist, w-6), fg, top+i == sel, false)
-		}
-	}
-	f.text(x+3, y+5+shown, trunc(tr("l библиотека · f Favorites · esc закрыть", "l library · f Favorites · esc close"), w-6), m.th.dim)
 }
 
 func (m *Model) orb(f *fb, cx, cy, grow float64) {

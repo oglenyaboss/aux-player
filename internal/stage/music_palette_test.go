@@ -72,17 +72,17 @@ func mlType(m *Model, s string) {
 	}
 }
 
-// A1: ctrl+o in the player drops the palette over the running stage; the root shows
+// A1: m in the player drops the palette over the running stage; the root shows
 // the four entries and the launch's tracks, and asks for nothing yet.
 func TestPaletteRoot(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
 	m.SetRecent([]Track{{ID: "r1", Artist: "Frank Ocean", Title: "Nights", Dur: 307}})
-	if !m.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o in the player not taken")
+	if !m.Key("m", "m") {
+		t.Fatal("m in the player not taken")
 	}
 	if !m.MusicOpen() {
-		t.Fatal("ctrl+o did not open the palette")
+		t.Fatal("m did not open the palette")
 	}
 	steps(m, 0.3)
 	frame := stripANSI(m.View())
@@ -107,7 +107,7 @@ func TestPaletteRoot(t *testing.T) {
 func TestPaletteDrill(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	m.Key("down", "")
 	m.Key("down", "")
@@ -157,7 +157,7 @@ func TestPaletteDrill(t *testing.T) {
 func TestPaletteSearchDebounce(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	mlType(m, "gn")
 	m.Step(0.1)
@@ -198,7 +198,7 @@ func TestPaletteSearchDebounce(t *testing.T) {
 func TestPaletteAgentFallback(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	mlType(m, "gn")
 	steps(m, 0.4)
@@ -254,8 +254,8 @@ func TestPaletteIntroUntouched(t *testing.T) {
 // player a picked song plays and the palette stays up.
 func TestPaletteAgentOverIntro(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
-	if !m.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro not taken")
+	if !m.Key("tab", "") {
+		t.Fatal("tab on the intro not taken")
 	}
 	mlType(m, "zzz")
 	steps(m, 0.4)
@@ -279,8 +279,8 @@ func TestPaletteAgentOverIntro(t *testing.T) {
 	}
 
 	m2, r2 := paletteSetup(t, 160, 45, "palette")
-	if !m2.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro not taken")
+	if !m2.Key("tab", "") {
+		t.Fatal("tab on the intro not taken")
 	}
 	mlType(m2, "gn")
 	steps(m2, 0.4)
@@ -304,7 +304,7 @@ func TestPaletteAgentOverIntro(t *testing.T) {
 func TestPaletteTab(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	m.Key("enter", "")
 	m.MusicRows(mlLastLoad(t, r).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
@@ -333,8 +333,8 @@ func TestPaletteTab(t *testing.T) {
 
 	m3, r3 := paletteSetup(t, 160, 45, "palette")
 	m3.Key("tab", "")
-	if got := recorded[Settings](r3); len(got) != 1 {
-		t.Errorf("tab on the intro = %+v, want Settings", r3.acts)
+	if !m3.MusicOpen() || m3.mu.mode != mlModeMusic {
+		t.Errorf("tab on the intro did not open Music: %+v", r3.acts)
 	}
 }
 
@@ -342,7 +342,7 @@ func TestPaletteTab(t *testing.T) {
 func TestPaletteUnplayable(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	up := MusicItem{ID: "u1", Kind: MusicSong, Title: "voice memo 03", Artist: "me", Dur: 42,
 		Unplayable: "upload without catalog match — can't play on Linux"}
@@ -365,7 +365,7 @@ func TestPaletteDimsTheStage(t *testing.T) {
 	m.JumpPlay(threeTracks(), 0, 0)
 	steps(m, 1)
 	before := m.dim.to
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 2)
 	if m.dim.x >= 0.7 {
 		t.Errorf("dim = %v while the palette is open, want the stage under 0.7", m.dim.x)
@@ -385,7 +385,7 @@ func TestDrawerLaysOutTheStage(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "drawer")
 	m.JumpPlay(threeTracks(), 0, 0)
 	steps(m, 1)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.4)
 	f := m.render()
 	dw := m.musicDrawerWidth()
@@ -444,7 +444,11 @@ func TestMusicListSmallFrames(t *testing.T) {
 				if !intro {
 					m.JumpPlay(threeTracks(), 0, 0)
 				}
-				m.Key("ctrl+o", "")
+				if intro {
+					m.Key("tab", "")
+				} else {
+					m.Key("m", "m")
+				}
 				steps(m, 0.3)
 				mlType(m, "gn")
 				steps(m, 0.4)
@@ -477,7 +481,7 @@ func TestMusicListSmallFrames(t *testing.T) {
 func TestPaletteSpace(t *testing.T) {
 	m, _ := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	if m.Key("space", " ") {
 		t.Error("space with an empty query must reach the host")
@@ -496,7 +500,7 @@ func TestPaletteSpace(t *testing.T) {
 func TestPaletteKeycapCells(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	m.Key("enter", "")
 	m.MusicRows(mlLastLoad(t, r).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
@@ -544,7 +548,7 @@ func TestPaletteKeycapCells(t *testing.T) {
 func TestPaletteAgentPinned(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.2)
 	mlType(m, "gn")
 	steps(m, 0.4)
@@ -604,7 +608,7 @@ func mlOpenSection(t *testing.T, m *Model, sec MusicSection) {
 	t.Fatalf("no %v entry in the root", sec)
 }
 
-// A1: / in the player opens the agent, m and ctrl+o open the music.
+// A1: / in the player opens the agent, m opens the music.
 func TestPaletteModeKeys(t *testing.T) {
 	m, _ := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
@@ -630,8 +634,8 @@ func TestPaletteModeKeys(t *testing.T) {
 		t.Errorf("the music placeholder is missing:\n%s", frame)
 	}
 	m.Key("esc", "")
-	if !m.Key("ctrl+o", "") || m.mu.mode != mlModeMusic {
-		t.Fatalf("ctrl+o in the player = %v, want the music mode", m.mu.mode)
+	if !m.Key("m", "m") || m.mu.mode != mlModeMusic {
+		t.Fatalf("m in the player = %v, want the music mode", m.mu.mode)
 	}
 }
 
@@ -984,7 +988,7 @@ func TestPaletteFramesAllSizes(t *testing.T) {
 				}
 				switch {
 				case intro:
-					m.Key("ctrl+o", "")
+					m.Key("tab", "")
 					if agent {
 						m.Key("tab", "")
 					}
@@ -1038,8 +1042,8 @@ func TestPaletteFramesAllSizes(t *testing.T) {
 // The intro has no player: the agent mode still shows its wait and the empty cover.
 func TestPaletteAgentOverIntroMode(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
-	if !m.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro not taken")
+	if !m.Key("tab", "") {
+		t.Fatal("tab on the intro not taken")
 	}
 	m.Key("tab", "")
 	if m.mu.mode != mlModeAgent {

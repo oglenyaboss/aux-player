@@ -271,7 +271,7 @@ func (m *Model) openMusic(mode mlMode) {
 	m.mu.notice = ""
 	m.mu.prevTo = m.to
 	m.mu.dimPrev = m.dim.to
-	m.recentOpen, m.help = false, false
+	m.help = false
 	if m.musicStyle() != musicStyleFull {
 		m.mu.list, m.mu.shut = musicList{root: true, openT: m.t}, false
 		m.mu.glideSnap, m.mu.cascT = true, m.t
@@ -673,21 +673,25 @@ func (m *Model) musicKey(k, text string) bool {
 	case "end", "G":
 		m.musicSelect(len(m.musicViewState().items) - 1)
 	case "ctrl+s":
-		m.mlCycleSort()
+		m.send(Settings{})
+	case "ctrl+k":
+		return m.openActList()
 	case "left", "shift+tab":
 		m.musicSwitch(m.mu.tab - 1)
 	case "right", "tab":
 		m.musicSwitch(m.mu.tab + 1)
 	case "enter":
-		m.musicEnter()
+		if v := m.musicViewState(); v.err != "" {
+			m.musicRetry()
+		} else {
+			m.musicEnter()
+		}
 	case "a":
 		m.musicAppend()
 	case "/":
 		m.mu.coll = nil
 		m.mu.tab = MusicSearch
 		m.mu.focus = true
-	case "r":
-		m.musicRetry()
 	default:
 		return false
 	}

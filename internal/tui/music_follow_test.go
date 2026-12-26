@@ -12,11 +12,12 @@ import (
 	"github.com/oglenyaboss/aux-player/internal/vibeai"
 )
 
-// shutMusic closes the music screen if it is open.
+// shutMusic closes the music screen if it is open: esc removes one layer at
+// a time, so it presses until the palette is gone.
 func shutMusic(t *testing.T, m *Model) {
 	t.Helper()
-	if m.vibeAIP.m.st.MusicOpen() {
-		musicFeed(t, m, press(m, "ctrl+o"))
+	for m.vibeAIP.m.st.MusicOpen() {
+		musicFeed(t, m, press(m, "esc"))
 	}
 }
 
@@ -30,20 +31,21 @@ func playBlonde(t *testing.T, m *Model) {
 	musicFeed(t, m, press(m, "enter"))
 }
 
-// toggleFollow presses ctrl+n on the music screen, opening it first if needed.
+// toggleFollow flips the switch from the actions menu at the palette root,
+// where the follow entry is first.
 func toggleFollow(t *testing.T, m *Model) {
 	t.Helper()
-	if !m.vibeAIP.m.st.MusicOpen() {
-		musicFeed(t, m, press(m, "ctrl+o"))
-	}
-	musicFeed(t, m, press(m, "ctrl+n"))
+	shutMusic(t, m)
+	musicFeed(t, m, press(m, "m"))
+	musicFeed(t, m, press(m, "ctrl+k"))
+	musicFeed(t, m, press(m, "enter"))
 }
 
 func followOn(t *testing.T, m *Model) {
 	t.Helper()
 	toggleFollow(t, m)
 	if !m.vibeAIP.m.st.Following() {
-		t.Fatal("ctrl+n did not turn the switch on")
+		t.Fatal("the follow entry did not turn the switch on")
 	}
 	shutMusic(t, m)
 }

@@ -43,189 +43,66 @@ func TestSaveTrackTypingWins(t *testing.T) {
 	}
 }
 
-func TestRecentSelectSavesRow(t *testing.T) {
+// The recent tracks are rows of the Music root now; h opens nothing.
+func TestRecentInMusicRoot(t *testing.T) {
+	t.Cleanup(func() { SetLang("ru") })
+	SetLang("en")
 	r := &recorder{}
 	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
+	m.SetSize(160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
-	a := recentTrack("a", "A", "One")
-	b := recentTrack("b", "B", "Two")
-	c := recentTrack("c", "C", "Three")
-	m.SetRecent([]Track{a, b, c})
+	steps(m, 0.2)
+	m.SetRecent([]Track{recentTrack("a", "A", "One"), recentTrack("b", "B", "Two")})
 	m.Key("h", "h")
-	m.Key("down", "down")
+	if m.MusicOpen() || m.help {
+		t.Fatal("h opened something; the recent list lives in Music now")
+	}
+	m.Key("m", "m")
+	steps(m, 0.3)
+	frame := stripANSI(m.View())
+	if !strings.Contains(frame, "recent") {
+		t.Fatalf("the Music root does not offer the recent tracks:\n%s", frame)
+	}
 	m.Key("l", "l")
-	m.Key("f", "f")
-	saves := recorded[SaveTrack](r)
-	if len(saves) != 2 {
-		t.Fatalf("save actions = %v, want two", r.acts)
-	}
-	if saves[0].ID != b.ID || saves[0].Favorites {
-		t.Errorf("l = %+v, want library for %s", saves[0], b.ID)
-	}
-	if saves[1].ID != b.ID || !saves[1].Favorites {
-		t.Errorf("f = %+v, want Favorites for %s", saves[1], b.ID)
-	}
-	if !m.recentOpen {
-		t.Error("the overlay must stay open after a save")
-	}
-	m.Key("esc", "")
-	if m.recentOpen {
-		t.Error("esc must close the overlay")
-	}
-}
-
-func TestRecentRowsSnapshot(t *testing.T) {
-	r := &recorder{}
-	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
-	m.JumpPlay(threeTracks(), 0, 0)
-	a := recentTrack("a", "A", "One")
-	b := recentTrack("b", "B", "Two")
-	m.SetRecent([]Track{a, b})
-	m.Key("h", "h")
-	m.Key("down", "down")
-	m.SetRecent([]Track{recentTrack("x", "X", "Zero"), a, b})
-	m.Key("l", "l")
-	saves := recorded[SaveTrack](r)
-	if len(saves) != 1 || saves[0].ID != b.ID {
-		t.Fatalf("save actions = %v, want the selected row %s", r.acts, b.ID)
+	if saves := recorded[SaveTrack](r); len(saves) != 0 {
+		t.Fatalf("l in the palette query typed or saved: %v, want no SaveTrack", saves)
 	}
 }
 
 func TestRecentSelectionClamps(t *testing.T) {
 	r := &recorder{}
 	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
+	m.SetSize(160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
-	a := recentTrack("a", "A", "One")
-	b := recentTrack("b", "B", "Two")
-	m.SetRecent([]Track{a, b})
-	m.Key("h", "h")
-	m.Key("up", "up")
-	if m.recentSel != 0 {
-		t.Errorf("up from the first row: recentSel = %d, want 0", m.recentSel)
+	steps(m, 0.2)
+	m.SetRecent([]Track{recentTrack("a", "A", "One"), recentTrack("b", "B", "Two")})
+	m.Key("m", "m")
+	steps(m, 0.3)
+	first, ok := m.mlSelected()
+	if !ok || first.kind != mlEntry {
+		t.Fatalf("first selected row = %+v, want a root entry", first)
 	}
-	m.Key("down", "down")
-	m.Key("down", "down")
-	m.Key("down", "down")
-	if m.recentSel != 1 {
-		t.Errorf("down past the last row: recentSel = %d, want 1", m.recentSel)
+	m.Key("up", "")
+	if l, _ := m.mlSelected(); l.sec != first.sec {
+		t.Fatalf("up from the first row selected %v, want it kept at %v", l.sec, first.sec)
+	}
+	for range 10 {
+		m.Key("down", "")
+	}
+	if l, ok := m.mlSelected(); !ok || l.it.Title != "Two" {
+		t.Fatalf("down past the last row selected %+v, want the last recent row kept", l)
 	}
 }
 
-func TestRecentEmpty(t *testing.T) {
-	t.Cleanup(func() { SetLang("ru") })
-	SetLang("en")
-	r := &recorder{}
-	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("h", "h")
-	m.Key("l", "l")
-	m.Key("f", "f")
-	if saves := recorded[SaveTrack](r); len(saves) != 0 {
-		t.Fatalf("empty overlay sent %v, want nothing", saves)
-	}
-	if frame := stripANSI(m.View()); !strings.Contains(frame, "nothing yet") {
-		t.Errorf("frame without the empty line:\n%s", frame)
-	}
-}
-
-func TestRecentSurvivesRestart(t *testing.T) {
-	r := &recorder{}
-	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
-	a := recentTrack("a", "Artist", "Kept Song")
-	m.SetRecent([]Track{a})
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("h", "h")
-	m.Key("r", "r")
-	if m.recentOpen {
-		t.Error("r must close the overlay")
-	}
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("h", "h")
-	if frame := stripANSI(m.View()); !strings.Contains(frame, a.Title) {
-		t.Errorf("frame after r lacks %q:\n%s", a.Title, frame)
-	}
-}
-
-func TestRecentPassesOtherKeys(t *testing.T) {
-	r := &recorder{}
-	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.SetRecent([]Track{recentTrack("a", "A", "One")})
-	m.Key("h", "h")
-	if m.Key("n", "n") {
-		t.Error("n inside the overlay must fall through to the host")
-	}
-}
-
-func TestRecentKeysAndFrame(t *testing.T) {
-	t.Cleanup(func() { SetLang("ru") })
-	SetLang("en")
-	m := New(Options{})
-	m.SetSize(110, 32)
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("?", "?")
-	frame := stripANSI(m.View())
-	for _, want := range []string{"add to Favorites", "recently played"} {
-		if !strings.Contains(frame, want) {
-			t.Errorf("help frame lacks %q:\n%s", want, frame)
-		}
-	}
-	m.Key("?", "?")
-	m.SetRecent([]Track{{ID: "a", Artist: "Artist", Title: "Selected Song"}})
-	m.Key("h", "h")
-	frame = stripANSI(m.View())
-	for _, want := range []string{"Selected Song", "esc close"} {
-		if !strings.Contains(frame, want) {
-			t.Errorf("overlay frame lacks %q:\n%s", want, frame)
-		}
-	}
-	m.Key("esc", "")
+func TestRecentLongTitleBounded(t *testing.T) {
+	m, _ := frameKeysPlayer(t, false)
 	m.SetRecent([]Track{{ID: "long", Artist: "Artist", Title: strings.Repeat("X", 200)}})
-	m.Key("h", "h")
+	m.Key("m", "m")
+	steps(m, 0.3)
 	for i, line := range strings.Split(stripANSI(m.View()), "\n") {
-		if n := len([]rune(line)); n > 110 {
-			t.Errorf("line %d is %d cells wide, want at most 110", i, n)
+		if n := len([]rune(line)); n > 120 {
+			t.Errorf("line %d is %d cells wide, want at most 120", i, n)
 		}
-	}
-}
-
-func TestRecentAndHelpExclusive(t *testing.T) {
-	r := &recorder{}
-	m := New(Options{OnAction: r.on})
-	m.SetSize(110, 32)
-	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("?", "?")
-	if !m.help || m.recentOpen {
-		t.Fatalf("after ?: help = %v, recentOpen = %v, want help only", m.help, m.recentOpen)
-	}
-	m.Key("h", "h")
-	if m.help || !m.recentOpen {
-		t.Fatalf("after h: help = %v, recentOpen = %v, want the list only", m.help, m.recentOpen)
-	}
-	m.SetRecent([]Track{recentTrack("a", "A", "One")})
-	m.Key("?", "?")
-	if m.recentOpen || !m.help {
-		t.Fatalf("after ? in the list: help = %v, recentOpen = %v, want help only", m.help, m.recentOpen)
-	}
-	m.Key("l", "l")
-	m.Key("f", "f")
-	saves := recorded[SaveTrack](r)
-	if len(saves) != 2 {
-		t.Fatalf("save actions = %v, want two", r.acts)
-	}
-	for _, s := range saves {
-		if s.ID != "" {
-			t.Errorf("save = %+v, want the playing track, not a recent row", s)
-		}
-	}
-	if !saves[1].Favorites {
-		t.Errorf("f = %+v, want Favorites", saves[1])
 	}
 }
 

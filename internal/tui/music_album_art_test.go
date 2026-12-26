@@ -133,7 +133,7 @@ func albumArtSearch(t *testing.T, album provider.Album, tracks []provider.Track,
 	p.searchRes.Albums = []provider.Album{album}
 	p.collTracks[album.ID] = tracks
 	m, mp := albumArtModel(t, p, srv)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	musicFeed(t, m, press(m, "b"))
 	m.vibeAIP.m.st.Step(0.4)
 	musicFeed(t, m, m.vibeAIP.m.flush())

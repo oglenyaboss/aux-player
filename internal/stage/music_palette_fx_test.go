@@ -90,8 +90,8 @@ func TestPaletteFxDetailHalo(t *testing.T) {
 	}
 
 	m2, _ := paletteSetup(t, 160, 45, "palette")
-	if !m2.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro did not open the palette")
+	if !m2.Key("tab", "") {
+		t.Fatal("tab on the intro did not open the palette")
 	}
 	steps(m2, 0.3)
 	px2, py2, pw2, _ := m2.mlPaletteGeom()
@@ -141,8 +141,8 @@ func TestPaletteFxNowPlaying(t *testing.T) {
 	}
 
 	m2, _ := paletteSetup(t, 160, 45, "palette")
-	if !m2.Key("ctrl+o", "") {
-		t.Fatal("ctrl+o on the intro did not open the palette")
+	if !m2.Key("tab", "") {
+		t.Fatal("tab on the intro did not open the palette")
 	}
 	steps(m2, 0.3)
 	if frame := stripANSI(m2.View()); strings.Contains(frame, "now playing") {

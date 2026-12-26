@@ -375,7 +375,11 @@ func TestEscNeverQuits(t *testing.T) {
 		t.Fatalf("esc quit the app: %v", r.acts)
 	}
 	m.Key("q", "q")
+	if q := recorded[Quit](r); len(q) != 0 {
+		t.Fatalf("a single q in the player must not quit: %v", r.acts)
+	}
+	m.Key("q", "q")
 	if q := recorded[Quit](r); len(q) != 1 {
-		t.Fatalf("q in the player must quit: %v", r.acts)
+		t.Fatalf("q twice in the player must quit: %v", r.acts)
 	}
 }

@@ -184,14 +184,14 @@ func musicFrame(m *Model, secs float64) string {
 // openFavorites drops the palette in the player and enters the favorites section.
 func openFavorites(t *testing.T, m *Model) {
 	t.Helper()
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	musicFeed(t, m, press(m, "enter"))
 }
 
 // openSection enters the palette's root entry d steps below favorites.
 func openSection(t *testing.T, m *Model, downs int) {
 	t.Helper()
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	for range downs {
 		musicFeed(t, m, press(m, "down"))
 	}
@@ -304,7 +304,7 @@ func TestMusicPlaylistsDropFavorites(t *testing.T) {
 func TestMusicSearchDebounce(t *testing.T) {
 	p := newMusicProvider()
 	m, _ := musicTestModel(t, p)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	musicFeed(t, m, press(m, "b"))
 	musicFeed(t, m, press(m, "l"))
 	m.vibeAIP.m.st.Step(0.1)
@@ -451,7 +451,7 @@ func TestMusicPlaySearchAlbum(t *testing.T) {
 			p.searchRes.Albums[0].ID = "555"
 			p.collTracks["555"] = tc.tracks
 			m, mp := musicTestModel(t, p)
-			musicFeed(t, m, press(m, "ctrl+o"))
+			musicFeed(t, m, press(m, "m"))
 			musicFeed(t, m, press(m, "b"))
 			m.vibeAIP.m.st.Step(0.4)
 			musicFeed(t, m, m.vibeAIP.m.flush())
@@ -632,19 +632,23 @@ func TestMusicLibraryBackgroundRefresh(t *testing.T) {
 	}
 }
 
-// B3: ctrl+r over a loaded section asks Apple again and shows the fresh rows.
+// B3: the menu refresh entry over a loaded section asks Apple again and shows the fresh rows.
 func TestMusicCtrlRRefreshes(t *testing.T) {
 	p := newMusicProvider()
 	m, _ := musicTestModel(t, p)
 	openSection(t, m, 3)
 	p.libOnly = []provider.Track{{ID: "i.9", CatalogID: "109", Title: "Fresh one", Artist: "X"}}
 	before := p.callCount("GetLibraryTracks")
-	musicFeed(t, m, press(m, "ctrl+r"))
+	musicFeed(t, m, press(m, "ctrl+k"))
+	for range 6 {
+		musicFeed(t, m, press(m, "down"))
+	}
+	musicFeed(t, m, press(m, "enter"))
 	if got := p.callCount("GetLibraryTracks"); got != before+1 {
-		t.Fatalf("GetLibraryTracks = %d, want %d after ctrl+r", got, before+1)
+		t.Fatalf("GetLibraryTracks = %d, want %d after the refresh entry", got, before+1)
 	}
 	if frame := musicFrame(m, 0.5); !strings.Contains(frame, "Fresh one") {
-		t.Errorf("ctrl+r did not show the fresh row:\n%s", frame)
+		t.Errorf("the refresh entry did not show the fresh row:\n%s", frame)
 	}
 }
 
@@ -652,7 +656,7 @@ func TestMusicCtrlRRefreshes(t *testing.T) {
 func TestMusicSearchRemembered(t *testing.T) {
 	p := newMusicProvider()
 	m, _ := musicTestModel(t, p)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	search := func() {
 		musicFeed(t, m, press(m, "b"))
 		m.vibeAIP.m.st.Step(0.4)
@@ -721,7 +725,7 @@ func TestMusicAgentPlaylistRefreshes(t *testing.T) {
 func TestMusicRefreshNoticeAfterLast(t *testing.T) {
 	p := newMusicProvider()
 	m, _ := musicTestModel(t, p)
-	musicFeed(t, m, press(m, "ctrl+o"))
+	musicFeed(t, m, press(m, "m"))
 	m.musicChecks = 2
 	m.handleMusicMsg(musicCheckedMsg{tgt: musicTarget{kind: library.Playlists}, manual: true})
 	if frame := musicFrame(m, 0.1); strings.Contains(frame, "up to date") || !strings.Contains(frame, "refreshing") {

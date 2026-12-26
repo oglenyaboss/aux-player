@@ -199,11 +199,16 @@ func (s *stageScreen) SetNotice(text string) { s.st.Toast(text) }
 
 func (s *stageScreen) SetRecent(tracks []stage.Track) { s.st.SetRecent(tracks) }
 
+func keyName(msg tea.KeyPressMsg) string {
+	msg.BaseCode = 0
+	return msg.String()
+}
+
 // HandleKey hands the key to the scene first; keys the scene declines reach the
 // AUX globals (pause, next, seek). Actions collected meanwhile ship as a cmd.
 func (s *stageScreen) HandleKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
 	s.cache.redraw()
-	handled := s.st.Key(msg.String(), msg.Text)
+	handled := s.st.Key(keyName(msg), msg.Text)
 	return s.flush(), handled
 }
 
@@ -265,6 +270,8 @@ func (s *stageScreen) act(a stage.Action) {
 		if cmd := s.host.lyricsJumpCmd(a); cmd != nil {
 			s.cmds = append(s.cmds, cmd)
 		}
+	case stage.Transport:
+		s.cmds = append(s.cmds, s.host.transportCmd(a.Key))
 	case stage.SaveTrack:
 		if a.ID == "" {
 			if s.host.playerState.Track == nil {

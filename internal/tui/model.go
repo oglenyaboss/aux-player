@@ -443,7 +443,7 @@ func stageQuiet(msg tea.Msg) bool {
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
-	k := msg.String()
+	k := stage.MapKey(keyName(msg))
 
 	// ctrl+c always quits
 	if k == "ctrl+c" {
@@ -462,6 +462,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 	}
 	switch k {
+	case "space", "n", "p", "left", "right":
+		return m.transportCmd(k)
+	}
+	return cmd
+}
+
+func (m *Model) transportCmd(k string) tea.Cmd {
+	switch k {
 	case "space":
 		return m.togglePlayPause()
 	case "n":
@@ -474,10 +482,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.seek.reset()
 		m.playerState.Loading = true
 		return m.playerCmd(func(p player.Player) error { return p.Previous() })
-	case "left", "right":
-		return m.vibeAIP.m.seekCmd(k == "right")
+	case "left":
+		return m.vibeAIP.m.seekCmd(false)
+	case "right":
+		return m.vibeAIP.m.seekCmd(true)
 	}
-	return cmd
+	return nil
 }
 
 func (m *Model) togglePlayPause() tea.Cmd {

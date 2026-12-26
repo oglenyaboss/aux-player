@@ -22,7 +22,7 @@ const (
 )
 
 // mlSort is the row order of a song tab: the host's rows newest first, or one of
-// the orders the listener cycles with ctrl+s.
+// the orders the listener cycles from the actions menu.
 type mlSort int
 
 const (
@@ -778,6 +778,24 @@ func (m *Model) mlRetry() {
 	}
 }
 
+func (m *Model) mlRefreshable() bool {
+	c := m.mlState()
+	switch {
+	case c.query != "":
+		t := &m.mu.tabs[MusicSearch]
+		return t.err != "" || !t.sent
+	case c.coll != nil:
+		col := c.coll
+		return col.err != "" || col.parent.Kind == MusicArtist || !col.loading
+	case c.root:
+		return true
+	case c.err != "":
+		return true
+	default:
+		return !c.loading && m.mu.tabs[m.mu.tab].sent
+	}
+}
+
 // mlReselect puts the highlight back on the row keyed key after the rows changed
 // under it, or settles it when the row left.
 func (m *Model) mlReselect(key string) {
@@ -795,6 +813,10 @@ func (m *Model) mlReselect(key string) {
 // mlEnter opens the row under the highlight: a section, a collection, a track, the
 // agent, or one of its quick words.
 func (m *Model) mlEnter() {
+	if c := m.mlState(); c.err != "" {
+		m.mlRetry()
+		return
+	}
 	l, ok := m.mlSelected()
 	if !ok {
 		return
@@ -939,6 +961,9 @@ func (m *Model) mlPage() int { return max(1, m.mlRowCap()) }
 func (m *Model) musicListKey(k, text string) bool {
 	palette := m.musicStyle() == musicStylePalette
 	if m.mu.menu.open {
+		if k == "space" {
+			return false
+		}
 		if m.mlMenuKey(k) {
 			return true
 		}
@@ -954,8 +979,6 @@ func (m *Model) musicListKey(k, text string) bool {
 		}
 	}
 	switch k {
-	case "ctrl+o":
-		m.closeMusic()
 	case "esc":
 		m.mlBack()
 	case "up":
@@ -985,15 +1008,15 @@ func (m *Model) musicListKey(k, text string) bool {
 	case "ctrl+k":
 		if palette {
 			m.mlMenuOpenAt()
+		} else {
+			m.openActList()
 		}
 	case "ctrl+e":
 		m.mlAppend()
-	case "ctrl+n":
-		if l, ok := m.mlSelected(); !ok || l.it.Kind != MusicArtist {
-			m.mlToggleFollow()
-		}
+	case "ctrl+l", "ctrl+f":
+		m.mlSaveSelected(k == "ctrl+f")
 	case "ctrl+s":
-		m.mlCycleSort()
+		m.send(Settings{})
 	case "right":
 		if !palette {
 			return false
@@ -1012,8 +1035,6 @@ func (m *Model) musicListKey(k, text string) bool {
 			break
 		}
 		m.mlBack()
-	case "ctrl+r":
-		m.mlRetry()
 	case "space":
 		if m.mu.list.query == "" && m.ph == phPlay {
 			return false
@@ -1026,6 +1047,23 @@ func (m *Model) musicListKey(k, text string) bool {
 		m.mlTypeQuery(m.mu.list.query + text)
 	}
 	return true
+}
+
+func (m *Model) mlSave(l mlLine, favorite bool) {
+	if l.it.Unplayable != "" {
+		m.MusicNotice(l.it.Unplayable)
+		return
+	}
+	m.send(MusicSave{Item: l.it, Favorites: favorite})
+}
+
+// mlSaveSelected saves the highlighted song to the library or Favorites.
+func (m *Model) mlSaveSelected(favorite bool) {
+	l, ok := m.mlSelected()
+	if !ok || (l.kind != mlSong && l.kind != mlTile) || l.it.Kind != MusicSong {
+		return
+	}
+	m.mlSave(l, favorite)
 }
 
 // mlAgentKey is the agent mode: the whole field is its line, tab goes back to the
@@ -1057,9 +1095,11 @@ func (m *Model) mlAgentKey(k, text string) bool {
 			break
 		}
 		m.closeMusic()
-	case "ctrl+r":
-		m.mlRetry()
-	case "left", "right", "ctrl+k":
+	case "ctrl+k":
+		m.openActList()
+	case "ctrl+s":
+		m.send(Settings{})
+	case "left", "right":
 	case "space":
 		m.mlTypeQuery(m.mu.list.query + " ")
 	default:
@@ -1356,7 +1396,7 @@ func (m *Model) mlDrawLine(f *fb, x, y, w int, l mlLine, sel bool) {
 		}
 		f.text(x+max(0, (w-len([]rune(msg)))/2), y, msg, m.th.dim)
 	case mlErr:
-		hint := "ctrl+r " + tr("повторить", "retry")
+		hint := "enter " + tr("повторить", "retry")
 		room := w - 2 - len([]rune(hint)) - 2
 		f.text(x+2, y, trunc(l.text, max(0, room)), m.th.bad)
 		if w > len([]rune(hint))+6 {
@@ -1626,12 +1666,10 @@ func (m *Model) mlDrawBar(f *fb, x, y, w int) {
 	}
 	caps := m.mlBarCaps()
 	barText := 16 // the room the now-playing line keeps before a cap goes
-	if m.musicNoticeVisible() {
-		if n := len([]rune(m.mu.notice)) + 2; n > barText {
-			barText = n
-		}
+	if n := len([]rune(m.mlBarText())) + 2; n > barText {
+		barText = n
 	}
-	for _, drop := range []string{"ctrl+n", "tab", "esc", "ctrl+k", "ctrl+e"} {
+	for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+e", "ctrl+k", "esc"} {
 		if mlCapsWidth(caps) <= w-barText {
 			break
 		}
@@ -1739,8 +1777,11 @@ func (m *Model) mlBarCaps() [][2]string {
 	default:
 		caps = append(caps, [2]string{"↵", tr("играть", "play")})
 	}
-	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
-		caps = append(caps, [2]string{"ctrl+n", m.mlFollowLabel()})
+	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind == MusicSong {
+		caps = append(caps,
+			[2]string{"ctrl+l", tr("библиотека", "library")},
+			[2]string{"ctrl+f", tr("Favorites", "Favorites")},
+		)
 	}
 	if m.musicStyle() == musicStylePalette {
 		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
@@ -1749,6 +1790,7 @@ func (m *Model) mlBarCaps() [][2]string {
 		if !ok || l.kind != mlMore {
 			caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})
 		}
+		caps = append(caps, [2]string{"ctrl+s", tr("настройки", "settings")})
 		caps = append(caps, [2]string{"tab", tr("агент", "agent")})
 	}
 	caps = append(caps, [2]string{"esc", tr("назад", "back")})

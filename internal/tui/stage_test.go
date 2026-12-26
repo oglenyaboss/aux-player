@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,7 +30,9 @@ func stageKeyMsg(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
 		return tea.KeyPressMsg{Code: tea.KeyDown}
-	case "ctrl+o", "ctrl+e", "ctrl+k":
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "ctrl+o", "ctrl+e", "ctrl+k", "ctrl+l", "ctrl+f", "ctrl+s", "ctrl+n", "ctrl+r", "ctrl+c":
 		return tea.KeyPressMsg{Code: []rune(k)[5], Mod: tea.ModCtrl}
 	}
 	return tea.KeyPressMsg{Code: []rune(k)[0], Text: k}
@@ -460,5 +463,88 @@ func TestUpdateNotice_ToastsOnceInThePlayer(t *testing.T) {
 	stepScene(m, 1)
 	if frame := ansi.Strip(m.vibeAIP.m.Frame(160, 45)); strings.Contains(frame, "AUX updated to v1.2.3") {
 		t.Fatal("the notice must show exactly once")
+	}
+}
+
+// FrameKeys R4: ? then down then enter runs the next entry, calling the
+// player's Next exactly once.
+func TestFrameKeysListNextCallsPlayer(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	stageIntoPlayer(m)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	press(m, "?")
+	press(m, "down")
+	cmd := press(m, "enter")
+	if cmd == nil {
+		t.Fatal("enter on the next entry sent nothing")
+	}
+	_ = stageMsgs(t, cmd)
+	if !mp.nextCalled {
+		t.Fatal("the next entry did not reach the player")
+	}
+}
+
+// FrameKeys R2: space on a card reaches the host player as pause and does
+// not answer the card.
+func TestFrameKeysSpaceOnCardPauses(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	m.playerState.Playing = true
+	vibeAITypeText(m, "x")
+	m.vibeAIP.m.st.Ask([]stage.Question{{
+		Title:   "куда?",
+		Options: []string{"воздух", "соул"},
+		Tracks: []stage.Track{
+			{ID: "t1", Artist: "Frank Ocean", Title: "Self Control"},
+			{ID: "t2", Artist: "Dijon", Title: "Annie"},
+		},
+	}})
+	stepScene(m, 3)
+	if m.vibeAIP.m.st.Phase() != stage.PhAsk {
+		t.Fatalf("phase = %v, want PhAsk", m.vibeAIP.m.st.Phase())
+	}
+	cmd := press(m, "space")
+	if cmd == nil {
+		t.Fatal("space on a card sent nothing to the host")
+	}
+	for _, msg := range stageMsgs(t, cmd) {
+		if _, ok := msg.(VibeAIAnswersMsg); ok {
+			t.Fatalf("space answered the card: %#v", msg)
+		}
+	}
+	if !mp.pauseCalled {
+		t.Fatal("space on a card did not pause the player")
+	}
+	if _, answered := m.vibeAIP.m.st.Asking(); answered || m.vibeAIP.m.st.Phase() != stage.PhAsk {
+		t.Fatal("the card is no longer up after space")
+	}
+}
+
+// FrameKeys R1: Russian-layout keys reach the host player (т = next), and
+// ctrl+с quits at once.
+func TestFrameKeysRussianHostKeys(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	stageIntoPlayer(m)
+	m.playerState.Track = &provider.Track{ID: "1", Title: "One"}
+	cmd := press(m, "т")
+	if cmd == nil {
+		t.Fatal("т on the Russian layout sent nothing")
+	}
+	_ = stageMsgs(t, cmd)
+	if !mp.nextCalled {
+		t.Fatal("т did not reach the player as next")
+	}
+
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'с', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("ctrl+с sent nothing")
+	}
+	if got := cmd(); got == nil {
+		t.Fatal("ctrl+с produced no quit message")
+	} else if name := fmt.Sprintf("%T", got); !strings.Contains(name, "Quit") {
+		t.Fatalf("ctrl+с produced %T, want a quit", got)
 	}
 }

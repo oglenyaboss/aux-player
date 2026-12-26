@@ -338,10 +338,19 @@ func TestRecentRowSavesCatalogID(t *testing.T) {
 	b := provider.Track{ID: "i.b", CatalogID: "20", Artist: "B", Title: "Beta"}
 	playTrack(t, m, a)
 	m.noteRecent(player.State{Track: &b})
-	press(m, "h")
-	pressSave(t, m, "l")
+	press(m, "m")
+	for range 4 {
+		press(m, "down")
+	}
+	c := provider.Track{ID: "i.c", CatalogID: "30", Artist: "C", Title: "Gamma"}
+	m.noteRecent(player.State{Track: &c})
+	pressSave(t, m, "ctrl+l")
 	if len(rp.library) != 1 || rp.library[0] != "20" {
-		t.Fatalf("library calls = %v, want the selected row's 20", rp.library)
+		t.Fatalf("library calls = %v, want the selected row's 20 after a prepend", rp.library)
+	}
+	pressSave(t, m, "ctrl+f")
+	if len(rp.favorites) != 1 || rp.favorites[0] != "20" {
+		t.Fatalf("favorite calls = %v, want the selected row's 20 after a prepend", rp.favorites)
 	}
 	if m.playerState.Track == nil || m.playerState.Track.ID != a.ID {
 		t.Fatalf("playing track changed: %+v", m.playerState.Track)
@@ -428,18 +437,24 @@ func TestSaveEvictedRecentRow(t *testing.T) {
 	a := provider.Track{ID: "i.a", CatalogID: "10", Artist: "A", Title: "Alpha"}
 	b := provider.Track{ID: "i.b", CatalogID: "20", Artist: "B", Title: "Beta"}
 	playTrack(t, m, a)
-	m.recentTracks = []provider.Track{b}
+	m.noteRecent(player.State{Track: &b})
 
-	press(m, "h")
-	pressSave(t, m, "l")
+	press(m, "m")
+	for range 4 {
+		press(m, "down")
+	}
+	m.recentTracks = []provider.Track{a}
+	m.pushRecent()
+
+	pressSave(t, m, "ctrl+l")
 	if len(rp.library) != 0 {
 		t.Fatalf("an evicted row reached the provider: %v", rp.library)
 	}
 	frame := saveFrame(m)
-	if !strings.Contains(frame, stage.Tr("выпал из списка недавних", "left the recent list")) {
-		t.Errorf("evicted-row toast missing:\n%s", frame)
+	if strings.Contains(frame, "Beta") {
+		t.Errorf("the evicted row is still on screen:\n%s", frame)
 	}
 	if strings.Contains(frame, stage.Tr("ничего не играет", "nothing is playing")) {
-		t.Errorf("evicted row toasted as a missing track:\n%s", frame)
+		t.Errorf("the root entry toasted as a missing track:\n%s", frame)
 	}
 }

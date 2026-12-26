@@ -67,7 +67,7 @@ func TestCountOf(t *testing.T) {
 func TestPaletteRootEntries(t *testing.T) {
 	m, r := paletteRU(t, 160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
-	m.Key("ctrl+o", "")
+	m.Key("m", "m")
 	steps(m, 0.25)
 	f := m.render()
 	y := mlRowOf(m, "избранное")

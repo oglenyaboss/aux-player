@@ -65,22 +65,41 @@ func TestMusicUpdateCollection(t *testing.T) {
 	}
 }
 
-// ctrl+r over loaded rows asks the host to check them; at the root it asks for all.
-func TestMusicCtrlRRefreshes(t *testing.T) {
+// The menu refresh entry over loaded rows asks the host to check them; at the
+// root it asks for all.
+func TestMusicRefreshEntry(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, musicStylePalette)
 	m.OpenMusic()
-	m.Key("ctrl+r", "")
+	runMenuKind(t, m, mlMenuRefresh)
 	refs := recorded[MusicRefresh](r)
 	if len(refs) != 1 || !refs[0].All {
-		t.Fatalf("root ctrl+r = %+v, want one All refresh", refs)
+		t.Fatalf("root refresh entry = %+v, want one All refresh", refs)
 	}
 	mlOpenSection(t, m, MusicSongs)
 	m.MusicRows(mlLastLoad(t, r).Gen, []MusicItem{musicSong("a", "A", "Alpha", 100)}, "")
-	m.Key("ctrl+r", "")
+	runMenuKind(t, m, mlMenuRefresh)
 	refs = recorded[MusicRefresh](r)
 	if len(refs) != 2 || refs[1].All || refs[1].Section != MusicSongs || refs[1].Parent != nil {
-		t.Fatalf("songs ctrl+r = %+v, want a Songs refresh", refs)
+		t.Fatalf("songs refresh entry = %+v, want a Songs refresh", refs)
 	}
+}
+
+func runMenuKind(t *testing.T, m *Model, kind mlMenuKind) {
+	t.Helper()
+	m.Key("ctrl+k", "")
+	idx := -1
+	for i, it := range m.mlMenuItems() {
+		if it.kind == kind {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("the menu has no entry of kind %v", kind)
+	}
+	for range idx {
+		m.Key("down", "")
+	}
+	m.Key("enter", "")
 }
 
 // The bar says the rows are being checked while the host refreshes.

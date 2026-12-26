@@ -170,7 +170,7 @@ func (m *Model) drawMusicList(f *fb, top, w int) {
 	case v.err != "":
 		f.text(x, top, trunc(v.err, w), m.th.bad)
 		if vis > 1 {
-			f.text(x, top+1, trunc(tr("r — повторить", "r — retry"), w), m.th.dim)
+			f.text(x, top+1, trunc(tr("enter — повторить", "enter — retry"), w), m.th.dim)
 		}
 		return
 	case len(v.items) == 0 && v.loading:
