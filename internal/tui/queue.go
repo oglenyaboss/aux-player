@@ -107,16 +107,18 @@ type queueOp struct {
 	qgen int
 	// vibeGen binds an agent append to its session; setGen binds the rest of
 	// a portion to the success of the set that started it (its playGen).
-	vibeGen   int
-	gatherRun *vibeAIRun // a new-stream swap: only while that run still gathers
-	swap      *swapToken // the swap set's revocable-before-start token
-	swapBound *swapToken // a transport aimed at pre-swap audio: dropped once the swap succeeds
-	ownerRun  *vibeAIRun // the run an agent append belongs to; a swap-out drops it
-	hold      bool       // with no player, the confirmation waits for the pending flush
-	replay    bool       // startup replay of an already published queue, not a new queue identity
-	sessGen   int        // agent session an append belongs to; steering within it keeps the append
-	setGen    int
-	playGen   int
+	vibeGen    int
+	gatherRun  *vibeAIRun // a new-stream swap: only while that run still gathers
+	swap       *swapToken // the swap set's revocable-before-start token
+	swapBound  *swapToken // a transport aimed at pre-swap audio: dropped once the swap succeeds
+	ownerRun   *vibeAIRun // the run an agent append belongs to; a swap-out drops it
+	hold       bool       // with no player, the confirmation waits for the pending flush
+	replay     bool       // startup replay of an already published queue, not a new queue identity
+	sessGen    int        // agent session an append belongs to; steering within it keeps the append
+	setGen     int
+	playGen    int
+	playGenRef *int
+	dropCmd    func() tea.Cmd
 	// drop runs when the op is discarded before dispatch (superseded).
 	drop func()
 	// skip is the advance callback for a restricted-track auto-skip.
@@ -324,6 +326,11 @@ func (m *Model) handleQueueDone(msg queueDoneMsg) tea.Cmd {
 		}
 		if msg.op.drop != nil {
 			msg.op.drop()
+		}
+		if msg.op.dropCmd != nil {
+			if cmd := msg.op.dropCmd(); cmd != nil {
+				extra = append(extra, cmd)
+			}
 		}
 	case msg.err != nil:
 		if msg.op.swap != nil {

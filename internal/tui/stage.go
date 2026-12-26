@@ -422,7 +422,11 @@ func (s *stageScreen) act(a stage.Action) {
 	case stage.MusicSave:
 		s.out = append(s.out, SaveTrackMsg{Track: s.host.musicTrackFor(a.Item), Favorite: a.Favorites})
 	case stage.Restart:
-		s.out = append(s.out, VibeAICancelMsg{}) // the bridge trims the feed on cancel
+		if s.host.vibeAI != nil {
+			if cmd := s.host.cancelVibeAI(); cmd != nil {
+				s.cmds = append(s.cmds, cmd)
+			}
+		}
 	case stage.Settings:
 		s.st.OpenSettings(s.host.settingsInfo())
 	case stage.AgentSet:

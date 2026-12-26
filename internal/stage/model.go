@@ -340,6 +340,7 @@ type Model struct {
 
 	note      string
 	portion   []Track
+	confirmed []Track
 	pDone     bool
 	playlist  bool
 	savedLine string
@@ -911,11 +912,13 @@ func (m *Model) SetQueue(tracks []Track, cur int) {
 	}
 	if len(tracks) == 0 {
 		m.queue, m.cur, m.qsel = nil, 0, -1
+		m.confirmed = nil
 		return
 	}
 	cur = max(0, min(cur, len(tracks)-1))
 	if m.ph != PhPlay {
 		m.qsel = -1
+		m.confirmed = append([]Track(nil), tracks...)
 		m.portion = append([]Track(nil), tracks...)
 		return
 	}
@@ -923,6 +926,7 @@ func (m *Model) SetQueue(tracks []Track, cur int) {
 	if m.cur >= 0 && m.cur < len(m.queue) {
 		prevKey = m.queue[m.cur].Key()
 	}
+	m.confirmed = append([]Track(nil), tracks...)
 	m.queue = append([]Track(nil), tracks...)
 	if m.prev < 0 || m.prev >= len(m.queue) {
 		m.prev = cur
@@ -974,6 +978,7 @@ func (m *Model) InsertNext(tracks []Track) {
 // JumpPlay opens the player on track i seeked to pos, without the scan in between.
 func (m *Model) JumpPlay(tracks []Track, i int, pos float64) {
 	m.ob = nil
+	m.confirmed = append([]Track(nil), tracks...)
 	m.portion = append([]Track(nil), tracks...)
 	if !m.toPlay() {
 		return
@@ -1320,9 +1325,12 @@ func (m *Model) track(x, y, w int) (tx, ty, tw int) { return x + 5, y + 5, w - 1
 func (m *Model) toPlay() bool {
 	m.snap = m.lastShot
 	m.transT = 0
-	if m.portion != nil {
+	switch {
+	case len(m.confirmed) > 0:
+		m.queue = append([]Track(nil), m.confirmed...)
+	case m.portion != nil:
 		m.queue = m.portion
-	} else {
+	default:
 		for _, s := range m.slots {
 			if s.fillAt >= 0 {
 				m.queue = append(m.queue, s.tr)
