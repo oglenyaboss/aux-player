@@ -129,7 +129,9 @@ type vibeAIRun struct {
 	playedPick     bool
 	pickSetFailed  bool
 	portionLanded  bool
-	pickSeq        int  // bumped per first-pick set and per invalidation; a stale set callback mismatches
+	pickSeq        int // bumped per first-pick set and per invalidation; a stale set callback mismatches
+	pickSwap       *swapToken
+	tailPublished  int
 	pickSetPending bool // the first pick's set has not confirmed or refused yet
 	pickSetHeld    bool // that set waits in the pending queue for a player instead of flying to one
 	introFailErr   error
@@ -421,6 +423,11 @@ func (m *Model) turnForRun(r *vibeAIRun, text string, fresh, refill bool, track 
 			r.autoplay, r.autoplayID, r.autoplaySetGen = true, "", 0
 			r.playedPick, r.pickSetFailed, r.portionLanded = false, false, false
 		}
+		if r.pickSwap != nil {
+			r.pickSwap.revoke()
+			r.pickSwap = nil
+		}
+		r.tailPublished = 0
 		r.pickSeq++
 		r.pickSetPending, r.pickSetHeld = false, false
 		r.introFailErr, r.introFailSet = nil, false
@@ -572,6 +579,9 @@ func (r *vibeAIRun) close() {
 
 func (m *Model) cancelVibeAI() tea.Cmd {
 	r := m.vibeAI
+	if r.pickSwap != nil && !r.pickSwap.revokeOrStarted() {
+		r.pickSwap = nil
+	}
 	var cmds []tea.Cmd
 	if r.gather != nil {
 		g := r.gather
@@ -603,6 +613,8 @@ func (m *Model) cancelVibeAI() tea.Cmd {
 	r.pickSetPending, r.pickSetHeld = false, false
 	r.introFailErr, r.introFailSet = nil, false
 	r.pendingNew, r.pendingNewText = false, ""
+	r.later, r.tailPublished = nil, 0
+	m.vibeAIP.m.ClearLaterQuestion()
 	if m.vibeAIP.m != nil && m.vibeAIP.m.minus != nil && m.vibeAIP.m.minus.run == r {
 		m.vibeAIP.m.minus.settled = true
 	}
@@ -768,8 +780,10 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 				r.autoplaySetGen = m.musicPlayGen // the set this enqueue just stamped
 				return tea.Batch(waitVibeAI(r.events), play)
 			}
-			if r.playedPick && v.st.Phase() == stage.PhPlay {
-				v.AppendQueueCards(vibeAIStageCards([]vibeai.Track{msg.pick.Track}))
+			if r.autoplay && r.autoplayID != "" && !r.pickSetFailed {
+				if cmd := m.publishUnpublishedTail(r); cmd != nil {
+					return tea.Batch(waitVibeAI(r.events), cmd)
+				}
 			}
 		}
 		return waitVibeAI(r.events)
@@ -831,7 +845,7 @@ func (m *Model) handleVibeAIMsg(msg tea.Msg) tea.Cmd {
 		}
 
 	case VibeAILaterMsg:
-		if r.later != nil {
+		if r.later != nil && (msg.Run == nil || (msg.Run == r && msg.Session == r.session && (msg.Q == nil || msg.Q == r.later))) {
 			r.laterAnswers = append(r.laterAnswers, vibeaiLaterAnswer{q: *r.later, raw: msg.Raw})
 			r.later = nil
 			m.appendLog("[vibe] later answer " + msg.Raw)
@@ -1008,21 +1022,14 @@ func (m *Model) introFailureTail(r *vibeAIRun, err error) (tea.Cmd, bool) {
 		return nil, false
 	}
 	v := m.vibeAIP.m
+	published := r.publishedTail()
 	r.feed.land(picks)
 	r.portionLanded = true
 	r.tracks, r.portion = picks, r.portion+1
 	for _, t := range picks {
 		r.served[t.ID] = t
 	}
-	rest := make([]vibeai.Track, 0, len(picks))
-	skipped := false
-	for _, t := range picks {
-		if !skipped && t.ID == r.autoplayID {
-			skipped = true
-			continue
-		}
-		rest = append(rest, t)
-	}
+	rest := unpublishedPortionRest(picks, r.autoplayID, published)
 	r.autoplay, r.playedPick = false, false
 	cmd := m.vibeAIAppendBound(rest, r.autoplaySetGen)
 	v.OpenPortionCards(vibeAIStageCards(picks))
@@ -1106,6 +1113,10 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 	}
 	if msg.err != nil && r.pickSetPending && r.pickSetHeld {
 		r.pickSetPending, r.pickSetHeld = false, false
+		if r.pickSwap != nil {
+			r.pickSwap.revoke()
+			r.pickSwap = nil
+		}
 		m.clearPendingPick()
 	}
 	if msg.err != nil && r.pickSetPending && !r.portionLanded {
@@ -1133,6 +1144,10 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 	}
 	if len(msg.tracks) == 0 && r.pickSetPending && r.pickSetHeld {
 		r.pickSetPending, r.pickSetHeld = false, false
+		if r.pickSwap != nil {
+			r.pickSwap.revoke()
+			r.pickSwap = nil
+		}
 		m.clearPendingPick()
 	}
 	if len(msg.tracks) == 0 && r.pickSetPending && !r.portionLanded {
@@ -1165,6 +1180,7 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 		r.served[t.ID] = t
 	}
 	m.appendLog(fmt.Sprintf("[vibe] portion %d: %d tracks in %s", r.portion, len(msg.tracks), msg.elapsed.Round(time.Second)))
+	published := r.publishedTail()
 	r.feed.land(msg.tracks)
 	r.portionLanded = true
 	v.PortionDone(msg.tracks, msg.note)
@@ -1189,16 +1205,7 @@ func (m *Model) vibeAIDone(msg vibeAIDoneMsg) tea.Cmd {
 			r.autoplayID, r.pickSetFailed = "", false
 			return m.vibeAIPlay(msg.tracks)
 		}
-		rest := make([]vibeai.Track, 0, len(msg.tracks))
-		skipped := false
-		for _, t := range msg.tracks {
-			if !skipped && t.ID == r.autoplayID {
-				skipped = true
-				continue
-			}
-			rest = append(rest, t)
-		}
-		return m.vibeAIAppendBound(rest, r.autoplaySetGen)
+		return m.vibeAIAppendBound(unpublishedPortionRest(msg.tracks, r.autoplayID, published), r.autoplaySetGen)
 	}
 	return nil
 }
@@ -1472,28 +1479,56 @@ func (m *Model) vibeAIPlayFirstPick(t vibeai.Track) tea.Cmd {
 	seq, gen, sess := r.pickSeq, r.gen, r.session
 	r.pickSetPending = true
 	r.pickSetHeld = m.player == nil
+	tok := &swapToken{}
+	r.pickSwap = tok
 	current := func() bool {
 		return m.vibeAI == r && r.pickSeq == seq && r.gen == gen && r.session == sess
 	}
 	setGen := new(int)
-	op := queueOp{kind: queueSet, tracks: tracks, stageCards: vibeAIStageCards(ts), hold: true,
+	op := queueOp{kind: queueSet, tracks: tracks, stageCards: vibeAIStageCards(ts), hold: true, swap: tok, vibeGen: gen, sessGen: sess,
+		drop: func() {
+			if *setGen != 0 && m.qFailedSetGen < *setGen {
+				m.qFailedSetGen = *setGen
+			}
+			if r.pickSwap == tok {
+				r.pickSwap = nil
+			}
+			if current() {
+				r.pickSetPending, r.pickSetHeld = false, false
+				r.pickSetFailed, r.playedPick = true, false
+				m.vibeAIP.m.ClearPortionPlayed()
+			}
+		},
 		done: func() tea.Cmd {
 			if !current() {
-				return nil
+				return m.reconcileCancelledPick(r, tok, *setGen)
 			}
 			r.pickSetPending, r.pickSetHeld = false, false
 			if *setGen != 0 {
 				r.autoplaySetGen = *setGen
 			}
+			if r.pickSwap == tok {
+				r.pickSwap = nil
+			}
 			r.playedPick, r.pickSetFailed = true, false
 			m.vibeAIP.m.SetPortionPlayed()
-			return m.applyDeferredIntroFail(r)
+			var cmds []tea.Cmd
+			if cmd := m.publishUnpublishedTail(r); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			if cmd := m.applyDeferredIntroFail(r); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return tea.Batch(cmds...)
 		},
 		failCmd: func(err error) tea.Cmd {
 			if !current() {
 				return nil
 			}
 			r.pickSetPending, r.pickSetHeld = false, false
+			if r.pickSwap == tok {
+				r.pickSwap = nil
+			}
 			r.pickSetFailed, r.playedPick = true, false
 			m.vibeAIP.m.ClearPortionPlayed()
 			m.appendLog(fmt.Sprintf("[vibe] first pick not played: %v", err))
@@ -1505,6 +1540,71 @@ func (m *Model) vibeAIPlayFirstPick(t vibeai.Track) tea.Cmd {
 		r.autoplaySetGen = *setGen
 	}
 	return cmd
+}
+
+func (m *Model) reconcileCancelledPick(r *vibeAIRun, tok *swapToken, setGen int) tea.Cmd {
+	if m.vibeAI != r || r.pickSwap != tok || r.busy || len(m.queueTracks) == 0 || m.playerState.Track == nil {
+		return nil
+	}
+	if setGen != 0 && m.musicPlayGen != setGen {
+		return nil
+	}
+	cards := m.musicStageTracks(m.queueTracks, nil)
+	old := m.vibeAIP.m.st.PortionTracks()
+	if len(old) == 0 {
+		old = m.vibeAIP.m.st.QueueTracks()
+	}
+	overlayCards(cards, old)
+	r.playedPick, r.pickSetFailed = true, false
+	r.portionLanded = true
+	r.pickSwap = nil
+	r.streamForID = PlaybackID(*m.playerState.Track)
+	r.streamForPos = m.playerState.QueuePos
+	idx := max(m.currentQueueIndex(m.playerState), 0)
+	m.vibeAIP.m.st.JumpPlay(cards, idx, m.playerState.Position.Seconds())
+	return nil
+}
+
+func (r *vibeAIRun) publishedTail() []vibeai.Track {
+	open := r.feed.tracks[r.feed.open:]
+	if len(open) < 2 || r.tailPublished == 0 {
+		return nil
+	}
+	n := min(r.tailPublished, len(open)-1)
+	return append([]vibeai.Track(nil), open[1:1+n]...)
+}
+
+func unpublishedPortionRest(tracks []vibeai.Track, firstID string, published []vibeai.Track) []vibeai.Track {
+	rest := append([]vibeai.Track(nil), tracks...)
+	drop := func(id string) {
+		for i, t := range rest {
+			if t.ID == id {
+				rest = append(rest[:i], rest[i+1:]...)
+				return
+			}
+		}
+	}
+	if firstID != "" {
+		drop(firstID)
+	}
+	for _, t := range published {
+		drop(t.ID)
+	}
+	return rest
+}
+
+func (m *Model) publishUnpublishedTail(r *vibeAIRun) tea.Cmd {
+	if m.player == nil || r.pickSetFailed {
+		return nil
+	}
+	open := r.feed.tracks[r.feed.open:]
+	from := 1 + r.tailPublished
+	if len(open) < 2 || from >= len(open) {
+		return nil
+	}
+	rest := append([]vibeai.Track(nil), open[from:]...)
+	r.tailPublished = len(open) - 1
+	return m.vibeAIAppendBound(rest, r.autoplaySetGen)
 }
 
 // vibeAIAppend puts ts at the end of the player queue. Enqueued behind a
@@ -1603,9 +1703,38 @@ func (m *Model) vibeAIFlushPending() tea.Cmd {
 			}
 			return nil
 		}
+		var replayGen *int
 		if pick != nil {
 			m.vibeAI.pickSetHeld = false
 			pop := pick.op
+			replayGen = new(int)
+			op.swap = pop.swap
+			op.drop = func() {
+				if pop.drop != nil {
+					pop.drop()
+				}
+				if *replayGen == 0 || *replayGen != pop.playGen+1 || m.musicPlayGen != *replayGen {
+					return
+				}
+				if len(m.queueIDs) != len(ids) {
+					return
+				}
+				for i, id := range ids {
+					if m.queueIDs[i] != id {
+						return
+					}
+				}
+				m.vibeAI.pendingIDs = append([]string(nil), pick.priorIDs...)
+				m.vibeAI.pendingTracks = append([]provider.Track(nil), pick.priorTracks...)
+				m.queueTracks = append([]provider.Track(nil), pick.priorQueue...)
+				m.queueIDs = append([]string(nil), pick.priorQueueIDs...)
+				m.playerState = pick.priorState
+				m.musicLast = pick.priorMusicLast
+				m.vibeAI.streamForID, m.vibeAI.streamForPos = pick.priorStreamForID, pick.priorStreamForPos
+				m.qGen = pick.priorQGen
+				m.queueSetGen = pick.priorQueueSetGen
+				m.stateGenFloor = pick.priorStateGenFloor
+			}
 			op.done = func() tea.Cmd {
 				var cmds []tea.Cmd
 				if pop.done != nil {
@@ -1623,11 +1752,15 @@ func (m *Model) vibeAIFlushPending() tea.Cmd {
 		} else {
 			op.done = replay
 		}
-		cmds = append(cmds, m.enqueueQueueOp(op))
+		flushCmd := m.enqueueQueueOp(op)
+		if replayGen != nil {
+			*replayGen = m.musicPlayGen
+		}
+		cmds = append(cmds, flushCmd)
 	} else if pick != nil {
 		m.vibeAI.pickSetHeld = false
 		pop := pick.op
-		cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSet, tracks: pop.tracks, stageCards: pop.stageCards, done: pop.done, failCmd: pop.failCmd, replay: true}))
+		cmds = append(cmds, m.enqueueQueueOp(queueOp{kind: queueSet, tracks: pop.tracks, stageCards: pop.stageCards, swap: pop.swap, drop: pop.drop, done: pop.done, failCmd: pop.failCmd, replay: true}))
 	}
 	if gather != nil {
 		gop := gather.op

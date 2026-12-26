@@ -127,7 +127,6 @@ func (m *Model) vibeAISubmit(msg VibeAISubmitMsg) tea.Cmd {
 		}
 		return m.vibeAITurnCmd(msg.Text, true, false)
 	}
-	m.userSerial++
 	if r.gather != nil {
 		if r.staged != nil && !r.stagedInflight {
 			r.staged = nil
@@ -402,6 +401,7 @@ func (m *Model) adoptGather(run *vibeAIRun) tea.Cmd {
 	m.vibeAIP.m.NextClear()
 	m.vibeAIP.m.NextFreshClear()
 	m.vibeAIP.m.SetNotice(fmt.Sprintf(stage.Tr("новый поток: «%s»", "new stream: \"%s\""), run.reqText))
+	m.vibeAIP.m.ClearLaterQuestion()
 	if run.later != nil {
 		m.vibeAIP.m.AskLater(*run.later)
 	}
@@ -470,27 +470,4 @@ func (m *Model) gatherSaved(msg vibeAISavedMsg) tea.Cmd {
 		}
 	}
 	return tea.Batch(cmds...)
-}
-
-// portionPlayedOpen reports whether the intro portion's first pick is
-// confirmed playing and its rest has not landed yet: the stage queue may
-// hold picks the host queue does not have yet, and a sync must not shrink it.
-func (m *Model) portionPlayedOpen() bool {
-	r := m.vibeAI
-	if r == nil || !r.playedPick || r.portionLanded {
-		return false
-	}
-	cards := m.vibeAIP.m.st.QueueTracks()
-	if len(cards) == 0 {
-		cards = m.vibeAIP.m.st.PortionTracks()
-	}
-	if len(cards) < len(m.queueIDs) {
-		return false
-	}
-	for i, id := range m.queueIDs {
-		if cards[i].Key() != id {
-			return false
-		}
-	}
-	return m.queueTracks != nil
 }

@@ -652,7 +652,7 @@ func (m *Model) syncStageNow() bool {
 	key := PlaybackID(*s.Track)
 	if idx := m.currentQueueIndex(s); idx >= 0 && len(m.queueTracks) > 0 {
 		changed := false
-		if !st.QueueKeysMatch(m.queueIDs) && !m.portionPlayedOpen() {
+		if !st.QueueKeysMatch(m.queueIDs) {
 			cards := m.musicStageTracks(m.queueTracks, nil)
 			prev := st.QueueTracks()
 			if len(prev) == 0 {

@@ -42,13 +42,16 @@ type stageScreen struct {
 	needsArt   map[string]bool   // drawn keys waiting for their artwork URL
 	artTries   map[string]int    // failed fetches per key, bounding the automatic retry
 
-	minus    *minusGesture    // an outstanding minus gesture, captured at keypress against its run and track
-	askRun   *vibeAIRun       // the run whose warm-up question is on screen, if not the live one
-	initErr  string           // launch error the scene shows on the next tick
-	lastErr  string           // host error already shown in the player, so a new one toasts once
-	notice   *UpdateNoticeMsg // update word waiting for the player page to land on
-	quit     bool             // the scene asked to leave the program; the tick chain stops
-	inflight int              // cover fetches started and not yet answered
+	minus        *minusGesture // an outstanding minus gesture, captured at keypress against its run and track
+	askRun       *vibeAIRun    // the run whose warm-up question is on screen, if not the live one
+	laterRun     *vibeAIRun
+	laterSession int
+	laterQ       *vibeai.Question
+	initErr      string           // launch error the scene shows on the next tick
+	lastErr      string           // host error already shown in the player, so a new one toasts once
+	notice       *UpdateNoticeMsg // update word waiting for the player page to land on
+	quit         bool             // the scene asked to leave the program; the tick chain stops
+	inflight     int              // cover fetches started and not yet answered
 }
 
 type stageCover struct{ key, url string }
@@ -138,6 +141,13 @@ func (s *stageScreen) Ask(qs []vibeai.Question) {
 
 func (s *stageScreen) AskLater(q vibeai.Question) {
 	s.st.AskLater(stageQuestion(q))
+	s.laterRun, s.laterSession, s.laterQ = s.host.vibeAI, 0, nil
+	if s.laterRun != nil {
+		s.laterSession = s.laterRun.session
+		if s.laterRun.later != nil && s.laterRun.later.Question == q.Question {
+			s.laterQ = s.laterRun.later
+		}
+	}
 	for _, t := range q.Tracks {
 		s.wantCover(t)
 	}
@@ -178,13 +188,17 @@ type minusGesture struct {
 	settled bool
 }
 
+func (s *stageScreen) ClearLaterQuestion() {
+	s.st.ClearLater()
+	s.laterRun, s.laterSession, s.laterQ = nil, 0, nil
+}
+
 func (s *stageScreen) SetPortionCards(cards []stage.Track) { s.st.SetPortion(cards) }
 func (s *stageScreen) SetPortionPlayed()                   { s.st.SetPortionPlayed() }
 func (s *stageScreen) ClearPortionPlayed()                 { s.st.ClearPortionPlayed() }
 func (s *stageScreen) OpenPortionCards(cards []stage.Track) {
 	s.st.OpenPortionCards(cards)
 }
-func (s *stageScreen) AppendQueueCards(cards []stage.Track) { s.st.AppendQueueCards(cards) }
 
 func (s *stageScreen) NextPick(t vibeai.Track) {
 	s.st.NextPick(stageTrack(t, ""))
@@ -306,7 +320,7 @@ func (s *stageScreen) act(a stage.Action) {
 		}
 		s.out = append(s.out, VibeAISubmitMsg{Text: a.Text})
 	case stage.LaterPick:
-		s.out = append(s.out, VibeAILaterMsg{Raw: strconv.Itoa(a.N)})
+		s.out = append(s.out, VibeAILaterMsg{Raw: strconv.Itoa(a.N), Run: s.laterRun, Session: s.laterSession, Q: s.laterQ})
 	case stage.Rate:
 		if !a.Up && s.minus != nil {
 			gest := s.minus

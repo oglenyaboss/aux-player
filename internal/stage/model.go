@@ -796,6 +796,16 @@ func (m *Model) PlaylistSaved(line string) {
 	}
 }
 
+func (m *Model) ClearLater() {
+	var kept []*toast
+	for _, t := range m.toasts {
+		if t.q == nil {
+			kept = append(kept, t)
+		}
+	}
+	m.toasts = kept
+}
+
 // AskLater pops a toast question; a newer question replaces an unanswered one;
 // an unanswered question leaves after 45 s.
 func (m *Model) AskLater(q Question) {
