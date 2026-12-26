@@ -496,7 +496,7 @@ func TestPaletteSpace(t *testing.T) {
 }
 
 // F1: the keycap is " key " on its own background, then one plain space and the
-// label in the dim color: no cap background beyond the cap.
+// label: no cap background beyond the cap, and the label reads at WCAG 4.5.
 func TestPaletteKeycapCells(t *testing.T) {
 	m, r := paletteSetup(t, 160, 45, "palette")
 	m.JumpPlay(threeTracks(), 0, 0)
@@ -517,7 +517,7 @@ func TestPaletteKeycapCells(t *testing.T) {
 	if x < 0 {
 		t.Fatalf("no enter keycap in the bar:\n%s", stripANSI(m.View()))
 	}
-	capBg := m.th.a1.mul(0.35)
+	_, capBg := capColors(m.th)
 	for _, d := range []int{-1, 1} {
 		if c := f.at(x+d, y); c == nil || c.bg != capBg {
 			t.Errorf("cell %+d of the cap is not on the cap background", d)
@@ -535,8 +535,15 @@ func TestPaletteKeycapCells(t *testing.T) {
 			t.Errorf("cell %+d = %q, want %q", d, string(c.ch), want)
 		}
 	}
-	if c := f.at(x+3, y); c == nil || c.fg != m.th.dim {
-		t.Errorf("the label is not in the dim color")
+	c := f.at(x+3, y)
+	if c == nil {
+		t.Fatal("the label cell is off the frame")
+	}
+	if got := legibilityContrast(c.fg, c.bg); got < 4.5 {
+		t.Errorf("the label contrast %.2f < 4.5", got)
+	}
+	if ratioOf(lumWCAG(m.th.dim), lumWCAG(c.bg)) >= 4.6 && c.fg != m.th.dim {
+		t.Errorf("the label was lifted though dim already read legible")
 	}
 	if got := rowText(f, y, x+3, 4); got != "play" {
 		t.Errorf("label = %q, want play", got)
@@ -961,7 +968,7 @@ func TestPaletteBarPerMode(t *testing.T) {
 	m.Key("m", "m")
 	steps(m, 0.2)
 	frame := stripANSI(m.View())
-	for _, s := range []string{"open", "actions", "agent", "back"} {
+	for _, s := range []string{"open", "actions", "agent"} {
 		if !strings.Contains(frame, s) {
 			t.Errorf("the music bar has no %q:\n%s", s, frame)
 		}

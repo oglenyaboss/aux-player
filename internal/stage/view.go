@@ -167,6 +167,19 @@ func (m *Model) logoColor(tx, x0, x1 float64) col {
 	return m.th.a1.lerp(m.th.a2, 0.25).lerp(white, 0.8*boost)
 }
 
+func (m *Model) dimOn(f *fb, x, y, n int) col {
+	var bgs []col
+	for i := range n {
+		if c := f.at(x+i, y); c != nil {
+			bgs = append(bgs, c.bg)
+		}
+	}
+	if len(bgs) == 0 {
+		return m.th.dim
+	}
+	return fitOnWCAG(m.th.dim, bgs...)
+}
+
 func (m *Model) drawIntro(f *fb) {
 	x0, x1 := m.logoBounds()
 	ly := 0.0
@@ -186,14 +199,16 @@ func (m *Model) drawIntro(f *fb) {
 	}
 	cx := m.w / 2
 	tag := tr("скажи, что хочешь услышать", "say what you want to hear")
-	f.fade(cx-len([]rune(tag))/2, int(ly/2)+2, tag, m.th.dim, easeOut(prog(m.pt, 1.5, 0.8)), false)
+	tagX, tagY := cx-len([]rune(tag))/2, int(ly/2)+2
+	f.fade(tagX, tagY, tag, m.dimOn(f, tagX, tagY, len([]rune(tag))), easeOut(prog(m.pt, 1.5, 0.8)), false)
 
 	bx, by, bw := m.inputBox()
 	a := easeOut(prog(m.pt, 1.7, 0.7))
 	m.glowBox(f, bx, by, bw, 3, a)
 	f.fade(bx+2, by+1, "›", m.th.a1, a, true)
 	if len(m.input) == 0 {
-		f.fade(bx+4, by+1, tr("что хочется послушать?", "what do you feel like hearing?"), m.th.dim, a*0.8, false)
+		ph := tr("что хочется послушать?", "what do you feel like hearing?")
+		f.fade(bx+5, by+1, ph, m.dimOn(f, bx+5, by+1, len([]rune(ph))), a, false)
 	} else {
 		in := m.input
 		if over := len(in) - (bw - 7); over > 0 {
@@ -214,11 +229,12 @@ func (m *Model) drawIntro(f *fb) {
 		hint = tr("например: ", "e.g. ") + m.o.Example()
 	}
 	if hint = trunc(hint, m.w-6); hint != "" {
-		f.fade(cx-len([]rune(hint))/2, by+4, hint, m.th.dim, a*0.6, false)
+		hx := cx - len([]rune(hint))/2
+		f.fade(hx, by+4, hint, m.dimOn(f, hx, by+4, len([]rune(hint))), a, false)
 	}
 	hint = "tab " + tr("музыка", "music") + " · ctrl+s " + tr("настройки", "settings")
 	hx := m.w - 3 - len([]rune(hint))
-	f.fade(hx, m.h-2, hint, m.th.dim, a*0.7, false)
+	f.fade(hx, m.h-2, hint, m.dimOn(f, hx, m.h-2, len([]rune(hint))), a, false)
 }
 
 func (m *Model) drawLaunch(f *fb) {
@@ -766,10 +782,11 @@ func (m *Model) drawPlay(f *fb) {
 			if idx == m.qsel {
 				f.put(x+5, y, '▸', m.th.a1)
 				f.textS(x+6, y, trunc(next.Title, pw-6), m.th.text, true, false)
+				f.text(x+6, y+1, trunc(next.Artist, pw-6), m.th.text)
 			} else {
 				f.fade(x+6, y, trunc(next.Title, pw-6), m.th.dim.lerp(m.th.text, 0.6*fade), easeOut(rp), false)
+				f.fade(x+6, y+1, trunc(next.Artist, pw-6), m.th.dim, rp*0.7*fade, false)
 			}
-			f.fade(x+6, y+1, trunc(next.Artist, pw-6), m.th.dim, rp*0.7*fade, false)
 			y += 2
 		}
 		if strip && y+1 < bottom {
@@ -1058,14 +1075,29 @@ func (m *Model) drawToasts(f *fb) {
 
 func (m *Model) drawHelp(f *fb) {
 	entries := m.frameEntries()
-	w := 30
+	w, captionW, labelW := 30, 0, 0
 	for _, e := range entries {
-		w = max(w, len([]rune(e.caption))+len([]rune(e.label))+13)
+		captionW = max(captionW, cellsWidth(e.caption))
+		labelW = max(labelW, cellsWidth(e.label))
 	}
+	w = max(w, captionW+labelW+7)
 	w = min(w, max(10, m.w-2))
-	h := len(entries) + 4
+	labelX := 3 + captionW + 2
+	h := min(len(entries)+4, max(1, m.h))
+	visible := len(entries)
+	if h < len(entries)+4 {
+		visible = max(1, h-4)
+	}
+	sel := max(0, min(m.helpSel, len(entries)-1))
+	off := 0
+	if sel >= visible {
+		off = sel - visible + 1
+	}
+	off = max(0, min(off, max(0, len(entries)-visible)))
 	x, y := (m.w-w)/2, max(0, (m.h-h)/2)
 	bg := m.th.bg.lerp(m.th.text, 0.06)
+	hlBg := bg.lerp(m.th.a1, 0.08)
+	captionFg := fitOn(m.th.a1, bg, hlBg)
 	for yy := y; yy < y+h && yy < f.h; yy++ {
 		for xx := x; xx < x+w; xx++ {
 			if p := f.at(xx, yy); p != nil {
@@ -1074,16 +1106,17 @@ func (m *Model) drawHelp(f *fb) {
 		}
 	}
 	m.glowBox(f, x, y, w, h, 1)
-	for i, e := range entries {
-		if i == m.helpSel {
+	for vi := 0; vi < visible && off+vi < len(entries); vi++ {
+		i, e, yy := off+vi, entries[off+vi], y+2+vi
+		if i == sel {
 			for xx := x + 1; xx < x+w-1; xx++ {
-				if p := f.at(xx, y+2+i); p != nil && !p.pix {
-					p.bg = p.bg.lerp(m.th.a1, 0.18)
+				if p := f.at(xx, yy); p != nil && !p.pix {
+					p.bg = hlBg
 				}
 			}
 		}
-		f.textS(x+3, y+2+i, e.caption, m.th.a1, true, false)
-		f.text(x+12, y+2+i, trunc(e.label, max(1, w-14)), m.th.text)
+		f.textS(x+3, yy, e.caption, captionFg, true, false)
+		f.text(x+labelX, yy, trunc(e.label, max(1, w-labelX-2)), m.th.text)
 	}
 }
 

@@ -296,7 +296,7 @@ func TestPaletteQueueKey(t *testing.T) {
 	}
 }
 
-// A8: the bar offers ctrl+e on a song and drops tab before it.
+// A8: the palette bar carries exactly the applicable four caps.
 func TestPaletteQueueCap(t *testing.T) {
 	m, r := paletteRU(t, 160, 45)
 	m.JumpPlay(threeTracks(), 0, 0)
@@ -306,7 +306,10 @@ func TestPaletteQueueCap(t *testing.T) {
 	m.MusicRows(mlLastLoad(t, r).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
 	steps(m, 0.1)
 	frame := stripANSI(m.View())
-	for _, want := range []string{"ctrl+e", "в очередь"} {
+	if strings.Contains(frame, "ctrl+e") {
+		t.Errorf("the bar of a song still offers ctrl+e:\n%s", frame)
+	}
+	for _, want := range []string{"ctrl+n", "ctrl+k", "tab"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("the bar of a song has no %q:\n%s", want, frame)
 		}
@@ -320,11 +323,13 @@ func TestPaletteQueueCap(t *testing.T) {
 	m2.MusicRows(mlLastLoad(t, r2).Gen, []MusicItem{musicSong("s1", "Alpha", "One", 200)}, "")
 	steps(m2, 0.1)
 	frame = stripANSI(m2.View())
-	if !strings.Contains(frame, "ctrl+e") {
-		t.Errorf("the narrow bar lost ctrl+e:\n%s", frame)
+	if !strings.Contains(frame, "tab") {
+		t.Errorf("the narrow bar lost tab:\n%s", frame)
 	}
-	if strings.Contains(frame, "tab") {
-		t.Errorf("the narrow bar dropped ctrl+e before tab:\n%s", frame)
+	for _, gone := range []string{"ctrl+f", "ctrl+l", "ctrl+s"} {
+		if strings.Contains(frame, gone) {
+			t.Errorf("the narrow bar kept %q:\n%s", gone, frame)
+		}
 	}
 }
 

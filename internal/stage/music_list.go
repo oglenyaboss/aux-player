@@ -1713,7 +1713,8 @@ func (m *Model) mlDrawInput(f *fb, x, y, w int) {
 			}
 		}
 		f.fade(qx+2, y, "▎", m.th.a1, 0.35+0.65*(0.5+0.5*math.Sin(m.t*6)), false)
-		f.text(qx+3, y, trunc(placeholder, room-2), m.th.dim)
+		ph := trunc(placeholder, room-2)
+		f.text(qx+3, y, ph, m.dimOn(f, qx+3, y, len([]rune(ph))))
 	} else {
 		f.text(qx+2, y, string(shown), m.th.text)
 		if cx := qx + 2 + len(shown); cx < x+w-crumbW-1 {
@@ -1736,25 +1737,31 @@ func (m *Model) mlDrawBar(f *fb, x, y, w int) {
 	if n := len([]rune(m.mlBarText())) + 2; n > barText {
 		barText = n
 	}
-	for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+n", "ctrl+e", "ctrl+k", "esc"} {
-		if mlCapsWidth(caps) <= w-barText {
-			break
+	if m.w < 120 || m.musicStyle() != musicStylePalette {
+		for _, drop := range []string{"ctrl+f", "ctrl+l", "ctrl+s", "tab", "ctrl+k", "ctrl+n"} {
+			if mlCapsWidth(caps) <= w-barText {
+				break
+			}
+			caps = mlDropCap(caps, drop)
 		}
-		caps = mlDropCap(caps, drop)
-	}
-	if len(caps) > 1 && mlCapsWidth(caps) > w-barText {
-		caps = caps[:1]
+		if len(caps) > 1 && mlCapsWidth(caps) > w-barText {
+			caps = caps[:1]
+		}
 	}
 	cw := mlCapsWidth(caps)
 	if room := w - cw - 2; room > 0 {
-		f.text(x, y, trunc(m.mlBarText(), room), m.th.dim)
+		fg := m.th.dim
+		if c := f.at(x, y); c != nil {
+			fg = fitOnWCAG(m.th.dim, c.bg)
+		}
+		f.text(x, y, trunc(m.mlBarText(), room), fg)
 	}
 	cx := x + w - cw
 	for i, c := range caps {
 		if i > 0 {
 			cx += 2
 		}
-		cx += m.mlCap(f, cx, y, c[0], c[1])
+		cx += m.mlCapFit(f, cx, y, c[0], c[1], true)
 	}
 }
 
@@ -1784,16 +1791,125 @@ func mlDropCap(caps [][2]string, key string) [][2]string {
 	return out
 }
 
+func lumWCAG(c col) float64 {
+	lin := func(v float64) float64 {
+		v = clamp01(v)
+		if v <= 0.04045 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.r) + 0.7152*lin(c.g) + 0.0722*lin(c.b)
+}
+
+func ratioOf(la, lb float64) float64 {
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05)
+}
+
+func pairOK(fg, bg col) bool {
+	return ratioOf(lumWCAG(fg), lumWCAG(bg)) >= 4.6 && ratioOf(fg.lum(), bg.lum()) >= 4.6
+}
+
+func capColors(th theme) (fg, bg col) {
+	fg, bg = th.text, th.a1.mul(0.35)
+	for !pairOK(fg, bg) {
+		bg = bg.mul(0.85)
+		if bg.lum() < 0.01 {
+			fg = white
+		}
+	}
+	return fg, bg
+}
+
+func fitOn(fg col, bgs ...col) col {
+	ok := func(c col) bool {
+		for _, bg := range bgs {
+			if !pairOK(c, bg) {
+				return false
+			}
+		}
+		return true
+	}
+	if ok(fg) {
+		return fg
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(white, min(k, 1))) {
+			return fg.lerp(white, min(k, 1))
+		}
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(col{}, min(k, 1))) {
+			return fg.lerp(col{}, min(k, 1))
+		}
+	}
+	return fg
+}
+
+func fitOnWCAG(fg col, bgs ...col) col {
+	ok := func(c col) bool {
+		for _, bg := range bgs {
+			if ratioOf(lumWCAG(c), lumWCAG(bg)) < 4.6 {
+				return false
+			}
+		}
+		return true
+	}
+	if ok(fg) {
+		return fg
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(white, min(k, 1))) {
+			return fg.lerp(white, min(k, 1))
+		}
+	}
+	for k := 0.1; k <= 1; k += 0.1 {
+		if ok(fg.lerp(col{}, min(k, 1))) {
+			return fg.lerp(col{}, min(k, 1))
+		}
+	}
+	best, bestScore := fg, -1.0
+	for _, c := range []col{white, {}} {
+		score := math.Inf(1)
+		for _, bg := range bgs {
+			score = min(score, ratioOf(lumWCAG(c), lumWCAG(bg)))
+		}
+		if score > bestScore {
+			best, bestScore = c, score
+		}
+	}
+	return best
+}
+
 // mlCap draws " key " on the cap background and the label after one plain space.
 func (m *Model) mlCap(f *fb, x, y int, key, label string) int {
-	bg := m.th.a1.mul(0.35)
+	return m.mlCapFit(f, x, y, key, label, false)
+}
+
+func (m *Model) mlCapFit(f *fb, x, y int, key, label string, fitLabel bool) int {
+	fg, bg := capColors(m.th)
 	for i, r := range []rune(" " + key + " ") {
 		if c := f.at(x+i, y); c != nil {
-			c.ch, c.fg, c.bg, c.pix, c.bold, c.ital = r, m.th.text, bg, false, false, false
+			c.ch, c.fg, c.bg, c.pix, c.bold, c.ital = r, fg, bg, false, false, false
 		}
 	}
 	n := len([]rune(key)) + 2
-	f.text(x+n+1, y, label, m.th.dim)
+	labelFg := m.th.dim
+	if fitLabel {
+		var bgs []col
+		for i := range len([]rune(label)) {
+			if c := f.at(x+n+1+i, y); c != nil {
+				bgs = append(bgs, c.bg)
+			}
+		}
+		if len(bgs) > 0 {
+			labelFg = fitOnWCAG(m.th.dim, bgs...)
+		}
+	}
+	f.text(x+n+1, y, label, labelFg)
 	return n + 1 + len([]rune(label))
 }
 
@@ -1844,26 +1960,20 @@ func (m *Model) mlBarCaps() [][2]string {
 	default:
 		caps = append(caps, [2]string{"↵", tr("играть", "play")})
 	}
-	if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind == MusicSong {
+	if m.musicStyle() == musicStylePalette {
+		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
+			caps = append(caps,
+				[2]string{"ctrl+n", tr("следующим", "next")},
+			)
+		}
+		caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})
+		caps = append(caps, [2]string{"tab", tr("агент", "agent")})
+	} else if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind == MusicSong {
 		caps = append(caps,
 			[2]string{"ctrl+l", tr("библиотека", "library")},
 			[2]string{"ctrl+f", tr("Favorites", "Favorites")},
 		)
 	}
-	if m.musicStyle() == musicStylePalette {
-		if ok && (l.kind == mlSong || l.kind == mlTile) && l.it.Unplayable == "" && l.it.Kind != MusicArtist {
-			caps = append(caps,
-				[2]string{"ctrl+n", tr("следующим", "next")},
-				[2]string{"ctrl+e", tr("в очередь", "queue")},
-			)
-		}
-		if !ok || l.kind != mlMore {
-			caps = append(caps, [2]string{"ctrl+k", tr("действия", "actions")})
-		}
-		caps = append(caps, [2]string{"ctrl+s", tr("настройки", "settings")})
-		caps = append(caps, [2]string{"tab", tr("агент", "agent")})
-	}
-	caps = append(caps, [2]string{"esc", tr("назад", "back")})
 	return caps
 }
 

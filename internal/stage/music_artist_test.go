@@ -200,7 +200,7 @@ func TestArtistSceneShelvesAndPortrait(t *testing.T) {
 	mlEnterArtist(t, m, r, mlArtistRows())
 
 	frame := stripANSI(m.View())
-	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "плейлисты артиста", "лучшие альбомы", "последний релиз", "ctrl+k", "назад"} {
+	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "плейлисты артиста", "лучшие альбомы", "последний релиз", "ctrl+k", "ctrl+n"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("the scene loses %q:\n%s", want, frame)
 		}
@@ -330,7 +330,7 @@ func TestArtistSceneMissingShelvesAndScroll(t *testing.T) {
 	mlSelectArtistRow(t, narrow, ArtistAlbums, "1699712635")
 	steps(narrow, 0.3)
 	frame = stripANSI(narrow.View())
-	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "лучшие песни", "альбомы", "ctrl+k", "назад"} {
+	for _, want := range []string{"Travis Scott", "Hip-Hop/Rap", "лучшие песни", "альбомы", "ctrl+k", "ctrl+n"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("the narrow scene loses %q:\n%s", want, frame)
 		}
