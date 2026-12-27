@@ -8,7 +8,7 @@ Issues and PRs go to `oglenyaboss/aux-player` only. The `upstream` remote (`simo
 
 ## Checks
 
-`lefthook run pre-push --all-files` is the full local gate, the same one a push runs. Run it before merging a branch into main and put it in the `Check:` line of a worker brief, so lint findings get fixed on the branch that made them.
+Use a fast, targeted test in each worker brief’s `Check:` line. Run the full gate (`lefthook run pre-push --all-files`) before pushing and before merging into main, not in each worker iteration.
 
 ## Picker agent
 
