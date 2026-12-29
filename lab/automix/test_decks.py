@@ -112,7 +112,15 @@ class DeckTest(unittest.TestCase):
         start, cut, resume = self.choices()["slam_cut"]
         self.assertEqual(start + len(cut) - resume, 8000)
 
-    def test_incoming_pickup_survives_the_cut(self):
+    def test_incoming_pickup_survives_the_crossfade(self):
+        self.fb["beats"] += .012
+        self.fb["downbeats"] = self.fb["beats"][::4]
+        self.sb["drums"][11, 0] = .42
+        start, cut, resume = self.choices()["slam_cut"]
+        self.assertEqual((start + len(cut), resume), (10000, 12))
+        self.assertAlmostEqual(cut[-1, 0], .42)
+
+    def test_short_pickup_does_not_shift_the_downbeat(self):
         self.fb["beats"] += .004
         self.fb["downbeats"] = self.fb["beats"][::4]
         start, cut, resume = self.choices()["slam_cut"]

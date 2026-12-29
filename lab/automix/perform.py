@@ -61,8 +61,10 @@ def main(argv=None):
                 or not os.path.isfile(args.b)):
             raise ValueError
         exit_s, cue_s, bpm = map(float, (args.exit_s, args.cue_s, args.bpm))
-        if not all(map(math.isfinite, (exit_s, cue_s, bpm))):
+        if not all(map(math.isfinite, (exit_s, cue_s))) or min(exit_s, cue_s) < 0:
             raise ValueError
+        score = importlib.import_module(f"{__package__}.score" if __package__ else "score")
+        score.validate(args.routine, bpm)
         beat = os.path.abspath(os.environ.get("AUX_AUTOMIX_BEAT_CKPT", ""))
         demucs = os.path.abspath(os.environ.get("AUX_AUTOMIX_DEMUCS_CKPT", ""))
         threads = int(os.environ.get("AUX_AUTOMIX_THREADS", "3"))
@@ -75,8 +77,6 @@ def main(argv=None):
     for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         os.environ.setdefault(key, "1")
     try:
-        score = importlib.import_module(
-            f"{__package__}.score" if __package__ else "score")
         repo = os.path.abspath(os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..", ".."))
         sys.path.insert(0, os.path.join(repo, "internal", "automix"))

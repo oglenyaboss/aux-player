@@ -157,11 +157,16 @@ class Performance(unittest.TestCase):
     def test_all_routines_keep_dry_context_and_b_position_at_odd_periods(self):
         self.a["mix"][:, 0] = np.arange(len(self.a["mix"])) / RATE
         self.b["mix"][:, 1] = -self.a["mix"][:, 0]
-        names = ("mashup", "tease", "fake_drop", "relay", "juggle", "roll",
-                 "slip", "brake", "scratch", "dub", "break", "pivot")
-        for name in names:
+        for name in score.ROUTINES:
             with self.subTest(name=name):
                 y = score.render(name, self.a, self.b, 6, 1, 122)
                 self.assertEqual(len(y), 17 * RATE)
                 np.testing.assert_array_equal(y[:2 * RATE], self.a["mix"][:2 * RATE])
                 np.testing.assert_array_equal(y[10 * RATE:], self.b["mix"][5 * RATE:])
+
+    def test_exact_eight_beat_windows_at_128_bpm(self):
+        for name, end, start in (("brake", 3.75, 0), ("brake", 4, 8.25),
+                                 ("mashup", 8.25, 0)):
+            with self.subTest(name=name, end=end):
+                y = score.render(name, self.a, self.b, end, start, 128)
+                self.assertEqual(len(y), round((12 + end - start) * RATE))

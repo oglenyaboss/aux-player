@@ -8,20 +8,30 @@ else:
     from decks import _fade
 
 
+ROUTINES = ("mashup", "tease", "fake_drop", "relay", "juggle", "roll",
+            "slip", "brake", "scratch", "dub", "break", "pivot")
+
+
+def validate(name, bpm):
+    if name not in ROUTINES or not 60 <= bpm <= 200:
+        raise ValueError("Check routine and tempo (60–200 BPM)")
+
+
 def render(name, a, b, exit_s, cue_s, bpm):
-    if not (60 <= bpm <= 200 and 0 <= exit_s <= len(a["mix"]) / SR
-            and 0 <= cue_s <= len(b["mix"]) / SR):
-        raise ValueError("Check the two cues and tempo (60–200 BPM)")
+    validate(name, bpm)
+    if not (0 <= exit_s <= len(a["mix"]) / SR and 0 <= cue_s <= len(b["mix"]) / SR):
+        raise ValueError("Cues outside the windows")
     cut, cue = round(exit_s * SR), round(cue_s * SR)
     beat = round(60 * SR / bpm)
     bar = 4 * beat
-    if cut < 2 * bar or cue + 2 * bar > len(b["mix"]):
+    span = round(8 * 60 * SR / bpm)
+    if cut < span or cue + span > len(b["mix"]):
         raise ValueError("Need eight beats before exit and after cue")
 
     mix = np.vstack((a["mix"][:cut], b["mix"][cue:]))
-    left = mix[cut - 2 * bar:cut]
-    right = mix[cut:cut + 2 * bar]
-    voice = b["vocals"][cue:cue + 2 * bar]
+    left = mix[cut - span:cut]
+    right = mix[cut:cut + span]
+    voice = b["vocals"][cue:cue + span]
     bed = right - voice
     edge = round(.005 * SR)
     up = _fade(edge, 0, edge - 1)
@@ -37,15 +47,15 @@ def render(name, a, b, exit_s, cue_s, bpm):
         return y
 
     if name == "mashup":
-        lead = a["vocals"][cut:cut + 2 * bar]
-        if len(lead) < 2 * bar:
+        lead = a["vocals"][cut:cut + span]
+        if len(lead) < span:
             raise ValueError("Need eight beats of A after exit")
         left[-edge:] += up * (a["vocals"][cut - edge:cut] - left[-edge:])
-        right += (lead - voice) * (1 - _fade(len(right), 2 * bar - beat // 4, 2 * bar - 1))
+        right += (lead - voice) * (1 - _fade(len(right), span - beat // 4, span - 1))
         right[:edge] -= bed[:edge] * (1 - up)
         return mix
     elif name == "tease":
-        outgoing = a["vocals"][cut - 2 * bar:cut]
+        outgoing = a["vocals"][cut - span:cut]
         for start, n in ((2 * beat, 2 * beat), (5 * beat, beat)):
             slot = slice(start, start + n)
             left[slot] += edges(voice[:n] - outgoing[slot])
@@ -110,8 +120,6 @@ def render(name, a, b, exit_s, cue_s, bpm):
         change = _fade(n, 0, n - 1)
         left[-n:] -= change * a["drums"][cut - n:cut]
         left[-n:] += (.35 + .65 * change) * np.tile(pulse, (6, 1))
-    else:
-        raise ValueError("Unknown routine")
 
     left[-edge:] *= 1 - up
     right[:edge] *= up

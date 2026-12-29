@@ -1,3 +1,4 @@
+import importlib
 import io
 import os
 import sys
@@ -69,7 +70,7 @@ class MainTest(unittest.TestCase):
             code = perform.main(argv)
         return code, stderr.getvalue()
 
-    def run_mocked(self, outcome, frames=(1000, 800)):
+    def run_mocked(self, outcome, frames=(1000, 800), routine="roll", cue="2.5", bpm="126"):
         sources = []
         for name, count, value in (("a.wav", frames[0], .1), ("b.wav", frames[1], .2)):
             source = self.root / name
@@ -79,7 +80,7 @@ class MainTest(unittest.TestCase):
         worker.load_models.return_value = object()
         worker.analyze_heavy.side_effect = lambda path, rate, side, req, workdir, models, timings: (
             {}, {name: np.zeros((2, req["total_samples"])) for name in STEMS}, {})
-        score = Mock()
+        score = Mock(wraps=importlib.import_module(SCORE_NAME))
         if isinstance(outcome, Exception):
             score.render.side_effect = outcome
         else:
@@ -90,7 +91,7 @@ class MainTest(unittest.TestCase):
         modules = {"automix_worker": worker, SCORE_NAME: score}
         stderr = io.StringIO()
         argv = [str(sources[0]), str(sources[1]), str(self.out),
-                "myroutine", "1.5", "2.5", "126"]
+                routine, "1.5", cue, bpm]
         with (patch.dict(os.environ, env), patch.object(sys, "path", sys.path.copy()),
               patch.dict(sys.modules, modules),
               redirect_stdout(io.StringIO()), redirect_stderr(stderr)):
@@ -115,21 +116,20 @@ class MainTest(unittest.TestCase):
 
     def test_existing_output_rejected_first(self):
         self.out.mkdir()
-        code, stderr = self.run_main(
-            [str(self.root / "a.wav"), str(self.root / "b.wav"), str(self.out),
-             "routine", "1", "2", "120"])
-        self.assertNotEqual(code, 0)
+        code, stderr, worker, _, _ = self.run_mocked(None)
+        self.assertEqual(code, 2)
+        worker.load_models.assert_not_called()
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertNotIn(str(self.root), stderr)
 
-    def test_nonfinite_values_no_output(self):
-        source = self.root / "a.wav"
-        sf.write(source, np.full((10, 2), .1), 44100)
-        for bad in ("nan", "inf", "-inf"):
-            code, _ = self.run_main(
-                [str(source), str(source), str(self.out), "routine", "1", bad, "120"])
-            self.assertNotEqual(code, 0)
-            self.assertFalse(self.out.exists())
+    def test_bad_arguments_refused_before_analysis(self):
+        for args in ({"cue": "nan"}, {"cue": "inf"}, {"cue": "-inf"},
+                     {"bpm": "210"}, {"routine": "typo"}):
+            with self.subTest(args=args):
+                code, _, worker, _, _ = self.run_mocked(None, **args)
+                self.assertEqual(code, 2)
+                worker.load_models.assert_not_called()
+                self.assertFalse(self.out.exists())
 
     def test_render_flow(self):
         code, stderr, worker, score, sources = self.run_mocked(
@@ -149,7 +149,7 @@ class MainTest(unittest.TestCase):
             self.assertEqual(req["total_samples"], frames)
         score.render.assert_called_once()
         name, side_a, side_b, exit_s, cue_s, bpm = score.render.call_args.args
-        self.assertEqual((name, exit_s, cue_s, bpm), ("myroutine", 1.5, 2.5, 126.0))
+        self.assertEqual((name, exit_s, cue_s, bpm), ("roll", 1.5, 2.5, 126.0))
         self.assertEqual(side_a["mix"].shape, (1000, 2))
         self.assertEqual(side_b["mix"].shape, (800, 2))
         for side, frames in ((side_a, 1000), (side_b, 800)):
