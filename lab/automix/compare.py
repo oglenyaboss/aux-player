@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 import collections
+import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,25 @@ def short_error(exc):
     return lines[0][:300]
 
 
+def write_blind(out, excerpts):
+    import numpy as np
+    import soundfile as sf
+
+    peak = max(np.max(np.abs(audio)) for _, audio, _ in excerpts)
+    gain = min(1.0, .95 / max(peak, 1e-9))
+    random.SystemRandom().shuffle(excerpts)
+    os.mkdir(out, 0o700)
+    key = {}
+    for i, (recipe, audio, frames) in enumerate(excerpts, 1):
+        name = f"{i:02d}.wav"
+        sf.write(os.path.join(out, name), audio * gain, SR, subtype="PCM_16")
+        key[name] = {"recipe": recipe, "bridge_frames": frames}
+    with open(os.path.join(out, "key.json"), "w", encoding="utf-8") as f:
+        json.dump(key, f, indent=2)
+        f.write("\n")
+    print(f"{len(key)} blind excerpts. Listen in order, then reveal with key.json.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Offline A/B listening comparison: reference DSP vs player worker "
@@ -60,6 +81,8 @@ def main():
     parser.add_argument("a", help="first local audio file, its last up-to-28 s tail is used")
     parser.add_argument("b", help="second local audio file, its first up-to-28 s head is used")
     parser.add_argument("out", help="new output directory, must not already exist")
+    parser.add_argument("--decks", action="store_true",
+                        help="instead, compare the player with eligible DJ transitions in blind order")
     args = parser.parse_args()
 
     if os.path.lexists(args.out):
@@ -101,7 +124,13 @@ def main():
     sys.path.insert(0, os.path.join(repo, "internal", "automix"))
     sys.path.insert(0, os.path.join(repo, "docs", "research"))
     import automix_worker as worker
-    import automix_reference as reference
+    if args.decks:
+        if __package__:
+            from . import decks
+        else:
+            import decks
+    else:
+        import automix_reference as reference
 
     def track(feat, stems, dry):
         intro = float(feat.get("intro_end") or 0.0)
@@ -186,7 +215,8 @@ def main():
         try:
             resp = worker.run_bridge(req)
         except Exception as exc:
-            player_error = short_error(exc)
+            if not (args.decks and isinstance(exc, worker.RenderRefusal)):
+                player_error = short_error(exc)
         finally:
             worker.analyze_heavy = original_analyze
 
@@ -205,6 +235,28 @@ def main():
                 results["player"] = (excerpt, str(resp["recipe"]), len(bridge))
             except Exception as exc:
                 player_error = short_error(exc)
+
+        if args.decks:
+            if player_error:
+                print("player failed: %s" % player_error, file=sys.stderr)
+                return 1
+            if resp is None:
+                gapless = np.vstack((dry_a[-PAD_FRAMES:], dry_b[:PAD_FRAMES]))
+                results["player"] = (gapless, "gapless", 0)
+            baseline, recipe, frames = results["player"]
+            excerpts = [("player:" + recipe, baseline, frames)]
+            fa, sa = captured["tail"]
+            fb, sb = captured["head"]
+            choices = decks.deck_choices(dry_a, dry_b, fa, fb,
+                                         {k: np.asarray(v).T for k, v in sa.items()},
+                                         {k: np.asarray(v).T for k, v in sb.items()}, SR)
+            if not choices:
+                print("no eligible deck transitions for this pair", file=sys.stderr)
+                return 1
+            for name, (start, bridge, resume) in choices.items():
+                excerpts.append((name, assemble(dry_a, start, bridge, dry_b, resume), len(bridge)))
+            write_blind(output_dir, excerpts)
+            return 0
 
         try:
             track_a = track(captured["tail"][0], captured["tail"][1], dry_a)

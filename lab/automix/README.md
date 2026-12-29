@@ -62,7 +62,75 @@ of dry audio before the transition, the transition, and up to 4 s after
 prints the recipe, the transition duration (bridge frames only), the
 excerpt duration, and the excerpt peak.
 
-## How it works
+## Blind comparison with DJ transitions
+
+Use the same environment and two local files as above. Pick a pair with
+steady drums and similar tempos. Try an instrumental outro first.
+
+```sh
+out=$(mktemp -d)/blind
+"${AUX_AUTOMIX_PYTHON:-python3}" -B lab/automix/compare.py --decks A.wav B.wav "$out" &&
+  mpv --no-video --gapless-audio=no "$out"/*.wav
+```
+
+Rank the numbered excerpts before reading `"$out/key.json"`. Listen for a
+missing kick, a cut word, or two bass lines fighting. The key gives the
+recipe and bridge length in frames at 44.1 kHz. The order changes on each
+run. All excerpts use the same gain, reduced only if the loudest sample
+would exceed 0.95. Each has up to four seconds of context on either side.
+Only the excerpts and key remain in the private output directory.
+
+This mode compares the current player (`player:gapless` if the worker
+refuses the bridge) with each eligible transition instead of the reference:
+
+- `drum_swap` brings in B's drums for one bar under A, then hands off
+  the backing over the last beat.
+- `slam_cut` cuts on a downbeat with a 9 ms fade on each side when B
+  starts immediately, or a 9 ms crossfade before the hit when possible.
+- `bass_swap` blends the backing over two bars and trades bass in 60 ms
+  at the middle downbeat.
+
+Unlike Grid, these experiments may cue B up to six seconds in and end A
+up to twelve seconds early. They require two regular 4/4 bars on both
+sides. Blends allow at most 45 ms of drift on any beat. There is no time
+stretch. Stem levels help avoid cutting a vocal or mixing into a quiet
+bar, but cannot identify complete lyrics or compatible keys. If nothing
+qualifies, the tool exits nonzero without creating the output directory.
+No player setting or live transition changes.
+
+Run the lab tests with the worker interpreter and `ffmpeg` on `PATH`:
+
+```sh
+"${AUX_AUTOMIX_PYTHON:-python3}" -B -m unittest discover -s lab/automix
+```
+
+## Manual DJ routines
+
+Use the same worker interpreter, checkpoints and local files as for the
+offline comparison. Start with two level-matched excerpts at 120 BPM:
+
+```sh
+out=$(mktemp -d)/take
+"${AUX_AUTOMIX_PYTHON:-python3}" -B lab/automix/perform.py A.wav B.wav "$out" mashup 16 2 120 &&
+  mpv --no-video "$out/mix.wav"
+```
+
+The last four arguments are the [routine](../../docs/research/automix-performance.md#arrangements-to-try),
+A exit in seconds, B cue in seconds and edit tempo (60–200 BPM). Measure
+from the start of **each decoded window**: the last up to 28 seconds of A
+and the first up to 28 seconds of B. Leave eight beats before the exit
+and eight after the cue. For `mashup`, also leave eight beats of A after
+the exit. The example changes the backing at 16 s and hands the vocal
+to B at 20 s, when B is six seconds into its window.
+
+The worker separates the stems. You choose the pair, downbeats and
+tempo. BPM sets edit lengths, not playback speed. There is no automatic
+beat matching, key check or fallback. A missing vocal can mean silence.
+The new private directory contains one 44.1 kHz stereo PCM16 WAV from
+the start of A's window through the end of B's, with a single gain
+reduction if its peak would exceed 0.95. Nothing changes in the player.
+
+## How the default comparison works
 
 Each input must be an existing local file; it is passed to `ffmpeg` as
 an absolute path with `-nostdin` and `-protocol_whitelist file`, and
