@@ -62,7 +62,49 @@ of dry audio before the transition, the transition, and up to 4 s after
 prints the recipe, the transition duration (bridge frames only), the
 excerpt duration, and the excerpt peak.
 
-## How it works
+## Blind comparison with DJ transitions
+
+Use the same environment and two local files as above. Pick a pair with
+steady drums and similar tempos. Try an instrumental outro first.
+
+```sh
+out=$(mktemp -d)/blind
+"${AUX_AUTOMIX_PYTHON:-python3}" -B lab/automix/compare.py --decks A.wav B.wav "$out" &&
+  mpv --no-video --gapless-audio=no "$out"/*.wav
+```
+
+Rank the numbered excerpts before reading `"$out/key.json"`. Listen for a
+missing kick, a cut word, or two bass lines fighting. The key gives the
+recipe and bridge length in frames at 44.1 kHz. The order changes on each
+run. All excerpts use the same gain, reduced only if the loudest sample
+would exceed 0.95. Each has up to four seconds of context on either side.
+Only the excerpts and key remain in the private output directory.
+
+This mode compares the current player (`player:gapless` if the worker
+refuses the bridge) with each eligible transition instead of the reference:
+
+- `drum_swap` brings in B's drums for one bar under A, then hands off
+  the backing over the last beat.
+- `slam_cut` cuts on a downbeat with a 9 ms fade on each side when B
+  starts immediately, or a 9 ms crossfade before the hit when possible.
+- `bass_swap` blends the backing over two bars and trades bass in 60 ms
+  at the middle downbeat.
+
+Unlike Grid, these experiments may cue B up to six seconds in and end A
+up to twelve seconds early. They require two regular 4/4 bars on both
+sides. Blends allow at most 45 ms of drift on any beat. There is no time
+stretch. Stem levels help avoid cutting a vocal or mixing into a quiet
+bar, but cannot identify complete lyrics or compatible keys. If nothing
+qualifies, the tool exits nonzero without creating the output directory.
+No player setting or live transition changes.
+
+Run the lab tests with the worker interpreter and `ffmpeg` on `PATH`:
+
+```sh
+"${AUX_AUTOMIX_PYTHON:-python3}" -B -m unittest discover -s lab/automix
+```
+
+## How the default comparison works
 
 Each input must be an existing local file; it is passed to `ffmpeg` as
 an absolute path with `-nostdin` and `-protocol_whitelist file`, and
