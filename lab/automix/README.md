@@ -104,6 +104,32 @@ Run the lab tests with the worker interpreter and `ffmpeg` on `PATH`:
 "${AUX_AUTOMIX_PYTHON:-python3}" -B -m unittest discover -s lab/automix
 ```
 
+## Manual DJ routines
+
+Use the same worker interpreter, checkpoints and local files as for the
+offline comparison. Start with two level-matched excerpts at 120 BPM:
+
+```sh
+out=$(mktemp -d)/take
+"${AUX_AUTOMIX_PYTHON:-python3}" -B lab/automix/perform.py A.wav B.wav "$out" mashup 16 2 120 &&
+  mpv --no-video "$out/mix.wav"
+```
+
+The last four arguments are the [routine](../../docs/research/automix-performance.md#arrangements-to-try),
+A exit in seconds, B cue in seconds and edit tempo (60–200 BPM). Measure
+from the start of **each decoded window**: the last up to 28 seconds of A
+and the first up to 28 seconds of B. Leave eight beats before the exit
+and eight after the cue. For `mashup`, also leave eight beats of A after
+the exit. The example changes the backing at 16 s and hands the vocal
+to B at 20 s, when B is six seconds into its window.
+
+The worker separates the stems. You choose the pair, downbeats and
+tempo. BPM sets edit lengths, not playback speed. There is no automatic
+beat matching, key check or fallback. A missing vocal can mean silence.
+The new private directory contains one 44.1 kHz stereo PCM16 WAV from
+the start of A's window through the end of B's, with a single gain
+reduction if its peak would exceed 0.95. Nothing changes in the player.
+
 ## How the default comparison works
 
 Each input must be an existing local file; it is passed to `ffmpeg` as
